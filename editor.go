@@ -1,0 +1,212 @@
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+// layout computes the cursor and end row/col of prompt (2 columns) + buf.
+// Every rune counts as one column; a rune reaching the last column wraps to the next row.
+func layout(buf []rune, pos, width int) (curRow, curCol, endRow, endCol int) {
+	row, col := 0, 2 // the prompt counts as 2 columns
+	for i, r := range buf {
+		if i == pos {
+			curRow, curCol = row, col
+		}
+		if r == '\n' {
+			row++
+			col = 0
+		} else {
+			col++
+			if col == width {
+				row++
+				col = 0
+			}
+		}
+	}
+	endRow, endCol = row, col
+	if pos == len(buf) {
+		curRow, curCol = endRow, endCol
+	}
+	return
+}
+
+// nextByte waits up to 50 ms for the next byte from keys.
+func nextByte(keys <-chan byte) (byte, bool) {
+	select {
+	case b, ok := <-keys:
+		if !ok {
+			return 0, false // channel closed
+		}
+		return b, true
+	case <-time.After(50 * time.Millisecond):
+		return 0, false
+	}
+}
+
+// readLine is the interactive line editor. It returns the submitted line;
+// ok is false when the user quit (Ctrl-D or Ctrl-C on an empty line).
+func readLine(keys <-chan byte, out io.Writer, prompt string, history []string, width int) (string, bool) {
+	var buf []rune
+	pos := 0
+	hidx := len(history)
+	prevRow := 0
+	redraw := func() {
+		var b strings.Builder
+		if prevRow > 0 {
+			fmt.Fprintf(&b, "\x1b[%dA", prevRow)
+		}
+		b.WriteString("\r\x1b[J\x1b[1m" + prompt + "\x1b[0m" + string(buf))
+		curRow, curCol, endRow, endCol := layout(buf, pos, width)
+		if endCol == 0 && len(buf) > 0 && buf[len(buf)-1] != '\n' {
+			b.WriteString("\n") // force the pending wrap
+		}
+		if endRow > curRow {
+			fmt.Fprintf(&b, "\x1b[%dA", endRow-curRow)
+		}
+		b.WriteString("\r")
+		if curCol > 0 {
+			fmt.Fprintf(&b, "\x1b[%dC", curCol)
+		}
+		out.Write([]byte(b.String()))
+		prevRow = curRow
+	}
+	redraw()
+	for {
+		b, ok := <-keys
+		if !ok {
+			return "", false // stdin closed
+		}
+		switch {
+		case b == '\r' || b == '\n':
+			curRow, _, endRow, endCol := layout(buf, pos, width)
+			if endRow > curRow {
+				fmt.Fprintf(out, "\x1b[%dB", endRow-curRow)
+			}
+			fmt.Fprint(out, "\r")
+			if endCol > 0 {
+				fmt.Fprintf(out, "\x1b[%dC", endCol)
+			}
+			fmt.Fprint(out, "\n")
+			return string(buf), true
+		case b == 0x7f || b == 0x08:
+			if pos > 0 {
+				buf = append(buf[:pos-1], buf[pos:]...)
+				pos--
+			}
+		case b == 0x15 || (b == 0x03 && len(buf) > 0): // Ctrl-U, or Ctrl-C on a non-empty line
+			buf, pos = buf[:0], 0
+		case b == 0x03 || (b == 0x04 && len(buf) == 0): // Ctrl-C or Ctrl-D on an empty line: quit
+			return "", false
+		case b == 0x17: // Ctrl-W: delete the word before the cursor
+			i := pos
+			for i > 0 && buf[i-1] == ' ' {
+				i--
+			}
+			for i > 0 && buf[i-1] != ' ' {
+				i--
+			}
+			buf = append(buf[:i], buf[pos:]...)
+			pos = i
+		case b == 0x01: // Ctrl-A: cursor to the start of the line
+			pos = 0
+		case b == 0x05: // Ctrl-E: cursor to the end of the line
+			pos = len(buf)
+		case b == 0x1b:
+			b2, ok := nextByte(keys)
+			if !ok {
+				continue // lone Esc: ignore
+			}
+			switch b2 {
+			case '\r', '\n': // Alt+Enter: insert a newline
+				buf = append(buf[:pos], append([]rune{'\n'}, buf[pos:]...)...)
+				pos++
+			case '[':
+				var seq []byte
+				for {
+					c, ok := nextByte(keys)
+					if !ok {
+						break
+					}
+					seq = append(seq, c)
+					if c >= 0x40 && c <= 0x7e {
+						break
+					}
+				}
+				switch string(seq) {
+				case "D":
+					if pos > 0 {
+						pos--
+					}
+				case "C":
+					if pos < len(buf) {
+						pos++
+					}
+				case "A": // history up
+					if hidx > 0 {
+						hidx--
+						buf, pos = []rune(history[hidx]), 0
+						pos = len(buf)
+					}
+				case "B": // history down
+					if hidx < len(history) {
+						hidx++
+						if hidx == len(history) {
+							buf = buf[:0]
+						} else {
+							buf = []rune(history[hidx])
+						}
+						pos = len(buf)
+					}
+				case "H":
+					pos = 0
+				case "F":
+					pos = len(buf)
+				case "3~": // delete the rune under the cursor
+					if pos < len(buf) {
+						buf = append(buf[:pos], buf[pos+1:]...)
+					}
+				case "200~": // bracketed paste: blocking reads, no timeout
+					var paste []byte
+					for {
+						c, ok := <-keys
+						if !ok {
+							return "", false // stdin closed mid-paste
+						}
+						paste = append(paste, c)
+						if bytes.HasSuffix(paste, []byte("\x1b[201~")) {
+							break
+						}
+					}
+					text := strings.TrimSuffix(string(paste), "\x1b[201~")
+					text = strings.ReplaceAll(text, "\r\n", "\n")
+					text = strings.ReplaceAll(text, "\r", "\n")
+					if pr := []rune(text); len(pr) > 0 {
+						buf = append(buf[:pos], append(pr, buf[pos:]...)...)
+						pos += len(pr)
+					}
+				}
+			}
+		default:
+			if b < 0x20 {
+				continue // other control bytes: ignore
+			}
+			seq := []byte{b} // part of a UTF-8 rune: collect until complete
+			for !utf8.FullRune(seq) {
+				c, ok := nextByte(keys)
+				if !ok {
+					break
+				}
+				seq = append(seq, c)
+			}
+			r, _ := utf8.DecodeRune(seq)
+			buf = append(buf[:pos], append([]rune{r}, buf[pos:]...)...)
+			pos++
+		}
+		redraw()
+	}
+}

@@ -1,0 +1,328 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"html"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"syscall"
+	"time"
+)
+
+type param struct {
+	name, typ, desc string // typ is "string", "integer" or "boolean"
+	req             bool
+}
+
+type tool struct {
+	name, desc string
+	params     []param // order matters: it is the positional order on the command line
+	fn         func(ctx context.Context, a map[string]any) (string, error)
+}
+
+func str(a map[string]any, k string) string {
+	s, _ := a[k].(string)
+	return s
+}
+
+func num(a map[string]any, k string, def int) int {
+	if f, ok := a[k].(float64); ok {
+		return int(f)
+	}
+	return def
+}
+
+func clip(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	half := max / 2
+	return s[:half] + fmt.Sprintf("\n…[%d bytes clipped]…\n", len(s)-max) + s[len(s)-half:]
+}
+
+// short returns the first n runes of s followed by "…" if s has more than n runes.
+func short(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "…"
+}
+
+// shell runs a bash script in its own process group, killing the whole group on timeout.
+func shell(ctx context.Context, script string, seconds int) (string, error) {
+	if seconds <= 0 {
+		seconds = 120
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(seconds)*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "bash", "-c", script)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 2 * time.Second
+	if exe, err := os.Executable(); err == nil {
+		cmd.Env = append(os.Environ(), "PATH="+filepath.Dir(exe)+":"+os.Getenv("PATH"))
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			return string(out) + fmt.Sprintf("\n[timed out after %ds]", seconds), nil
+		}
+		if ee, ok := err.(*exec.ExitError); ok {
+			return string(out) + fmt.Sprintf("\n[exit %d]", ee.ExitCode()), nil
+		}
+		return "", err // only a failure to start the process is a Go error
+	}
+	return string(out), nil
+}
+
+func toolBash(ctx context.Context, a map[string]any) (string, error) {
+	return shell(ctx, str(a, "cmd"), num(a, "timeout", 120))
+}
+
+func toolCode(ctx context.Context, a map[string]any) (string, error) {
+	return shell(ctx, str(a, "script"), num(a, "timeout", 120))
+}
+
+func toolRead(ctx context.Context, a map[string]any) (string, error) {
+	data, err := os.ReadFile(str(a, "path"))
+	if err != nil {
+		return "", err
+	}
+	lines := strings.Split(string(data), "\n")
+	if n := len(lines); n > 0 && lines[n-1] == "" {
+		lines = lines[:n-1]
+	}
+	start, limit := num(a, "offset", 1), num(a, "limit", 2000)
+	if start < 1 {
+		start = 1
+	}
+	if limit < 1 {
+		limit = 1
+	}
+	end := min(start-1+limit, len(lines))
+	var b strings.Builder
+	for i := start - 1; i < end; i++ {
+		fmt.Fprintf(&b, "%6d\t%s\n", i+1, lines[i])
+	}
+	if end < len(lines) {
+		fmt.Fprintf(&b, "[%d more lines]", len(lines)-end)
+	}
+	return b.String(), nil
+}
+
+func toolWrite(ctx context.Context, a map[string]any) (string, error) {
+	path, content := str(a, "path"), str(a, "content")
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("wrote %d bytes to %s", len(content), path), nil
+}
+
+func toolEdit(ctx context.Context, a map[string]any) (string, error) {
+	path, old, newS := str(a, "path"), str(a, "old"), str(a, "new")
+	all, _ := a["all"].(bool)
+	if old == "" {
+		return "", errors.New("old text is empty")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	s := string(data)
+	n := strings.Count(s, old)
+	if n == 0 {
+		return "", fmt.Errorf("old text not found in %s", path)
+	}
+	if n > 1 && !all {
+		return "", fmt.Errorf("old text matches %d times in %s; add more context or set all", n, path)
+	}
+	if all {
+		s = strings.ReplaceAll(s, old, newS)
+	} else {
+		s = strings.Replace(s, old, newS, 1)
+	}
+	if err := os.WriteFile(path, []byte(s), 0644); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("edited %s (%d replacement(s))", path, n), nil
+}
+
+var (
+	htmlDropRe   = regexp.MustCompile(`(?is)<script.*?</script>|<style.*?</style>|<head.*?</head>|<noscript.*?</noscript>|<svg.*?</svg>|<!--.*?-->`)
+	htmlBlockRe  = regexp.MustCompile(`(?i)</?(?:p|div|br|li|tr|h[1-6]|pre|table|ul|ol|section|article)(?:\s[^>]*)?/?>`)
+	htmlTagRe    = regexp.MustCompile(`(?s)<[^>]+>`)
+	htmlSpaceRe  = regexp.MustCompile(`[ \t]+`)
+	htmlNLOverRe = regexp.MustCompile(`\n{3,}`)
+	searchRe     = regexp.MustCompile(`(?s)class="result__a"[^>]*href="([^"]*)"[^>]*>(.*?)</a>.*?class="result__snippet"[^>]*>(.*?)</a>`)
+	htmlTitleRe  = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
+)
+
+// html2text converts an HTML page to readable plain text, keeping the page title first.
+func html2text(s string) string {
+	title := ""
+	if m := htmlTitleRe.FindStringSubmatch(s); m != nil {
+		title = plainText(m[1])
+	}
+	s = htmlDropRe.ReplaceAllString(s, "")
+	s = htmlBlockRe.ReplaceAllString(s, "\n")
+	s = htmlTagRe.ReplaceAllString(s, "")
+	s = html.UnescapeString(s)
+	s = htmlSpaceRe.ReplaceAllString(s, " ")
+	lines := strings.Split(s, "\n")
+	for i := range lines {
+		lines[i] = strings.TrimSpace(lines[i])
+	}
+	s = htmlNLOverRe.ReplaceAllString(strings.Join(lines, "\n"), "\n\n")
+	s = strings.TrimSpace(s)
+	if title != "" {
+		s = title + "\n\n" + s
+	}
+	return s
+}
+
+// searchURL turns a duckduckgo redirect href into the real URL.
+func searchURL(href string) string {
+	u := html.UnescapeString(href)
+	if !strings.Contains(u, "uddg=") {
+		return u
+	}
+	if p, err := url.Parse("https:" + u); err == nil {
+		return p.Query().Get("uddg")
+	}
+	return u
+}
+
+func plainText(s string) string {
+	return strings.TrimSpace(html.UnescapeString(htmlTagRe.ReplaceAllString(s, "")))
+}
+
+// parseSearch formats the results of a duckduckgo HTML search page.
+func parseSearch(htmlText string) string {
+	m := searchRe.FindAllStringSubmatch(htmlText, 8)
+	var b strings.Builder
+	for i, g := range m {
+		fmt.Fprintf(&b, "%d. %s\n   %s\n   %s\n", i+1, plainText(g[2]), searchURL(g[1]), plainText(g[3]))
+	}
+	return b.String()
+}
+
+// httpGet fetches u with a timeout and a byte limit, prefixing https:// when u has no scheme.
+func httpGet(ctx context.Context, u string, timeout time.Duration, limit int64) (int, string, string, error) {
+	if !strings.Contains(u, "://") {
+		u = "https://" + u
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	r, err := http.NewRequestWithContext(ctx, "GET", u, nil)
+	if err != nil {
+		return 0, "", "", err
+	}
+	r.Header.Set("User-Agent", "mini/0.1")
+	resp, err := apiClient.Do(r)
+	if err != nil {
+		return 0, "", "", err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+	if err != nil {
+		return resp.StatusCode, "", "", err
+	}
+	return resp.StatusCode, resp.Header.Get("Content-Type"), string(b), nil
+}
+
+func toolSearch(ctx context.Context, a map[string]any) (string, error) {
+	u := "https://html.duckduckgo.com/html/?q=" + url.QueryEscape(str(a, "query"))
+	status, _, body, err := httpGet(ctx, u, 20*time.Second, 1<<20)
+	if err != nil {
+		return "", err
+	}
+	res := ""
+	if status >= 200 && status < 400 {
+		res = parseSearch(body)
+	}
+	if res == "" {
+		return fmt.Sprintf("no results (HTTP %d)", status), nil
+	}
+	return res, nil
+}
+
+func toolFetch(ctx context.Context, a map[string]any) (string, error) {
+	status, ctype, body, err := httpGet(ctx, str(a, "url"), 30*time.Second, 2<<20)
+	if err != nil {
+		return "", err
+	}
+	if status >= 400 {
+		return "", fmt.Errorf("HTTP %d", status)
+	}
+	if strings.Contains(ctype, "html") {
+		return html2text(body), nil
+	}
+	return body, nil
+}
+
+var tools = []tool{
+	{"bash", "Run a bash command and return its output", []param{
+		{"cmd", "string", "bash script to run", true},
+		{"timeout", "integer", "timeout in seconds (default 120)", false},
+	}, toolBash},
+	{"read", "Read lines of a file", []param{
+		{"path", "string", "file to read", true},
+		{"offset", "integer", "first line, 1-based (default 1)", false},
+		{"limit", "integer", "max lines (default 2000)", false},
+	}, toolRead},
+	{"write", "Write content to a file, creating parent directories", []param{
+		{"path", "string", "file to write", true},
+		{"content", "string", "file content", true},
+	}, toolWrite},
+	{"edit", "Exact string replacement in a file", []param{
+		{"path", "string", "file to edit", true},
+		{"old", "string", "text to find", true},
+		{"new", "string", "replacement text", true},
+		{"all", "boolean", "replace every occurrence", false},
+	}, toolEdit},
+	{"search", "Search the web", []param{
+		{"query", "string", "search query", true},
+	}, toolSearch},
+	{"fetch", "Fetch a URL as readable text", []param{
+		{"url", "string", "url to fetch", true},
+	}, toolFetch},
+	{"code", "Run a bash script; every mini tool is available as a command", []param{
+		{"script", "string", "bash script to run", true},
+		{"timeout", "integer", "timeout in seconds (default 120)", false},
+	}, toolCode},
+}
+
+// codeMode is on with -code or MINI_CODE=1; the model is then offered only the code tool.
+var codeMode bool
+
+// offered returns the tools offered to the model in the current mode.
+func offered() []tool {
+	var out []tool
+	for _, t := range tools {
+		if (t.name == "code") == codeMode {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func findTool(name string) *tool {
+	for i := range tools {
+		if tools[i].name == name {
+			return &tools[i]
+		}
+	}
+	return nil
+}
