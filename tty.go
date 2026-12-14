@@ -110,7 +110,7 @@ func watchCancel(keys <-chan byte, cancel context.CancelFunc, done <-chan struct
 }
 
 // slashNames lists the slash commands.
-var slashNames = []string{"/exit", "/quit", "/clear", "/code", "/model", "/help"}
+var slashNames = []string{"/exit", "/quit", "/clear", "/compact", "/code", "/model", "/help"}
 
 // slashCommand runs one /command; it returns false when the session should quit.
 func slashCommand(line string, cfg *config, history *[]map[string]any) bool {
@@ -120,8 +120,13 @@ func slashCommand(line string, cfg *config, history *[]map[string]any) bool {
 		return false
 	case "/clear":
 		*history = nil
+		sessionStats = usage{}
 		cfg.session = fmt.Sprintf("%016x", rand.Int63())
 		resetSystemPrompt()
+	case "/compact":
+		if err := compact(context.Background(), history, *cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "\x1b[31merror: %v\x1b[0m\n", err)
+		}
 	case "/code":
 		codeMode = !codeMode
 		resetSystemPrompt()
@@ -166,6 +171,11 @@ func interactive(cfg config, history []map[string]any) {
 				return
 			}
 			continue
+		}
+		if sessionStats.last > contextLimit() {
+			if err := compact(context.Background(), &history, cfg); err != nil {
+				fmt.Fprintf(os.Stderr, "\x1b[31mcompaction failed: %v\x1b[0m\n", err)
+			}
 		}
 		history = append(history, map[string]any{"role": "user", "content": line})
 		xctx, cancel := context.WithCancel(context.Background())

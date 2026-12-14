@@ -2,6 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -295,5 +299,93 @@ func TestToolMessages(t *testing.T) {
 	}
 	if got[0]["content"] != "one" || got[1]["content"] != "[interrupted by the user]" || got[2]["content"] != "three" {
 		t.Errorf("contents: %v", got)
+	}
+}
+
+func TestUsageAdd(t *testing.T) {
+	var u usage
+	u.add(usage{prompt: 10, completion: 2, cached: 3, cost: 0.5, last: 100})
+	u.add(usage{prompt: 5, completion: 1})
+	if u.prompt != 15 || u.completion != 3 || u.cached != 3 || u.cost != 0.5 || u.last != 100 {
+		t.Errorf("u = %+v", u)
+	}
+	u.add(usage{last: 7})
+	if u.last != 7 {
+		t.Errorf("last = %d, want the newest context size", u.last)
+	}
+}
+
+func TestContextLimit(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	settings = nil
+	defer func() { settings = nil }()
+	t.Setenv("MINI_CONTEXT", "")
+	if got := contextLimit(); got != 200000 {
+		t.Errorf("default = %d, want 200000", got)
+	}
+	t.Setenv("MINI_CONTEXT", "1000")
+	if got := contextLimit(); got != 1000 {
+		t.Errorf("from env = %d, want 1000", got)
+	}
+	t.Setenv("MINI_CONTEXT", "nope")
+	if got := contextLimit(); got != 200000 {
+		t.Errorf("invalid = %d, want 200000", got)
+	}
+}
+
+func TestCompact(t *testing.T) {
+	var req map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		req = nil
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("request body: %v", err)
+		}
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"did X; next Y\"}}]}\n\n"+
+			"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":5}}\n\n"+
+			"data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+	cfg := config{baseURL: srv.URL, model: "m", effort: "none", key: "k"}
+	history := []map[string]any{
+		{"role": "user", "content": "do the thing"},
+		{"role": "assistant", "content": "done"},
+	}
+	sessionStats.last = 123
+	if err := compact(context.Background(), &history, cfg); err != nil {
+		t.Fatal(err)
+	}
+	msgs, _ := req["messages"].([]any)
+	if len(msgs) != 3 {
+		t.Fatalf("request has %d messages, want history plus the question", len(msgs))
+	}
+	if last, _ := msgs[2].(map[string]any); last["content"] != summaryPrompt {
+		t.Errorf("last request message = %v", msgs[2])
+	}
+	if _, ok := req["tools"]; ok {
+		t.Errorf("compaction request must not offer tools: %v", req["tools"])
+	}
+	if len(history) != 1 || history[0]["role"] != "user" {
+		t.Fatalf("history = %v", history)
+	}
+	if want := "Summary of the conversation so far:\ndid X; next Y"; history[0]["content"] != want {
+		t.Errorf("summary message = %q, want %q", history[0]["content"], want)
+	}
+	if sessionStats.last != 0 {
+		t.Errorf("context size = %d, want it reset after compaction", sessionStats.last)
+	}
+}
+
+func TestCompactFailure(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "boom", http.StatusBadRequest)
+	}))
+	defer srv.Close()
+	cfg := config{baseURL: srv.URL, model: "m", effort: "none", key: "k"}
+	history := []map[string]any{{"role": "user", "content": "hi"}}
+	if err := compact(context.Background(), &history, cfg); err == nil {
+		t.Fatal("expected an error")
+	}
+	if len(history) != 1 || history[0]["content"] != "hi" {
+		t.Errorf("history changed on failure: %v", history)
 	}
 }
