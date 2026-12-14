@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -19,13 +20,32 @@ type config struct {
 	baseURL, model, effort, key, session string
 }
 
+// version is the release tag, set by the linker; "dev" for a local build.
+var version = "dev"
+
+// versionLine is the one line printed by -version.
+func versionLine(v string) string {
+	return fmt.Sprintf("mini %s %s/%s", v, runtime.GOOS, runtime.GOARCH)
+}
+
+// homeDir is $HOME when set, else os.UserHomeDir, else ".".
+func homeDir() string {
+	if h := os.Getenv("HOME"); h != "" {
+		return h
+	}
+	if h, err := os.UserHomeDir(); err == nil && h != "" {
+		return h
+	}
+	return "."
+}
+
 // settings is the parsed ~/.config/mini/config; nil until the file was read.
 var settings map[string]string
 
 // readSettings parses the NAME=value lines of ~/.config/mini/config.
 func readSettings() map[string]string {
 	m := map[string]string{}
-	data, err := os.ReadFile(filepath.Join(os.Getenv("HOME"), ".config", "mini", "config"))
+	data, err := os.ReadFile(filepath.Join(homeDir(), ".config", "mini", "config"))
 	if err != nil {
 		return m
 	}
@@ -114,7 +134,7 @@ func loadConfig() (config, error) {
 		session: fmt.Sprintf("%016x", rand.Int63()),
 	}
 	if cfg.key == "" {
-		if k, err := os.ReadFile(filepath.Join(os.Getenv("HOME"), ".config", "mini", "key")); err == nil {
+		if k, err := os.ReadFile(filepath.Join(homeDir(), ".config", "mini", "key")); err == nil {
 			cfg.key = strings.TrimSpace(string(k))
 		}
 	}
@@ -124,6 +144,7 @@ func loadConfig() (config, error) {
 	return cfg, nil
 }
 func main() {
+	sysOutputSetup()
 	if len(os.Args) > 1 {
 		if t := findTool(os.Args[1]); t != nil {
 			res, err := runToolCLI(context.Background(), *t, os.Args[2:])
@@ -143,7 +164,12 @@ func main() {
 	code := flag.Bool("code", false, "codemode on")
 	cont := flag.Bool("c", false, "continue the last session of this directory")
 	verbose := flag.Bool("v", false, "show the model's reasoning")
+	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println(versionLine(version))
+		return
+	}
 	codeMode = *code || setting("MINI_CODE", "") == "1"
 	if *verbose {
 		showReasoning = true

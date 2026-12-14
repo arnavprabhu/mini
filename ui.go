@@ -431,7 +431,7 @@ func stripCD(script, cwd string) string {
 func callHeader(c call, width int) string {
 	args, ok := argMap(c)
 	cwd, _ := os.Getwd()
-	home := os.Getenv("HOME")
+	home := homeDir()
 	summary, extra := "", ""
 	switch {
 	case !ok:

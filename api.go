@@ -213,7 +213,7 @@ func postStream(ctx context.Context, cfg config, b []byte, onText, onReason func
 		}
 		r.Header.Set("Authorization", "Bearer "+cfg.key)
 		r.Header.Set("Content-Type", "application/json")
-		r.Header.Set("User-Agent", "mini/0.1")
+		r.Header.Set("User-Agent", "mini/"+version)
 		r.Header.Set("X-Title", "mini")
 		r.Header.Set("x-opencode-session", cfg.session)
 		resp, err := apiClient.Do(r)

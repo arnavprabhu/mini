@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -54,6 +55,24 @@ func TestHtml2text(t *testing.T) {
 	}
 	if got := html2text("<title></title><body>x</body>"); got != "x" {
 		t.Errorf("empty title: got %q", got)
+	}
+}
+
+func TestVersionLine(t *testing.T) {
+	want := "mini v0.3.0 " + runtime.GOOS + "/" + runtime.GOARCH
+	if got := versionLine("v0.3.0"); got != want {
+		t.Errorf("versionLine(v0.3.0) = %q, want %q", got, want)
+	}
+	if got := versionLine("dev"); got != "mini dev "+runtime.GOOS+"/"+runtime.GOARCH {
+		t.Errorf("versionLine(dev) = %q", got)
+	}
+}
+
+func TestHomeDir(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	if got := homeDir(); got != dir {
+		t.Errorf("homeDir() = %q, want %q", got, dir)
 	}
 }
 
@@ -388,7 +407,11 @@ func TestBash(t *testing.T) {
 	}
 	start := time.Now()
 	got, err = toolBash(ctx, map[string]any{"command": "sleep 5", "timeout": float64(1)})
-	if err != nil || time.Since(start) > 3*time.Second || !strings.HasSuffix(got, "[timed out after 1s]") {
+	bound := 3 * time.Second
+	if runtime.GOOS == "windows" {
+		bound = 4 * time.Second // taskkill is slower than a signal
+	}
+	if err != nil || time.Since(start) > bound || !strings.HasSuffix(got, "[timed out after 1s]") {
 		t.Errorf("timeout: %q %v (%s)", got, err, time.Since(start))
 	}
 }

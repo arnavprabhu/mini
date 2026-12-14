@@ -120,7 +120,7 @@ func instructionFile(dir string) string {
 // user's own AGENTS.md, then one per directory from the git root down to cwd.
 func instructionPaths(cwd string) []string {
 	var paths []string
-	if p := filepath.Join(os.Getenv("HOME"), ".config", "mini", "AGENTS.md"); isFile(p) {
+	if p := filepath.Join(homeDir(), ".config", "mini", "AGENTS.md"); isFile(p) {
 		paths = append(paths, p)
 	}
 	root := gitRoot(cwd)
@@ -163,7 +163,13 @@ func buildSystemPrompt() string {
 	cwd, _ := os.Getwd()
 	var b strings.Builder
 	b.WriteString(promptIntro)
-	fmt.Fprintf(&b, "Working directory: %s\nOS: %s\nDate: %s\n", cwd, runtime.GOOS, time.Now().Format("2006-01-02"))
+	fmt.Fprintf(&b, "Working directory: %s\nOS: %s/%s\n", cwd, runtime.GOOS, runtime.GOARCH)
+	if sysShellKind() == "bash" {
+		b.WriteString("Shell: bash\n")
+	} else {
+		b.WriteString("Shell: PowerShell. There is no bash on this machine: write PowerShell in the bash tool, and use ; instead of && to chain commands.\n")
+	}
+	fmt.Fprintf(&b, "Date: %s\n", time.Now().Format("2006-01-02"))
 	if br := gitBranch(cwd); br != "" {
 		fmt.Fprintf(&b, "Git branch: %s\n", br)
 	}
@@ -427,7 +433,7 @@ func run(ctx context.Context, history *[]map[string]any, cfg config) error {
 func sessionPath() string {
 	cwd, _ := os.Getwd()
 	sum := sha256.Sum256([]byte(cwd))
-	return filepath.Join(os.Getenv("HOME"), ".local", "share", "mini", fmt.Sprintf("%x", sum)[:12]+".json")
+	return filepath.Join(homeDir(), ".local", "share", "mini", fmt.Sprintf("%x", sum)[:12]+".json")
 }
 
 // saveSession writes the history as JSON for "-c" to load later.

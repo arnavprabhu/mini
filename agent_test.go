@@ -168,6 +168,8 @@ func TestSystemPromptInstructions(t *testing.T) {
 func TestSaveCut(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("TMPDIR", dir)
+	t.Setenv("TMP", dir)
+	t.Setenv("TEMP", dir)
 	if got := saveCut("short", 10); got != "short" {
 		t.Errorf("short text changed: %q", got)
 	}

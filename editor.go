@@ -121,7 +121,7 @@ const histMax = 1000
 
 // histPath is the input history file.
 func histPath() string {
-	return filepath.Join(os.Getenv("HOME"), ".local", "share", "mini", "history")
+	return filepath.Join(homeDir(), ".local", "share", "mini", "history")
 }
 
 // histEscape stores one entry on one line: backslash as \\ and newline as \n.

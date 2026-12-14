@@ -16,7 +16,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -65,19 +64,30 @@ func short(s string, n int) string {
 	return string(r[:n]) + "…"
 }
 
-// shell runs a bash script in its own process group, killing the whole group on timeout.
+// sysPickShell chooses the first Git Bash candidate, then PowerShell.
+func sysPickShell(bash []string, pwsh bool) (string, string) {
+	if len(bash) > 0 {
+		return bash[0], "bash"
+	}
+	if pwsh {
+		return "pwsh.exe", "powershell"
+	}
+	return "powershell.exe", "powershell"
+}
+
+// shell runs a script in its own process group, killing the whole group on timeout.
 func shell(ctx context.Context, script string, seconds int) (string, error) {
 	if seconds <= 0 {
 		seconds = 120
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(seconds)*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "bash", "-c", script)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	name, args := sysShell(script)
+	cmd := exec.CommandContext(ctx, name, args...)
+	sysProcSetup(cmd)
 	cmd.WaitDelay = 2 * time.Second
 	if exe, err := os.Executable(); err == nil {
-		cmd.Env = append(os.Environ(), "PATH="+filepath.Dir(exe)+":"+os.Getenv("PATH"))
+		cmd.Env = append(os.Environ(), "PATH="+filepath.Dir(exe)+string(os.PathListSeparator)+os.Getenv("PATH"))
 	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -440,7 +450,7 @@ func httpGet(ctx context.Context, u string, timeout time.Duration, limit int64) 
 	if err != nil {
 		return 0, "", "", err
 	}
-	r.Header.Set("User-Agent", "mini/0.1")
+	r.Header.Set("User-Agent", "mini/"+version)
 	resp, err := apiClient.Do(r)
 	if err != nil {
 		return 0, "", "", err
