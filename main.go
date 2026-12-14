@@ -61,7 +61,7 @@ func runToolCLI(ctx context.Context, t tool, args []string) (string, error) {
 			stdinUsed = true
 		default:
 			fmt.Fprintf(os.Stderr, "usage: mini %s <param> [param]...\n", t.name)
-			os.Exit(2)
+			exitNow(2)
 		}
 		switch p.typ {
 		case "integer":
@@ -83,14 +83,21 @@ func runToolCLI(ctx context.Context, t tool, args []string) (string, error) {
 	return t.fn(ctx, a)
 }
 
+// exitNow restores the console before exiting: os.Exit skips deferred calls.
+func exitNow(code int) {
+	sysOutputRestore()
+	os.Exit(code)
+}
+
 func main() {
 	sysOutputSetup()
+	defer sysOutputRestore()
 	if len(os.Args) > 1 {
 		if t := findTool(os.Args[1]); t != nil {
 			res, err := runToolCLI(context.Background(), *t, os.Args[2:])
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "error: %v\n", err)
-				os.Exit(1)
+				exitNow(1)
 			}
 			if res != "" && !strings.HasSuffix(res, "\n") {
 				res += "\n"
@@ -99,22 +106,23 @@ func main() {
 			return
 		}
 	}
-	fs := flag.NewFlagSet("mini", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	prompt := fs.String("p", "", "one-shot prompt")
+	flag.CommandLine = flag.NewFlagSet(os.Args[0], flag.ContinueOnError)
+	prompt := flag.String("p", "", "one-shot prompt")
 	var modelRef string
-	fs.StringVar(&modelRef, "m", "", "model, provider/model or provider/model:level")
-	fs.StringVar(&modelRef, "model", "", "same as -m")
-	providerFlag := fs.String("provider", "", "provider name")
-	thinking := fs.String("thinking", "", "thinking level")
-	list := fs.Bool("list-models", false, "list the provider's models and exit")
-	code := fs.Bool("code", false, "codemode on")
-	cont := fs.Bool("c", false, "continue the last session of this directory")
-	verbose := fs.Bool("v", false, "show the model's reasoning")
-	showVersion := fs.Bool("version", false, "print the version and exit")
-	if err := fs.Parse(os.Args[1:]); err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
+	flag.StringVar(&modelRef, "m", "", "model, provider/model or provider/model:level")
+	flag.StringVar(&modelRef, "model", "", "same as -m")
+	providerFlag := flag.String("provider", "", "provider name")
+	thinking := flag.String("thinking", "", "thinking level")
+	list := flag.Bool("list-models", false, "list the provider's models and exit")
+	code := flag.Bool("code", false, "codemode on")
+	cont := flag.Bool("c", false, "continue the last session of this directory")
+	verbose := flag.Bool("v", false, "show the model's reasoning")
+	showVersion := flag.Bool("version", false, "print the version and exit")
+	if err := flag.CommandLine.Parse(os.Args[1:]); err != nil {
+		if err == flag.ErrHelp {
+			return
+		}
+		exitNow(2)
 	}
 	if *showVersion {
 		fmt.Println(versionLine(version))
@@ -131,40 +139,40 @@ func main() {
 	cfg, err := loadConfig()
 	if err != nil && !errors.Is(err, errNoKey) {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
+		exitNow(1)
 	}
 	if *providerFlag != "" {
 		if _, ok := findProvider(*providerFlag); !ok {
 			fmt.Fprintf(os.Stderr, "error: unknown provider %s\n", *providerFlag)
-			os.Exit(1)
+			exitNow(1)
 		}
 		modelRef = *providerFlag + "/" + modelRef
 	}
 	if modelRef != "" {
 		if err := selectModel(&cfg, modelRef, false); err != nil && !errors.Is(err, errNoKey) {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
-			os.Exit(1)
+			exitNow(1)
 		}
 	}
 	if *thinking != "" {
 		if err := setThinking(&cfg, *thinking, false); err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
-			os.Exit(1)
+			exitNow(1)
 		}
 	}
 	if *list {
 		if err := cfgKeyError(cfg); err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
-			os.Exit(1)
+			exitNow(1)
 		}
 		models, err := listModels(context.Background(), cfg)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
-			os.Exit(1)
+			exitNow(1)
 		}
 		filter := ""
-		if fs.NArg() > 0 {
-			filter = strings.ToLower(fs.Arg(0))
+		if flag.NArg() > 0 {
+			filter = strings.ToLower(flag.Arg(0))
 		}
 		for _, m := range models {
 			if filter != "" &&
@@ -187,14 +195,14 @@ func main() {
 	if *prompt == "" {
 		if err := terminalSetup(); err != nil {
 			fmt.Fprintln(os.Stderr, "error: stdin is not a terminal")
-			os.Exit(1)
+			exitNow(1)
 		}
 		sigs := make(chan os.Signal, 1)
 		signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 		go func() {
 			<-sigs
 			restore()
-			os.Exit(1)
+			exitNow(1)
 		}()
 		interactive(cfg, history)
 		restore()
@@ -202,14 +210,14 @@ func main() {
 	}
 	if err := cfgKeyError(cfg); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
+		exitNow(1)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	history = append(history, map[string]any{"role": "user", "content": *prompt})
 	if err := run(ctx, &history, cfg); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
+		exitNow(1)
 	}
 	saveSession(history)
 }

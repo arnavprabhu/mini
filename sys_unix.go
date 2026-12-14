@@ -51,6 +51,9 @@ func sysRestore() {
 // sysOutputSetup does nothing on Unix.
 func sysOutputSetup() {}
 
+// sysOutputRestore does nothing on Unix.
+func sysOutputRestore() {}
+
 // sysTermWidth is the terminal width in columns from "stty size", 80 when unknown.
 func sysTermWidth() int {
 	out, err := sysStty("size")
