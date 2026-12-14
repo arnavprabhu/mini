@@ -55,6 +55,65 @@ func TestLayoutWide(t *testing.T) {
 	}
 }
 
+func TestEdPrevNext(t *testing.T) {
+	buf := []rune("e\u0301x") // e, combining acute, x
+	if got := edPrev(buf, 3); got != 2 {
+		t.Errorf("edPrev(3) = %d, want 2", got)
+	}
+	if got := edPrev(buf, 2); got != 0 {
+		t.Errorf("edPrev(2) = %d, want 0 (the accent goes with its base)", got)
+	}
+	if got := edPrev(buf, 0); got != 0 {
+		t.Errorf("edPrev(0) = %d, want 0", got)
+	}
+	if got := edNext(buf, 0); got != 2 {
+		t.Errorf("edNext(0) = %d, want 2 (one rune and its accent)", got)
+	}
+	if got := edNext(buf, 2); got != 3 {
+		t.Errorf("edNext(2) = %d, want 3", got)
+	}
+	if got := edNext(buf, 3); got != 3 {
+		t.Errorf("edNext(3) = %d, want 3", got)
+	}
+	// A zero-width rune at the very start is a rune of its own.
+	lead := []rune("\u0301a")
+	if got := edNext(lead, 0); got != 1 {
+		t.Errorf("leading mark: edNext(0) = %d, want 1", got)
+	}
+	if got := edPrev(lead, 1); got != 0 {
+		t.Errorf("leading mark: edPrev(1) = %d, want 0", got)
+	}
+	// A chain of zero-width runes moves in one step.
+	chain := []rune("a\u0301\u0302b")
+	if got := edNext(chain, 0); got != 3 {
+		t.Errorf("chain: edNext(0) = %d, want 3", got)
+	}
+	if got := edPrev(chain, 3); got != 0 {
+		t.Errorf("chain: edPrev(3) = %d, want 0", got)
+	}
+}
+
+func TestEdSnap(t *testing.T) {
+	buf := []rune("e\u0301x")
+	if got := edSnap(buf, 1); got != 2 {
+		t.Errorf("edSnap(1) = %d, want 2", got)
+	}
+	if got := edSnap(buf, 2); got != 2 {
+		t.Errorf("edSnap(2) = %d, want 2", got)
+	}
+	lead := []rune("\u0301a")
+	if got := edSnap(lead, 0); got != 0 {
+		t.Errorf("edSnap(0) at a leading mark = %d, want 0", got)
+	}
+}
+
+func TestEdWordSnap(t *testing.T) {
+	buf := []rune("e\u0301!")
+	if got := edWordRight(buf, 0); got != 2 {
+		t.Errorf("edWordRight(0) = %d, want 2 (after the accent)", got)
+	}
+}
+
 func TestEdMoveUpDown(t *testing.T) {
 	buf := []rune("ab\ncd")
 	if p, ok := edMoveUp(buf, 5); !ok || p != 2 {
@@ -138,6 +197,37 @@ func TestReadLineMultiline(t *testing.T) {
 	} {
 		out.Reset()
 		line, ok := readLine(feedBytes(c.input), &out, "› ", "", c.hist, 80)
+		if !ok || line != c.want {
+			t.Errorf("%s: got (%q, %v), want (%q, true)", c.name, line, ok, c.want)
+		}
+	}
+}
+
+func TestReadLineCombining(t *testing.T) {
+	var out bytes.Buffer
+	type tc struct {
+		name, input, want string
+	}
+	for _, c := range []tc{
+		// The reproduction: after e + U+0301 + x, one Left is before x, so
+		// the underscore goes after the accent.
+		{"one left", "e\u0301x\x1b[D_\r", "e\u0301_x"},
+		// Two Lefts: the accent and its base are one step, so the cursor
+		// reaches the start of the buffer.
+		{"two lefts", "e\u0301x\x1b[D\x1b[D_\r", "_e\u0301x"},
+		// Right from the start moves over the accent with the e.
+		{"right", "e\u0301x\x1b[H\x1b[C_\r", "e\u0301_x"},
+		// Backspace removes the accent together with its base.
+		{"backspace", "e\u0301\x7f\r", ""},
+		// An emoji with a variation selector goes in one Backspace.
+		{"variation selector", "\u2764\ufe0f\x7f\r", ""},
+		// Delete removes the base and the accents after it.
+		{"delete", "e\u0301x\x1b[H\x1b[3~\r", "x"},
+		// Word right does not stop between a base and its accent.
+		{"word right", "e\u0301!\x01\x1bfX\r", "e\u0301X!"},
+	} {
+		out.Reset()
+		line, ok := readLine(feedBytes(c.input), &out, "› ", "", nil, 80)
 		if !ok || line != c.want {
 			t.Errorf("%s: got (%q, %v), want (%q, true)", c.name, line, ok, c.want)
 		}
