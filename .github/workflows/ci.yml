@@ -112,9 +112,16 @@ jobs:
           sh install.sh
           "$tmp/install/mini" -version
 
-          # A second run succeeds and does not add the PATH line again.
-          sh install.sh
+          # A second run succeeds; the PATH line is already there, it is not
+          # added again, and the installer says so.
+          sh install.sh | tee "$tmp/second.out"
+          grep -qF "PATH is already set in $HOME/.bashrc; open a new terminal for it to take effect" "$tmp/second.out"
           [ "$(grep -c '# mini$' "$HOME/.bashrc")" -eq 1 ]
+
+          # A different install directory replaces the old PATH line.
+          MINI_INSTALL_DIR="$tmp/install-other" sh install.sh
+          [ "$(grep -c '# mini$' "$HOME/.bashrc")" -eq 1 ]
+          grep -qF "export PATH='$tmp/install-other':" "$HOME/.bashrc"
 
           # MINI_VERSION uses download/<tag>/.
           MINI_VERSION=v0.3.0 sh install.sh
