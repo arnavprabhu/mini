@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -120,6 +121,21 @@ func TestShortPath(t *testing.T) {
 	// A working directory under home is still shown relative to itself.
 	if got := shortPath("/home/me/work/mini/a.go", "/home/me/work/mini", home); got != "a.go" {
 		t.Errorf("shortPath under home = %q, want %q", got, "a.go")
+	}
+}
+
+func TestCallHeaderShowsDisplayPath(t *testing.T) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := callHeader(call{name: "read", arguments: `{"path":"` + cwd + `/lib/x.go"}`}, 100)
+	if want := "\x1b[36m● read\x1b[0m lib/x.go"; got != want {
+		t.Errorf("read header = %q, want %q", got, want)
+	}
+	got = callHeader(call{name: "bash", arguments: `{"command":"cd ` + cwd + ` && ls"}`}, 100)
+	if want := "\x1b[36m● bash\x1b[0m ls"; got != want {
+		t.Errorf("bash header = %q, want %q", got, want)
 	}
 }
 
