@@ -16,7 +16,7 @@ It must stay small and fast: standard library only, one static binary, startup i
 1. Standard library only. `go.mod` has no `require` line. Unix only.
 2. Program files: `main.go`, `tools.go`, `api.go`, `agent.go`, `ui.go`, `editor.go`, `tty.go`. Tests: `main_test.go` and `<file>_test.go` next to the file they test.
    Other files allowed: `go.mod`, `.gitignore`, `README.md`, `PLAN.md`, `PLAN2.md`. Nothing else.
-3. Size budget: all non-test `.go` files together at most **2600 lines** after `gofmt`; no single file over 700 lines.
+3. Size budget: all non-test `.go` files together at most **3200 lines** after `gofmt`; no single file over 750 lines. (After stage 1 the total is 2457.)
    Stay small by not writing code that is not needed. Never pack statements onto one line or shorten names to save lines.
 4. Every stage ends with all of these passing from the repo root:
    `gofmt -l .` (prints nothing), `go vet ./...`, `go test -count=1 ./...`, `go build -o mini .`
@@ -258,9 +258,12 @@ The `(… cached)` part appears only when the cached count is above zero. A ` ·
 
 ---
 
-## Stage 2 — two tracks at the same time (details may be adjusted after stage 1 is reviewed)
+## Stage 2 — two tracks at the same time
 
-### Track SESSION — owns `agent.go`, `api.go`, `tty.go`, `main.go`, `tools.go`
+Stage 1 is merged. Both tracks start from the same commit of `main` and are merged afterwards, so the file ownership below is strict.
+Function names must not collide between the tracks: SESSION must not add a function whose name starts with `ed` or `hist`; EDITOR names every new function with one of those two prefixes.
+
+### Track SESSION — owns `agent.go`, `api.go`, `tty.go`, `main.go`, `tools.go`, `ui.go`, `README.md` and their tests
 
 **S1. Compaction.** `func compact(ctx, history, cfg) error` asks the model, without tools, for a summary: it sends the history plus one user message:
 
@@ -279,8 +282,21 @@ Flag `-v` sets `showReasoning`. All command names are in `slashNames`.
 
 **S3. Typing during a run.** `watchCancel` no longer throws typed text away. Printable characters typed while a run is in flight are collected (escape sequences and control bytes are still dropped; Enter is dropped)
 and handed to the next `readLine` as `initial`. Ctrl-C and a lone Esc still cancel.
+Pasted text (bracketed paste, between `ESC[200~` and `ESC[201~`) typed during a run is collected too, with its newlines kept.
 
-### Track EDITOR — owns `editor.go` and `editor_test.go`; in `tty.go` it may add only the calls to its own history functions
+**S4. Interrupts keep their context.** Found in review: after Esc in the middle of an answer, the partial answer is thrown away and the next request has two user messages in a row; a cancelled command reports `[exit -1]`.
+
+- When a model response is cancelled by the user, append an assistant message to the history: the answer text received so far (possibly empty) followed by `[interrupted by the user]` on its own line. Reasoning received so far is stored on it as in C1. No tool calls are stored on it.
+- When a tool is cancelled while it runs, its result is the output so far followed by `[interrupted by the user]` instead of `[exit -1]`. Tools of the same response that had not started get the result `[interrupted by the user]`.
+- After an interrupt every tool call in the history still has exactly one result message, in order. Unit-test this with a fake `streamChat` or by testing the functions that build the messages.
+
+**S5. Small display fixes in `ui.go`.** In the `bash`/`code` preview, `… N lines above` counts only non-empty lines and says `1 line above` for one.
+The footer is cut to the terminal width like every other line. Inline code inside a heading is rendered (cyan) like elsewhere.
+
+**S6. README.** Rewrite `README.md` for version 2 (at most 120 lines): what it is, build, settings table (all `MINI_*` names with defaults), tools, codemode, what the display shows,
+every slash command and `!`, and the editor keys of track EDITOR (E1-E4 below, documented from this plan), sessions and `-c`, instruction files, and the warning that commands run without confirmation.
+
+### Track EDITOR — owns `editor.go` and `editor_test.go`; in `tty.go` it may add only the two calls to its own history functions inside `interactive`
 
 **E1. Wide characters.** `layout` counts East Asian wide characters and emoji as two columns and combining marks as zero. A wide character that does not fit in the last column wraps whole.
 
