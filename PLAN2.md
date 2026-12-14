@@ -356,8 +356,8 @@ and after the line that starts with `- Never run destructive commands`, add exac
 **P2. The session file is always current.** The session is also saved after `/compact`, after every `!` line and after `/clear` (which saves an empty history), not only after a model turn.
 `-c` then continues exactly where the user stopped.
 
-**P3. Typed text is visible.** While a run is in flight, the status line shows what has been typed for the next prompt: `⠋ thinking 3.2s · next: fix the tests`, cut to the terminal width.
-`ui.go` belongs to the other track, so do it without editing `ui.go`: `uiWait(label)` already takes any label. Keep the current label in the key watcher and call `uiWait` with the label plus ` · next: <text>` when the typed text changes.
-Before starting, read how `uiWait` handles a second call while the line is showing (it changes the label and keeps the timer). If the timer restarts on a relabel, do not do P3 and say so in the report.
+**P3. Typed text is visible — done AFTER both tracks are merged, as a separate step (it touches both `ui.go` and `tty.go`).** While a run is in flight, the status line shows what has been typed for the next prompt: `⠋ thinking 3.2s · next: fix the tests`, cut to the terminal width.
+`ui.go` gets `func uiNote(text string)`: it stores the text under the mutex, and the status line appends ` · next: <text>` when the text is not empty. It never starts or stops the status line by itself.
+The key watcher in `tty.go` calls `uiNote` with the text typed so far whenever it changes (using `keyText`), and `uiNote("")` when the run ends.
 
 **P4. README.** Bring `README.md` up to date with stage 3 (what the diff and the status line show). At most 120 lines.
