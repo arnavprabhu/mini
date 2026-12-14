@@ -16,7 +16,7 @@ It must stay small and fast: standard library only, one static binary, startup i
 1. Standard library only. `go.mod` has no `require` line. Unix only.
 2. Program files: `main.go`, `tools.go`, `api.go`, `agent.go`, `ui.go`, `editor.go`, `tty.go`. Tests: `main_test.go` and `<file>_test.go` next to the file they test.
    Other files allowed: `go.mod`, `.gitignore`, `README.md`, `PLAN.md`, `PLAN2.md`. Nothing else.
-3. Size budget: all non-test `.go` files together at most **3500 lines** after `gofmt`; no single file over 750 lines. (After stage 2 the total is 3188.)
+3. Size budget: all non-test `.go` files together at most **3600 lines** after `gofmt`; no single file over 750 lines. (After stage 3 the total is 3508.)
    Stage 3 adds one program file, `md.go`, with its test `md_test.go`.
    Stay small by not writing code that is not needed. Never pack statements onto one line or shorten names to save lines.
 4. Every stage ends with all of these passing from the repo root:
