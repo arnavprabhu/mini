@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -11,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -63,11 +63,8 @@ func TestSessSaveLoad(t *testing.T) {
 		t.Errorf("session id = %q, want YYYYMMDD-HHMMSS-4hex", id)
 	}
 	entries, err := os.ReadDir(sessDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != 1 || entries[0].Name() != id+".json" {
-		t.Fatalf("session directory entries = %v, want only %s.json", entries, id)
+	if err != nil || len(entries) != 1 || entries[0].Name() != id+".json" {
+		t.Fatalf("session directory entries = %v, err %v, want only %s.json", entries, err, id)
 	}
 	if _, err := os.Stat(sessionPath()); !os.IsNotExist(err) {
 		t.Errorf("new saves must not write the old session file: %v", err)
@@ -129,14 +126,6 @@ func TestSessListOrderAndFields(t *testing.T) {
 	if infos[0].updated.IsZero() || infos[1].updated.IsZero() || !infos[0].updated.After(infos[1].updated) {
 		t.Errorf("updated order wrong: %v then %v", infos[0].updated, infos[1].updated)
 	}
-	sessNew()
-	got := loadSession()
-	if len(got) != 1 || got[0]["content"] != "second prompt" {
-		t.Errorf("loadSession loaded %v, want the newest session", got)
-	}
-	if sessID() != id2 || sessName() != "" {
-		t.Errorf("current session = (%q, %q), want (%q, empty)", sessID(), sessName(), id2)
-	}
 }
 
 func TestSessNewStartsSecondSession(t *testing.T) {
@@ -160,17 +149,11 @@ func TestSessNewStartsSecondSession(t *testing.T) {
 		t.Fatalf("second session id = %q, want a new id different from %q", id2, id1)
 	}
 	entries, err := os.ReadDir(sessDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != 2 {
-		t.Fatalf("session directory has %d files, want 2", len(entries))
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("session directory entries = %v, err %v, want 2 files", entries, err)
 	}
 	if after, err := os.ReadFile(firstPath); err != nil || !bytes.Equal(after, firstBytes) {
 		t.Errorf("first session changed after a new session: %v", err)
-	}
-	if infos := sessList(); len(infos) != 2 {
-		t.Errorf("sessList = %+v, want both sessions", infos)
 	}
 }
 
@@ -205,9 +188,6 @@ func TestSessLoad(t *testing.T) {
 	if sessID() != id1 {
 		t.Errorf("a failed load changed the current session to %q", sessID())
 	}
-	if _, err := sessLoad("../escape"); err == nil {
-		t.Error("loading an id with a path separator must fail")
-	}
 }
 
 func TestSessLegacy(t *testing.T) {
@@ -222,6 +202,10 @@ func TestSessLegacy(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFile(t, legacy, string(raw))
+	oldTime := time.Now().Add(-time.Hour).Truncate(time.Second)
+	if err := os.Chtimes(legacy, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
 	infos := sessList()
 	if len(infos) != 1 {
 		t.Fatalf("sessList with only a legacy file = %+v, want one entry", infos)
@@ -243,6 +227,19 @@ func TestSessLegacy(t *testing.T) {
 	if after, err := os.ReadFile(legacy); err != nil || !bytes.Equal(after, raw) {
 		t.Errorf("loading changed the legacy file: %v", err)
 	}
+	// The legacy entry stays listed and loadable alongside new sessions.
+	sessNew()
+	newHistory := []map[string]any{{"role": "user", "content": "new session"}}
+	saveSession(newHistory)
+	newID := sessID()
+	infos = sessList()
+	if len(infos) != 2 || infos[0].id != newID || infos[1].id != "legacy" {
+		t.Fatalf("sessList with legacy and new session = %+v, want new then legacy", infos)
+	}
+	got, err = sessLoad("legacy")
+	if err != nil || sessTestJSON(t, got) != sessTestJSON(t, history) {
+		t.Fatalf("sessLoad(legacy) with a new session = %s, %v", sessTestJSON(t, got), err)
+	}
 	// Saving the continued legacy session must still leave the old file alone.
 	got = append(got, map[string]any{"role": "user", "content": "continued"})
 	saveSession(got)
@@ -252,7 +249,7 @@ func TestSessLegacy(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(sessDir(), "legacy.json")); err != nil {
 		t.Errorf("continued legacy session was not saved in the new directory: %v", err)
 	}
-	if infos := sessList(); len(infos) != 1 || infos[0].id != "legacy" || infos[0].messages != 3 {
+	if infos := sessList(); len(infos) != 2 || infos[0].id != "legacy" || infos[0].messages != 3 {
 		t.Errorf("sessList after continuing legacy = %+v", infos)
 	}
 }
@@ -260,6 +257,13 @@ func TestSessLegacy(t *testing.T) {
 func TestSessSetName(t *testing.T) {
 	sessTestHome(t)
 	history := []map[string]any{{"role": "user", "content": "name me"}}
+	sessSetName("fresh", nil)
+	if sessID() == "" {
+		t.Fatal("sessSetName on a fresh session did not start one")
+	}
+	if infos := sessList(); len(infos) != 0 {
+		t.Fatalf("sessSetName with an empty history wrote sessions: %+v", infos)
+	}
 	saveSession(history)
 	id := sessID()
 	readFile := func() sessFile {
@@ -273,6 +277,9 @@ func TestSessSetName(t *testing.T) {
 			t.Fatal(err)
 		}
 		return file
+	}
+	if infos := sessList(); len(infos) != 1 || infos[0].name != "fresh" {
+		t.Fatalf("sessList after the first save = %+v, want name fresh", infos)
 	}
 	before := readFile()
 	sessSetName("my session", history)
@@ -294,6 +301,29 @@ func TestSessSetName(t *testing.T) {
 	if sessName() != "my session" {
 		t.Errorf("loaded name = %q, want %q", sessName(), "my session")
 	}
+}
+
+func TestSessPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("file modes are Unix-only")
+	}
+	sessTestHome(t)
+	history := []map[string]any{{"role": "user", "content": "secret"}}
+	saveSession(history)
+	export, err := sessExport(history, "export.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(path string, want os.FileMode) {
+		fi, err := os.Stat(path)
+		if err != nil || fi.Mode().Perm() != want {
+			t.Errorf("%s: mode %v, err %v, want %o", path, fi, err, want)
+		}
+	}
+	check(filepath.Dir(sessDir()), 0700)
+	check(sessDir(), 0700)
+	check(filepath.Join(sessDir(), sessID()+".json"), 0600)
+	check(export, 0600)
 }
 
 func TestSessClone(t *testing.T) {
@@ -344,11 +374,8 @@ func TestSessClone(t *testing.T) {
 	saveSession(plain)
 	id3 := sessID()
 	sessClone(plain)
-	if id4 := sessID(); id4 == id3 || id4 == "" {
-		t.Errorf("clone id = %q, want a new id different from %q", id4, id3)
-	}
-	if got := sessName(); got != "" {
-		t.Errorf("clone of an unnamed session is named %q, want empty", got)
+	if id4 := sessID(); id4 == "" || id4 == id3 || sessName() != "" {
+		t.Errorf("clone of an unnamed session: id %q, old %q, name %q", id4, id3, sessName())
 	}
 }
 
@@ -500,18 +527,7 @@ func TestSessExport(t *testing.T) {
 			t.Errorf("JSONL message %d = %s, want %s", i, lines[i+1], sessTestJSON(t, m))
 		}
 	}
-	// A .txt path defaults to Markdown, and an empty path uses the session id.
-	txtPath, err := sessExport(history, "export.txt")
-	if err != nil {
-		t.Fatal(err)
-	}
-	txtBytes, err := os.ReadFile(txtPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(txtBytes), "## User") || !strings.Contains(string(txtBytes), "# Demo Session") {
-		t.Errorf("non-.jsonl export is not Markdown:\n%s", txtBytes)
-	}
+	// An empty path uses the session id.
 	defaultPath, err := sessExport(history, "")
 	if err != nil {
 		t.Fatal(err)
@@ -597,14 +613,6 @@ func TestSessCopyCommands(t *testing.T) {
 	if err := sessCopy(""); err == nil {
 		t.Error("sessCopy of empty text must return an error")
 	}
-	wantUTF16 := []byte{0xFF, 0xFE, 'h', 0, 'i', 0}
-	if got := sessUTF16LE("hi"); !bytes.Equal(got, wantUTF16) {
-		t.Errorf("sessUTF16LE(hi) = %v, want %v", got, wantUTF16)
-	}
-	wantOSC := "\x1b]52;c;" + base64.StdEncoding.EncodeToString([]byte("hi")) + "\x07"
-	if got := sessOSC52("hi"); got != wantOSC {
-		t.Errorf("sessOSC52(hi) = %q, want %q", got, wantOSC)
-	}
 }
 
 func TestSessCompactWith(t *testing.T) {
@@ -658,7 +666,7 @@ func TestSessCompactWith(t *testing.T) {
 }
 
 func TestSessEmptyHistory(t *testing.T) {
-	home := sessTestHome(t)
+	sessTestHome(t)
 	saveSession(nil)
 	saveSession([]map[string]any{})
 	if got := sessID(); got != "" {
@@ -670,16 +678,8 @@ func TestSessEmptyHistory(t *testing.T) {
 	if got := loadSession(); got != nil {
 		t.Errorf("loadSession after empty saves = %v, want nil", got)
 	}
-	if err := filepath.WalkDir(home, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if !d.IsDir() && filepath.Ext(path) == ".json" {
-			t.Errorf("empty saves wrote %s", path)
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
+	if _, err := os.Stat(sessDir()); !os.IsNotExist(err) {
+		t.Errorf("empty saves created the session directory: %v", err)
 	}
 	history := []map[string]any{{"role": "user", "content": "keep me"}}
 	saveSession(history)

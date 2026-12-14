@@ -189,7 +189,7 @@ func sessWrite(dir string, history []map[string]any) {
 	if len(history) == 0 || sessActive.id == "" {
 		return
 	}
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return
 	}
 	now := sessNow()
@@ -226,7 +226,6 @@ func sessWrite(dir string, history []map[string]any) {
 		os.Remove(tmp)
 		return
 	}
-	os.Chmod(tmp, 0644)
 	if err := os.Rename(tmp, sessPathIn(dir, sessActive.id)); err != nil {
 		os.Remove(tmp)
 		return
@@ -267,17 +266,21 @@ func sessNew() {
 	sessActive = sessCurrent{}
 }
 
-// sessList lists this directory's sessions, newest update first.
+// sessList lists this directory's sessions, newest update first. The old single
+// file appears as "legacy" until a new-format legacy.json exists.
 func sessList() []sessInfo {
 	dir := sessDir()
-	entries, err := os.ReadDir(dir)
-	if err == nil {
-		var infos []sessInfo
+	var infos []sessInfo
+	legacyJSON := false
+	if entries, err := os.ReadDir(dir); err == nil {
 		for _, entry := range entries {
 			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
 				continue
 			}
 			id := strings.TrimSuffix(entry.Name(), ".json")
+			if id == "legacy" {
+				legacyJSON = true
+			}
 			file, err := sessReadFile(filepath.Join(dir, entry.Name()), id)
 			if err != nil {
 				continue
@@ -288,25 +291,23 @@ func sessList() []sessInfo {
 			}
 			infos = append(infos, sessInfoFor(file, mod))
 		}
-		if len(infos) > 0 {
-			sort.Slice(infos, func(i, j int) bool {
-				if !infos[i].updated.Equal(infos[j].updated) {
-					return infos[i].updated.After(infos[j].updated)
-				}
-				return infos[i].id > infos[j].id
-			})
-			return infos
+	}
+	if !legacyJSON {
+		if history, mod, err := sessReadLegacy(); err == nil {
+			info := sessInfo{id: "legacy", updated: mod, messages: len(history)}
+			if turns := sessUserTurns(history); len(turns) > 0 {
+				info.first = turns[0].text
+			}
+			infos = append(infos, info)
 		}
 	}
-	history, mod, err := sessReadLegacy()
-	if err != nil {
-		return nil
-	}
-	info := sessInfo{id: "legacy", updated: mod, messages: len(history)}
-	if turns := sessUserTurns(history); len(turns) > 0 {
-		info.first = turns[0].text
-	}
-	return []sessInfo{info}
+	sort.Slice(infos, func(i, j int) bool {
+		if !infos[i].updated.Equal(infos[j].updated) {
+			return infos[i].updated.After(infos[j].updated)
+		}
+		return infos[i].id > infos[j].id
+	})
+	return infos
 }
 
 // sessLoad loads one session by id and makes it current.
@@ -364,9 +365,6 @@ func sessSetName(name string, history []map[string]any) {
 	dir := sessDir()
 	sessCheckDir(dir)
 	if sessActive.id == "" {
-		if len(history) == 0 {
-			return
-		}
 		sessStart(dir, name)
 	} else {
 		sessActive.name = name
@@ -611,7 +609,7 @@ func sessExport(history []map[string]any, path string) (string, error) {
 	} else {
 		data = []byte(sessExportMarkdown(history))
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return "", fmt.Errorf("%s already exists", path)
@@ -676,7 +674,9 @@ func sessOSC52(text string) string {
 	return "\x1b]52;c;" + base64.StdEncoding.EncodeToString([]byte(text)) + "\x07"
 }
 
-// sessCopy puts text on the system clipboard, falling back to OSC 52.
+// sessCopy puts text on the system clipboard, falling back to OSC 52. It returns
+// nil after the OSC 52 fallback even though it cannot know whether the terminal
+// accepted it.
 func sessCopy(text string) error {
 	if text == "" {
 		return errors.New("nothing to copy")
