@@ -54,9 +54,9 @@ func TestSplitLines(t *testing.T) {
 		{"a\nb", []string{"a", "b"}},
 		{"a\n\nb\n", []string{"a", "", "b"}},
 	} {
-		got := splitLines(c.s)
+		got := textLines(c.s)
 		if strings.Join(got, "|") != strings.Join(c.want, "|") {
-			t.Errorf("splitLines(%q) = %q, want %q", c.s, got, c.want)
+			t.Errorf("textLines(%q) = %q, want %q", c.s, got, c.want)
 		}
 	}
 }

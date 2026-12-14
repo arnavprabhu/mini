@@ -304,8 +304,8 @@ func oneLine(s string) string {
 	return strings.ReplaceAll(strings.TrimRight(s, "\n"), "\n", " ")
 }
 
-// splitLines splits s into lines, ignoring a final newline; empty text has no lines.
-func splitLines(s string) []string {
+// textLines splits s into lines, ignoring a final newline; empty text has no lines.
+func textLines(s string) []string {
 	if s == "" {
 		return nil
 	}
@@ -357,7 +357,7 @@ func callHeader(c call, width int) string {
 		}
 	case c.name == "write":
 		summary = str(args, "path")
-		extra = fmt.Sprintf(" (%d lines)", len(splitLines(str(args, "content"))))
+		extra = fmt.Sprintf(" (%d lines)", len(textLines(str(args, "content"))))
 	case c.name == "edit":
 		summary = str(args, "path")
 	case c.name == "search":
@@ -403,7 +403,7 @@ func tailPreview(lines []string, n, width int) []string {
 // diffPreview shows an edit as red "-" lines of old and green "+" lines of new,
 // leaving out the lines that are equal at the start and at the end of both.
 func diffPreview(old, new string, width int) []string {
-	ol, nl := splitLines(old), splitLines(new)
+	ol, nl := textLines(old), textLines(new)
 	p := 0
 	for p < len(ol) && p < len(nl) && ol[p] == nl[p] {
 		p++
@@ -428,7 +428,7 @@ func diffPreview(old, new string, width int) []string {
 
 // resultPreview is the preview of a tool result below its header; "" means nothing to show.
 func resultPreview(c call, res string, width int) string {
-	lines := splitLines(res)
+	lines := textLines(res)
 	var out []string
 	switch {
 	case strings.HasPrefix(res, "error:"):
@@ -446,7 +446,7 @@ func resultPreview(c call, res string, width int) string {
 			out = []string{dim(cutWidth(lines[0], width))}
 		}
 	case c.name == "read":
-		out = []string{dim(fmt.Sprintf("%d lines", len(splitLines(res))))}
+		out = []string{dim(fmt.Sprintf("%d lines", len(textLines(res))))}
 	case c.name == "bash" || c.name == "code":
 		out = tailPreview(lines, 5, width)
 	case c.name == "search":
