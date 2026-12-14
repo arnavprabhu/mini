@@ -65,6 +65,133 @@ func TestMdRenderChunking(t *testing.T) {
 	}
 }
 
+// mdWrapCases are samples rendered at a width, with the wrapped output.
+var mdWrapCases = []struct {
+	in, want string
+	width    int
+}{
+	{
+		"The quick brown fox jumps over the lazy dog and keeps running far away\n",
+		"The quick brown fox jumps over the lazy\ndog and keeps running far away\n",
+		40,
+	},
+	{
+		"  - a long bullet item that has many words and keeps going past the width\n",
+		"  • a long bullet item that has many\n    words and keeps going past the width\n",
+		40,
+	},
+	{
+		"    - nested bullet with enough words to wrap around the line for sure\n",
+		"    • nested bullet with enough words to\n      wrap around the line for sure\n",
+		40,
+	},
+	{
+		"10. numbered item text that is long enough to wrap at the width\n",
+		"10. numbered item text that is long\n    enough to wrap at the width\n",
+		40,
+	},
+	{
+		"10. aaaa bbbb cccc dddd eeee ffff\n",
+		"10. aaaa bbbb cccc\n    dddd eeee ffff\n",
+		20,
+	},
+	{
+		"  - aaaa bbbb cccc dddd eeee ffff gggg\n",
+		"  • aaaa bbbb cccc\n    dddd eeee ffff\n    gggg\n",
+		20,
+	},
+	{
+		"words **bold text that crosses the wrap point here** end\n",
+		"words \x1b[1mbold text that\ncrosses the wrap\npoint here\x1b[0m end\n",
+		20,
+	},
+	{
+		"words `code text that crosses the wrap` end\n",
+		"words \x1b[36mcode text that\ncrosses the wrap\x1b[0m end\n",
+		20,
+	},
+	{
+		"short supercalifragilisticexpialidocious end\n",
+		"short\nsupercalifragilisticexpialidocious\nend\n",
+		20,
+	},
+	{
+		"```\n" + strings.Repeat("x", 60) + "\n```\n",
+		"\x1b[2m```\x1b[0m\n\x1b[36m" + strings.Repeat("x", 60) + "\x1b[0m\n\x1b[2m```\x1b[0m\n",
+		20,
+	},
+	{
+		"| a | b | a long table cell that does not wrap |\n",
+		"| a | b | a long table cell that does not wrap |\n",
+		20,
+	},
+	{
+		"日本語 テキスト 漢字 もっと 長い 文章です\n",
+		"日本語 テキスト 漢字\nもっと 長い 文章です\n",
+		20,
+	},
+	{
+		"12345678901234567890\n",
+		"12345678901234567890\n",
+		20,
+	},
+	{
+		"12345678901234567890 next\n",
+		"12345678901234567890\nnext\n",
+		20,
+	},
+	{
+		"# a heading that is long enough to wrap\n",
+		"\x1b[1ma heading that is\nlong enough to wrap\x1b[0m\n",
+		20,
+	},
+	{
+		"hello world\nmore text without newline",
+		"hello\nworld\nmore text\nwithout\nnewline",
+		10,
+	},
+}
+
+// renderWidth feeds s in one piece at a width.
+func renderWidth(s string, width int) string {
+	m := mdRender{width: width}
+	return m.feed(s) + m.flush()
+}
+
+// renderWidthBytes feeds s one byte at a time at a width.
+func renderWidthBytes(s string, width int) string {
+	m := mdRender{width: width}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		b.WriteString(m.feed(s[i : i+1]))
+	}
+	b.WriteString(m.flush())
+	return b.String()
+}
+
+func TestMdWrap(t *testing.T) {
+	for _, c := range mdWrapCases {
+		got := renderWidth(c.in, c.width)
+		if got != c.want {
+			t.Errorf("wrap %q at %d:\n got %q\nwant %q", c.in, c.width, got, c.want)
+		}
+		for _, line := range strings.Split(got, "\n") {
+			if strings.HasSuffix(line, " ") {
+				t.Errorf("wrap %q at %d left a trailing space in %q", c.in, c.width, line)
+			}
+		}
+	}
+}
+
+func TestMdWrapChunking(t *testing.T) {
+	for _, c := range mdWrapCases {
+		all, each := renderWidth(c.in, c.width), renderWidthBytes(c.in, c.width)
+		if all != each {
+			t.Errorf("chunking changed %q at %d:\n all at once %q\n one byte    %q", c.in, c.width, all, each)
+		}
+	}
+}
+
 func TestMdRenderFlush(t *testing.T) {
 	var m mdRender
 	got := m.feed("**open") + m.flush()

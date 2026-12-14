@@ -144,6 +144,9 @@ func uiText(s string) {
 	}
 	out := s
 	if stdoutTTY {
+		if md.width == 0 {
+			md.width = uiWidth() // set once, when the answer starts
+		}
 		out = md.feed(s)
 	}
 	if s != "" {
@@ -346,15 +349,6 @@ func numberText(v any) string {
 	return fmt.Sprint(v)
 }
 
-// within reports whether path is dir itself or lies inside it.
-func within(path, dir string) bool {
-	rel, err := filepath.Rel(dir, path)
-	if err != nil {
-		return false
-	}
-	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
-}
-
 // shortPath shows an absolute path relative to the working directory, or from
 // the home directory; any other path, and a relative one, is unchanged.
 func shortPath(path, cwd, home string) string {
@@ -363,19 +357,13 @@ func shortPath(path, cwd, home string) string {
 	}
 	path = filepath.Clean(path)
 	if cwd != "" {
-		cwd = filepath.Clean(cwd)
-		if within(path, cwd) {
-			if rel, err := filepath.Rel(cwd, path); err == nil {
-				return rel
-			}
+		if rel, err := filepath.Rel(filepath.Clean(cwd), path); err == nil && rel != ".." && !strings.HasPrefix(rel, "../") {
+			return rel
 		}
 	}
 	if home != "" {
-		home = filepath.Clean(home)
-		if within(path, home) {
-			if rel, err := filepath.Rel(home, path); err == nil {
-				return filepath.Join("~", rel)
-			}
+		if rel, err := filepath.Rel(filepath.Clean(home), path); err == nil && rel != ".." && !strings.HasPrefix(rel, "../") {
+			return filepath.Join("~", rel)
 		}
 	}
 	return path
