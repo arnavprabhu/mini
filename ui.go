@@ -6,6 +6,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -22,25 +23,125 @@ var showReasoning = setting("MINI_THINK", "") == "1"
 // arrived, and whether the last chunk ended with a newline.
 var answerSeen, answerNL = false, true
 
+// uiMu guards every write made by this file: the status line is drawn from its own goroutine.
+var uiMu sync.Mutex
+
+// spinnerFrames are the frames of the status line spinner.
+var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+
+// statusLine is the live "spinner label elapsed" line at the bottom of stderr.
+type statusLine struct {
+	label   string
+	start   time.Time
+	frame   int
+	stop    chan struct{}
+	stopped bool
+}
+
+var (
+	status      *statusLine
+	statusDrawn bool
+)
+
 // needNL prints a single newline if the last output did not end with one. Never a blank line.
 func needNL() {
+	uiMu.Lock()
+	defer uiMu.Unlock()
+	needNLLocked()
+}
+
+// needNLLocked is needNL for callers that already hold uiMu.
+func needNLLocked() {
+	clearStatusLocked()
 	if !endedNL {
 		fmt.Fprint(os.Stderr, "\n")
 		endedNL = true
 	}
 }
 
-// uiWait shows that a slow operation started, or that it ended when label is "".
-// The stage 0 version prints nothing.
-func uiWait(label string) {}
+// uiWait shows that a slow operation started, changes its label, or ends it when label is "".
+func uiWait(label string) {
+	if !stderrTTY {
+		return
+	}
+	uiMu.Lock()
+	defer uiMu.Unlock()
+	if label == "" {
+		stopStatusLocked()
+		return
+	}
+	if status != nil {
+		status.label = label
+		status.drawLocked()
+		return
+	}
+	s := &statusLine{label: label, start: time.Now(), stop: make(chan struct{})}
+	status = s
+	s.drawLocked()
+	go s.loop()
+}
+
+// loop redraws the status line every 100 ms until it is stopped.
+func (s *statusLine) loop() {
+	t := time.NewTicker(100 * time.Millisecond)
+	defer t.Stop()
+	for {
+		select {
+		case <-s.stop:
+			return
+		case <-t.C:
+			uiMu.Lock()
+			if s.stopped {
+				uiMu.Unlock()
+				return
+			}
+			s.drawLocked()
+			uiMu.Unlock()
+		}
+	}
+}
+
+// drawLocked draws the status line again. uiMu must be held.
+func (s *statusLine) drawLocked() {
+	if statusDrawn {
+		fmt.Fprint(os.Stderr, "\r\x1b[K")
+	} else if !endedNL {
+		return // never draw over text that did not end with a newline
+	}
+	fmt.Fprintf(os.Stderr, "\x1b[2m%s %s %.1fs\x1b[0m",
+		spinnerFrames[s.frame%len(spinnerFrames)], s.label, time.Since(s.start).Seconds())
+	s.frame++
+	statusDrawn = true
+}
+
+// clearStatusLocked erases the status line but keeps it running. uiMu must be held.
+func clearStatusLocked() {
+	if statusDrawn {
+		fmt.Fprint(os.Stderr, "\r\x1b[K")
+		statusDrawn = false
+	}
+}
+
+// stopStatusLocked erases the status line and ends its goroutine. uiMu must be held.
+func stopStatusLocked() {
+	clearStatusLocked()
+	if status != nil {
+		status.stopped = true
+		close(status.stop)
+		status = nil
+	}
+}
 
 // uiText prints a chunk of answer text on stdout.
 func uiText(s string) {
+	uiMu.Lock()
+	defer uiMu.Unlock()
+	stopStatusLocked() // the first answer text ends the status line
 	if reasoning {
 		fmt.Fprint(os.Stderr, "\x1b[0m")
 		reasoning = false
 		endedNL = false
-		needNL()
+		needNLLocked()
 	}
 	fmt.Print(s)
 	endedNL = strings.HasSuffix(s, "\n")
@@ -52,8 +153,11 @@ func uiReason(s string) {
 	if !showReasoning {
 		return
 	}
+	uiMu.Lock()
+	defer uiMu.Unlock()
+	clearStatusLocked() // reasoning does not end the status line
 	if !reasoning {
-		needNL()
+		needNLLocked()
 		fmt.Fprint(os.Stderr, "\x1b[2m")
 		reasoning = true
 	}
@@ -63,6 +167,9 @@ func uiReason(s string) {
 
 // uiStepEnd ends one streamed model response; final means it had no tool calls.
 func uiStepEnd(final bool) {
+	uiMu.Lock()
+	defer uiMu.Unlock()
+	stopStatusLocked()
 	if reasoning {
 		fmt.Fprint(os.Stderr, "\x1b[0m")
 		reasoning = false
@@ -77,25 +184,34 @@ func uiStepEnd(final bool) {
 
 // uiCall prints the header line of a tool call.
 func uiCall(c call) {
-	needNL()
+	uiMu.Lock()
+	defer uiMu.Unlock()
+	stopStatusLocked()
+	needNLLocked()
 	fmt.Fprintln(os.Stderr, callHeader(c, uiWidth()))
 	endedNL = true
 }
 
 // uiResult prints a preview of a tool result.
 func uiResult(c call, res string) {
+	uiMu.Lock()
+	defer uiMu.Unlock()
+	stopStatusLocked()
 	s := resultPreview(c, res, uiWidth())
 	if s == "" {
 		return
 	}
-	needNL()
+	needNLLocked()
 	fmt.Fprintln(os.Stderr, s)
 	endedNL = true
 }
 
 // uiUsage prints the footer line of a run.
 func uiUsage(tot usage, steps int, d time.Duration) {
-	needNL()
+	uiMu.Lock()
+	defer uiMu.Unlock()
+	stopStatusLocked()
+	needNLLocked()
 	fmt.Fprintln(os.Stderr, footerLine(tot, steps, d))
 	endedNL = true
 }
