@@ -177,6 +177,33 @@ func TestRunCall(t *testing.T) {
 	}
 }
 
+func TestRunCallSavesCutOutput(t *testing.T) {
+	ctx := context.Background()
+	script := `for i in {1..20000}; do echo line-$i; done`
+	full, err := toolBash(ctx, map[string]any{"command": script})
+	if err != nil || len(full) <= 30000 {
+		t.Fatalf("full output: %d bytes, %v", len(full), err)
+	}
+	got := runCall(ctx, call{name: "bash", arguments: `{"command":"` + script + `"}`})
+	const marker = "bytes cut; full output in "
+	i := strings.Index(got, marker)
+	if i < 0 {
+		t.Fatalf("marker missing: %q", got)
+	}
+	rest := got[i+len(marker):]
+	j := strings.Index(rest, "]…")
+	if j < 0 {
+		t.Fatalf("marker not closed: %q", got)
+	}
+	path := rest[:j]
+	t.Logf("marker file: %s", path)
+	data, err := os.ReadFile(path)
+	if err != nil || string(data) != full {
+		t.Errorf("saved file: %d bytes, %v; want %d bytes", len(data), err, len(full))
+	}
+	os.Remove(path)
+}
+
 func TestStepLimit(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	settings = nil
