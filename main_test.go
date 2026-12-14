@@ -403,19 +403,19 @@ func feedBytes(s string) <-chan byte {
 
 func TestLayout(t *testing.T) {
 	// plain line, cursor at the end (prompt "› " counts as 2 columns)
-	if cr, cc, er, ec := layout([]rune("abc"), 3, 80); cr != 0 || cc != 5 || er != 0 || ec != 5 {
+	if cr, cc, er, ec := layout([]rune("abc"), 3, 80, edWidth); cr != 0 || cc != 5 || er != 0 || ec != 5 {
 		t.Errorf("plain: %d %d %d %d", cr, cc, er, ec)
 	}
 	// cursor in the middle
-	if cr, cc, er, ec := layout([]rune("abcdef"), 3, 80); cr != 0 || cc != 5 || er != 0 || ec != 8 {
+	if cr, cc, er, ec := layout([]rune("abcdef"), 3, 80, edWidth); cr != 0 || cc != 5 || er != 0 || ec != 8 {
 		t.Errorf("middle: %d %d %d %d", cr, cc, er, ec)
 	}
 	// exact-width wrap: width 6, cols 2..5 used, the 4th rune wraps
-	if cr, cc, er, ec := layout([]rune("abcd"), 4, 6); cr != 1 || cc != 0 || er != 1 || ec != 0 {
+	if cr, cc, er, ec := layout([]rune("abcd"), 4, 6, edWidth); cr != 1 || cc != 0 || er != 1 || ec != 0 {
 		t.Errorf("wrap: %d %d %d %d", cr, cc, er, ec)
 	}
 	// embedded newline
-	if cr, cc, er, ec := layout([]rune("ab\ncd"), 4, 80); cr != 1 || cc != 1 || er != 1 || ec != 2 {
+	if cr, cc, er, ec := layout([]rune("ab\ncd"), 4, 80, edWidth); cr != 1 || cc != 1 || er != 1 || ec != 2 {
 		t.Errorf("newline: %d %d %d %d", cr, cc, er, ec)
 	}
 }

@@ -8,12 +8,32 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
+// edWidth is the number of columns r takes: 0 for combining marks, joiners
+// and variation selectors, 2 for East Asian wide characters and emoji,
+// 1 otherwise.
+func edWidth(r rune) int {
+	switch {
+	case unicode.Is(unicode.Mn, r), unicode.Is(unicode.Me, r), r == 0x200D, r >= 0xFE00 && r <= 0xFE0F:
+		return 0
+	case unicode.Is(unicode.Han, r), unicode.Is(unicode.Hangul, r),
+		unicode.Is(unicode.Hiragana, r), unicode.Is(unicode.Katakana, r):
+		return 2
+	case r >= 0xFF00 && r <= 0xFF60, r >= 0xFFE0 && r <= 0xFFE6:
+		return 2
+	case r >= 0x1F300 && r <= 0x1FAFF:
+		return 2
+	}
+	return 1
+}
+
 // layout computes the cursor and end row/col of prompt (2 columns) + buf.
-// Every rune counts as one column; a rune reaching the last column wraps to the next row.
-func layout(buf []rune, pos, width int) (curRow, curCol, endRow, endCol int) {
+// rw gives the width of a rune in columns; a wide rune that does not fit in
+// the last column wraps whole, and a rune reaching the last column wraps.
+func layout(buf []rune, pos, width int, rw func(rune) int) (curRow, curCol, endRow, endCol int) {
 	row, col := 0, 2 // the prompt counts as 2 columns
 	for i, r := range buf {
 		if i == pos {
@@ -22,12 +42,17 @@ func layout(buf []rune, pos, width int) (curRow, curCol, endRow, endCol int) {
 		if r == '\n' {
 			row++
 			col = 0
-		} else {
-			col++
-			if col == width {
-				row++
-				col = 0
-			}
+			continue
+		}
+		w := rw(r)
+		if w > 0 && col+w > width {
+			row++
+			col = 0
+		}
+		col += w
+		if col >= width {
+			row++
+			col = 0
 		}
 	}
 	endRow, endCol = row, col
@@ -152,7 +177,7 @@ func readLine(keys <-chan byte, out io.Writer, prompt, initial string, history [
 			fmt.Fprintf(&b, "\x1b[%dA", prevRow)
 		}
 		b.WriteString("\r\x1b[J\x1b[1m" + prompt + "\x1b[0m" + string(buf))
-		curRow, curCol, endRow, endCol := layout(buf, pos, width)
+		curRow, curCol, endRow, endCol := layout(buf, pos, width, edWidth)
 		if endCol == 0 && len(buf) > 0 && buf[len(buf)-1] != '\n' {
 			b.WriteString("\n") // force the pending wrap
 		}
@@ -174,7 +199,7 @@ func readLine(keys <-chan byte, out io.Writer, prompt, initial string, history [
 		}
 		switch {
 		case b == '\r' || b == '\n':
-			curRow, _, endRow, endCol := layout(buf, pos, width)
+			curRow, _, endRow, endCol := layout(buf, pos, width, edWidth)
 			if endRow > curRow {
 				fmt.Fprintf(out, "\x1b[%dB", endRow-curRow)
 			}
