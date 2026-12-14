@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -130,8 +131,102 @@ func toolWrite(ctx context.Context, a map[string]any) (string, error) {
 	return fmt.Sprintf("wrote %d bytes to %s", len(content), path), nil
 }
 
+// trimLineEnd removes what a tolerant edit match ignores at the end of a line.
+func trimLineEnd(s string) string {
+	return strings.TrimRight(s, " \t\r")
+}
+
+// splitLines splits s into lines; the empty element after a final newline is dropped.
+func splitLines(s string) []string {
+	lines := strings.Split(s, "\n")
+	if n := len(lines); n > 1 && lines[n-1] == "" {
+		return lines[:n-1]
+	}
+	return lines
+}
+
+// matchLines returns the start indexes where old matches lines, comparing whole
+// lines with their trailing spaces, tabs and \r ignored.
+func matchLines(lines, old []string) []int {
+	var hits []int
+	for i := 0; i+len(old) <= len(lines); i++ {
+		ok := true
+		for j := range old {
+			if trimLineEnd(lines[i+j]) != trimLineEnd(old[j]) {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			hits = append(hits, i)
+		}
+	}
+	return hits
+}
+
+// lineOf is the 1-based line number of byte index i in s.
+func lineOf(s string, i int) int {
+	return strings.Count(s[:i], "\n") + 1
+}
+
+// lineNumbers lists the 1-based line numbers of every occurrence of sub in s.
+func lineNumbers(s, sub string) string {
+	var nums []string
+	for off := 0; ; {
+		i := strings.Index(s[off:], sub)
+		if i < 0 {
+			break
+		}
+		nums = append(nums, strconv.Itoa(lineOf(s, off+i)))
+		off += i + len(sub)
+	}
+	return strings.Join(nums, ", ")
+}
+
+// editedMsg reports the lines of the file that the new text occupies.
+func editedMsg(path string, line int, newText string) string {
+	n := strings.Count(newText, "\n") + 1
+	if n > 1 && strings.HasSuffix(newText, "\n") {
+		n--
+	}
+	if n <= 1 {
+		return fmt.Sprintf("edited %s: line %d", path, line)
+	}
+	return fmt.Sprintf("edited %s: lines %d-%d", path, line, line+n-1)
+}
+
+// closestLine returns the index of the first line equal to the first non-blank
+// line of old, or -1.
+func closestLine(lines, old []string) int {
+	target := ""
+	for _, l := range old {
+		if t := strings.TrimSpace(l); t != "" {
+			target = t
+			break
+		}
+	}
+	if target == "" {
+		return -1
+	}
+	for i, l := range lines {
+		if strings.TrimSpace(l) == target {
+			return i
+		}
+	}
+	return -1
+}
+
+// numberedContext shows the lines around index i, numbered like read.
+func numberedContext(lines []string, i int) string {
+	var b strings.Builder
+	for k := max(0, i-2); k <= min(len(lines)-1, i+4); k++ {
+		fmt.Fprintf(&b, "%6d\t%s\n", k+1, lines[k])
+	}
+	return b.String()
+}
+
 func toolEdit(ctx context.Context, a map[string]any) (string, error) {
-	path, old, newS := str(a, "path"), str(a, "old"), str(a, "new")
+	path, old, newText := str(a, "path"), str(a, "old"), str(a, "new")
 	all, _ := a["all"].(bool)
 	if old == "" {
 		return "", errors.New("old text is empty")
@@ -141,22 +236,54 @@ func toolEdit(ctx context.Context, a map[string]any) (string, error) {
 		return "", err
 	}
 	s := string(data)
-	n := strings.Count(s, old)
-	if n == 0 {
-		return "", fmt.Errorf("old text not found in %s", path)
+	if n := strings.Count(s, old); n > 0 {
+		if n > 1 && !all {
+			return "", fmt.Errorf("old text matches %d times in %s (lines %s); add more context or set all", n, path, lineNumbers(s, old))
+		}
+		out := strings.Replace(s, old, newText, 1)
+		if all {
+			out = strings.ReplaceAll(s, old, newText)
+		}
+		if err := os.WriteFile(path, []byte(out), 0644); err != nil {
+			return "", err
+		}
+		if all {
+			return fmt.Sprintf("edited %s: %d replacements", path, n), nil
+		}
+		return editedMsg(path, lineOf(s, strings.Index(s, old)), newText), nil
 	}
-	if n > 1 && !all {
-		return "", fmt.Errorf("old text matches %d times in %s; add more context or set all", n, path)
+	lines := strings.Split(s, "\n")
+	oldLines := splitLines(old)
+	hits := matchLines(lines, oldLines)
+	if len(hits) == 1 || (len(hits) > 1 && all) {
+		newLines := splitLines(newText)
+		var out []string
+		prev := 0
+		for _, i := range hits {
+			out = append(out, lines[prev:i]...)
+			out = append(out, newLines...)
+			prev = i + len(oldLines)
+		}
+		out = append(out, lines[prev:]...)
+		if err := os.WriteFile(path, []byte(strings.Join(out, "\n")), 0644); err != nil {
+			return "", err
+		}
+		if all {
+			return fmt.Sprintf("edited %s: %d replacements", path, len(hits)), nil
+		}
+		return editedMsg(path, hits[0]+1, newText), nil
 	}
-	if all {
-		s = strings.ReplaceAll(s, old, newS)
-	} else {
-		s = strings.Replace(s, old, newS, 1)
+	if len(hits) > 1 {
+		var nums []string
+		for _, i := range hits {
+			nums = append(nums, strconv.Itoa(i+1))
+		}
+		return "", fmt.Errorf("old text matches %d times in %s (lines %s); add more context or set all", len(hits), path, strings.Join(nums, ", "))
 	}
-	if err := os.WriteFile(path, []byte(s), 0644); err != nil {
-		return "", err
+	if i := closestLine(lines, oldLines); i >= 0 {
+		return "", fmt.Errorf("old text not found in %s. Closest match at line %d:\n%s", path, i+1, numberedContext(splitLines(s), i))
 	}
-	return fmt.Sprintf("edited %s (%d replacement(s))", path, n), nil
+	return "", fmt.Errorf("old text not found in %s. Read the file again: it may have changed.", path)
 }
 
 var (

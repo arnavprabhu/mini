@@ -172,19 +172,20 @@ func TestEdit(t *testing.T) {
 	os.WriteFile(p, []byte("one two one three one"), 0644)
 	a := map[string]any{"path": p, "old": "one", "new": "1"}
 
-	if _, err := toolEdit(context.Background(), a); err == nil || !strings.Contains(err.Error(), "matches 3 times") {
-		t.Errorf("ambiguous without all: %v", err)
+	wantErr := "old text matches 3 times in " + p + " (lines 1, 1, 1); add more context or set all"
+	if _, err := toolEdit(context.Background(), a); err == nil || err.Error() != wantErr {
+		t.Errorf("ambiguous without all: %v, want %q", err, wantErr)
 	}
 	a["all"] = true
 	got, err := toolEdit(context.Background(), a)
-	if err != nil || got != "edited "+p+" (3 replacement(s))" {
+	if err != nil || got != "edited "+p+": 3 replacements" {
 		t.Fatalf("all: %q %v", got, err)
 	}
 	if b, _ := os.ReadFile(p); string(b) != "1 two 1 three 1" {
 		t.Errorf("wrong content: %q", b)
 	}
 	a["old"], a["new"], a["all"] = "two", "2", false
-	if got, err := toolEdit(context.Background(), a); err != nil || got != "edited "+p+" (1 replacement(s))" {
+	if got, err := toolEdit(context.Background(), a); err != nil || got != "edited "+p+": line 1" {
 		t.Fatalf("single: %q %v", got, err)
 	}
 	a["old"] = "nope"
@@ -194,6 +195,51 @@ func TestEdit(t *testing.T) {
 	a["old"] = ""
 	if _, err := toolEdit(context.Background(), a); err == nil || err.Error() != "old text is empty" {
 		t.Errorf("empty old: %v", err)
+	}
+}
+
+func TestEditTolerant(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "f.txt")
+	os.WriteFile(p, []byte("start\nfoo  \nbar\t\nend\n"), 0644)
+	got, err := toolEdit(context.Background(), map[string]any{"path": p, "old": "foo\nbar", "new": "new1\nnew2"})
+	if err != nil || got != "edited "+p+": lines 2-3" {
+		t.Fatalf("got %q %v", got, err)
+	}
+	if b, _ := os.ReadFile(p); string(b) != "start\nnew1\nnew2\nend\n" {
+		t.Errorf("content = %q", b)
+	}
+}
+
+func TestEditTolerantAmbiguousAndAll(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "f.txt")
+	os.WriteFile(p, []byte("x \ny\nx\t\ny\n"), 0644)
+	a := map[string]any{"path": p, "old": "x\ny", "new": "z"}
+	wantErr := "old text matches 2 times in " + p + " (lines 1, 3); add more context or set all"
+	if _, err := toolEdit(context.Background(), a); err == nil || err.Error() != wantErr {
+		t.Fatalf("ambiguous: %v, want %q", err, wantErr)
+	}
+	a["all"] = true
+	if got, err := toolEdit(context.Background(), a); err != nil || got != "edited "+p+": 2 replacements" {
+		t.Fatalf("all: %q %v", got, err)
+	}
+	if b, _ := os.ReadFile(p); string(b) != "z\nz\n" {
+		t.Errorf("content = %q", b)
+	}
+}
+
+func TestEditClosestMatch(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "f.txt")
+	os.WriteFile(p, []byte("alpha\nbravo\ncharlie\ndelta\n"), 0644)
+	_, err := toolEdit(context.Background(), map[string]any{"path": p, "old": "bravo\nnope", "new": "x"})
+	want := "old text not found in " + p + ". Closest match at line 2:\n" +
+		"     1\talpha\n     2\tbravo\n     3\tcharlie\n     4\tdelta\n"
+	if err == nil || err.Error() != want {
+		t.Errorf("got %v, want %q", err, want)
+	}
+	_, err = toolEdit(context.Background(), map[string]any{"path": p, "old": "zzz", "new": "x"})
+	want = "old text not found in " + p + ". Read the file again: it may have changed."
+	if err == nil || err.Error() != want {
+		t.Errorf("no closest: got %v, want %q", err, want)
 	}
 }
 
