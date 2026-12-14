@@ -2,11 +2,13 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestEdWidth(t *testing.T) {
@@ -335,6 +337,419 @@ func TestReadLineTab(t *testing.T) {
 		t.Fatalf("ambiguous: got (%q, %v), want (/c, true)", line, ok)
 	}
 	for _, want := range []string{"/clear", "/code"} {
+		if !strings.Contains(out.String(), "\x1b[2m"+want+"\x1b[0m") {
+			t.Errorf("candidate %s not listed dim in %q", want, out.String())
+		}
+	}
+}
+
+// edTestSetMenu replaces the slash command menu for one test.
+func edTestSetMenu(t *testing.T, menu []pickItem) {
+	t.Helper()
+	old := slashMenu
+	slashMenu = menu
+	t.Cleanup(func() { slashMenu = old })
+}
+
+// edTestDelayed feeds each part after a pause, so a lone Esc byte times out
+// before the next key arrives.
+func edTestDelayed(parts ...string) <-chan byte {
+	ch := make(chan byte, 4096)
+	go func() {
+		defer close(ch)
+		for _, p := range parts {
+			for i := 0; i < len(p); i++ {
+				ch <- p[i]
+			}
+			time.Sleep(80 * time.Millisecond)
+		}
+	}()
+	return ch
+}
+
+// edTestSetArgs replaces the slash argument completer for one test.
+func edTestSetArgs(t *testing.T, f func(string) []string) {
+	t.Helper()
+	old := slashArgs
+	slashArgs = f
+	t.Cleanup(func() { slashArgs = old })
+}
+
+// edTestLastFrame returns the text written by the last redraw.
+func edTestLastFrame(s string) string {
+	if i := strings.LastIndex(s, "\x1b[J"); i >= 0 {
+		return s[i+len("\x1b[J"):]
+	}
+	return s
+}
+
+func TestReadLineSlashMenu(t *testing.T) {
+	edTestSetMenu(t, []pickItem{
+		{"/model", "Select a model"},
+		{"/models", "List models"},
+		{"/effort", "Set reasoning effort"},
+	})
+	var out bytes.Buffer
+	line, ok := readLine(feedBytes("/mo\r"), &out, "› ", "", nil, 80)
+	if !ok || line != "/model" {
+		t.Fatalf("incomplete command: got (%q, %v), want (/model, true)", line, ok)
+	}
+	s := out.String()
+	if !strings.Contains(s, "/model") || !strings.Contains(s, dim("Select a model")) {
+		t.Errorf("menu did not show /model with its dim note: %q", s)
+	}
+	if !strings.Contains(s, "› /model") {
+		t.Errorf("selected menu row not marked: %q", s)
+	}
+	if tail := s[strings.LastIndex(s, "Select a model"):]; strings.Contains(tail, "Set reasoning effort") {
+		t.Errorf("menu showed a non-matching command: %q", tail)
+	}
+
+	// A typed full command name runs as it is, even when another command
+	// sorts first in the filtered menu.
+	edTestSetMenu(t, []pickItem{
+		{"/models", "List models"},
+		{"/model", "Select a model"},
+	})
+	out.Reset()
+	line, ok = readLine(feedBytes("/model\r"), &out, "› ", "", nil, 80)
+	if !ok || line != "/model" {
+		t.Errorf("full command: got (%q, %v), want (/model, true)", line, ok)
+	}
+	out.Reset()
+	line, ok = readLine(feedBytes("/mod\r"), &out, "› ", "", nil, 80)
+	if !ok || line != "/models" {
+		t.Errorf("prefix runs selected command: got (%q, %v), want (/models, true)", line, ok)
+	}
+}
+
+func TestReadLineSlashMenuNavigation(t *testing.T) {
+	edTestSetMenu(t, []pickItem{
+		{"/model", "Select a model"},
+		{"/models", "List models"},
+		{"/effort", "Set reasoning effort"},
+	})
+	for _, c := range []struct {
+		name, input, want string
+		hist              []string
+	}{
+		{"down selects second then tab fills", "/m\x1b[B\t\r", "/models ", []string{"/effort"}},
+		{"up stops at top and beats history", "/\x1b[A\t\r", "/model ", []string{"/effort"}},
+		{"down then up back to first", "/m\x1b[B\x1b[A\t\r", "/model ", nil},
+		{"tab replaces buffer with command and space", "/ef\t\r", "/effort ", nil},
+	} {
+		var out bytes.Buffer
+		line, ok := readLine(feedBytes(c.input), &out, "› ", "", c.hist, 80)
+		if !ok || line != c.want {
+			t.Errorf("%s: got (%q, %v), want (%q, true)", c.name, line, ok, c.want)
+		}
+	}
+}
+
+func TestReadLineSlashMenuEsc(t *testing.T) {
+	edTestSetMenu(t, []pickItem{
+		{"/model", "Select a model"},
+		{"/models", "List models"},
+	})
+	var out bytes.Buffer
+	line, ok := readLine(edTestDelayed("/mo", "\x1b", "\r"), &out, "› ", "", nil, 80)
+	if !ok || line != "/mo" {
+		t.Fatalf("esc then enter: got (%q, %v), want (/mo, true)", line, ok)
+	}
+	s := out.String()
+	if i := strings.LastIndex(s, "Select a model"); i < 0 || !strings.Contains(s[i:], "\x1b[J") {
+		t.Errorf("menu was not cleared after esc: %q", s)
+	}
+	// The menu stays closed for the rest of the line.
+	out.Reset()
+	line, ok = readLine(edTestDelayed("/mo", "\x1b", "d\r"), &out, "› ", "", nil, 80)
+	if !ok || line != "/mod" {
+		t.Errorf("menu reopened after esc: got (%q, %v), want (/mod, true)", line, ok)
+	}
+}
+
+func TestReadLineSlashMenuLeavesWord(t *testing.T) {
+	edTestSetMenu(t, []pickItem{{"/model", "Select a model"}})
+	var out bytes.Buffer
+	line, ok := readLine(feedBytes("/mo x\r"), &out, "› ", "", nil, 80)
+	if !ok || line != "/mo x" {
+		t.Fatalf("got (%q, %v), want (/mo x, true)", line, ok)
+	}
+	if f := edTestLastFrame(out.String()); strings.Contains(f, "Select a model") {
+		t.Errorf("menu still shown after a space: %q", f)
+	}
+	// With a space in the buffer, Up browses history as before.
+	out.Reset()
+	line, ok = readLine(feedBytes("/mo \x1b[A\r"), &out, "› ", "", []string{"prev"}, 80)
+	if !ok || line != "prev" {
+		t.Errorf("up after space: got (%q, %v), want (prev, true)", line, ok)
+	}
+}
+
+func TestReadLineSlashMenuErasedOnReturn(t *testing.T) {
+	edTestSetMenu(t, []pickItem{{"/model", "Select a model"}})
+	var out bytes.Buffer
+	line, ok := readLine(feedBytes("/mo\r"), &out, "› ", "", nil, 80)
+	if !ok || line != "/model" {
+		t.Fatalf("got (%q, %v), want (/model, true)", line, ok)
+	}
+	s := out.String()
+	note := strings.LastIndex(s, "Select a model")
+	erase := strings.LastIndex(s, "\x1b[1B\r\x1b[J")
+	if note < 0 || erase < note {
+		t.Errorf("menu was not erased before return (note %d, erase %d): %q", note, erase, s)
+	}
+	// A channel that closes while the menu is up also erases it.
+	out.Reset()
+	ch := make(chan byte, 8)
+	for _, b := range []byte("/mo") {
+		ch <- b
+	}
+	close(ch)
+	line, ok = readLine(ch, &out, "› ", "", nil, 80)
+	if ok || line != "" {
+		t.Fatalf("closed input: got (%q, %v), want cancel", line, ok)
+	}
+	s = out.String()
+	note = strings.LastIndex(s, "Select a model")
+	erase = strings.LastIndex(s, "\x1b[1B\r\x1b[J")
+	if note < 0 || erase < note {
+		t.Errorf("menu left on screen after channel closed (note %d, erase %d): %q", note, erase, s)
+	}
+}
+
+func TestReadLineSlashMenuRows(t *testing.T) {
+	menu := make([]pickItem, 12)
+	for i := range menu {
+		menu[i] = pickItem{
+			label: fmt.Sprintf("/cmd%02d", i),
+			note:  fmt.Sprintf("note %d", i),
+		}
+	}
+	edTestSetMenu(t, menu)
+	var out bytes.Buffer
+	line, ok := readLine(feedBytes("/\r"), &out, "› ", "", nil, 80)
+	if !ok || line != "/cmd00" {
+		t.Fatalf("got (%q, %v), want (/cmd00, true)", line, ok)
+	}
+	s := out.String()
+	if !strings.Contains(s, "/cmd00") || !strings.Contains(s, "/cmd07") {
+		t.Errorf("first eight rows missing: %q", s)
+	}
+	if strings.Contains(s, "/cmd08") {
+		t.Errorf("menu showed more than eight rows: %q", s)
+	}
+	// Moving past the visible rows scrolls the menu.
+	out.Reset()
+	line, ok = readLine(feedBytes("/"+strings.Repeat("\x1b[B", 9)+"\t\r"), &out, "› ", "", nil, 80)
+	if !ok || line != "/cmd09 " {
+		t.Errorf("scrolled menu: got (%q, %v), want (/cmd09 , true)", line, ok)
+	}
+	if !strings.Contains(out.String(), "› /cmd09") {
+		t.Errorf("scrolled selected row not marked: %q", out.String())
+	}
+}
+
+func TestReadLineSlashMenuNil(t *testing.T) {
+	edTestSetMenu(t, nil)
+	var out bytes.Buffer
+	line, ok := readLine(feedBytes("/mo\r"), &out, "› ", "", nil, 80)
+	if !ok || line != "/mo" {
+		t.Fatalf("got (%q, %v), want (/mo, true)", line, ok)
+	}
+	out.Reset()
+	line, ok = readLine(feedBytes("/mo\x1b[A\r"), &out, "› ", "", []string{"/prev"}, 80)
+	if !ok || line != "/prev" {
+		t.Errorf("history with nil menu: got (%q, %v), want (/prev, true)", line, ok)
+	}
+}
+
+func TestReadLineHistoryWithSlashMenu(t *testing.T) {
+	edTestSetMenu(t, []pickItem{
+		{"/model", "Select a model"},
+		{"/models", "List models"},
+		{"/thinking", "Set thinking level"},
+	})
+	hist := []string{"hello", "/model", "/thinking high", "world"}
+	up := "\x1b[A"
+
+	// Walking up through the history must not stop on a recalled command.
+	var out bytes.Buffer
+	line, ok := readLine(feedBytes(strings.Repeat(up, 4)+"\r"), &out, "› ", "", hist, 80)
+	if !ok || line != "hello" {
+		t.Fatalf("four ups: got (%q, %v), want (hello, true)", line, ok)
+	}
+
+	// Up twice and down twice returns to the empty line.
+	out.Reset()
+	line, ok = readLine(feedBytes(up+up+"\x1b[B\x1b[B\r"), &out, "› ", "", hist, 80)
+	if !ok || line != "" {
+		t.Errorf("up twice, down twice: got (%q, %v), want (empty, true)", line, ok)
+	}
+
+	// Down also keeps walking the history out of a recalled command.
+	out.Reset()
+	line, ok = readLine(feedBytes(strings.Repeat(up, 3)+"\x1b[B\r"), &out, "› ", "", hist, 80)
+	if !ok || line != "/thinking high" {
+		t.Errorf("down from recalled /model: got (%q, %v), want (/thinking high, true)", line, ok)
+	}
+
+	// Enter on a recalled command returns exactly the recalled text, with no menu.
+	out.Reset()
+	line, ok = readLine(feedBytes(strings.Repeat(up, 3)+"\r"), &out, "› ", "", hist, 80)
+	if !ok || line != "/model" {
+		t.Errorf("enter on recalled /model: got (%q, %v), want (/model, true)", line, ok)
+	}
+	if strings.Contains(out.String(), "Select a model") || strings.Contains(out.String(), "List models") {
+		t.Errorf("menu opened for a recalled command: %q", out.String())
+	}
+
+	// Typing one character after a recall clears the history mark and opens the menu.
+	out.Reset()
+	line, ok = readLine(feedBytes(strings.Repeat(up, 3)+"s\r"), &out, "› ", "", hist, 80)
+	if !ok || line != "/models" {
+		t.Errorf("edit recalled /model: got (%q, %v), want (/models, true)", line, ok)
+	}
+	if !strings.Contains(out.String(), dim("List models")) {
+		t.Errorf("menu did not open after editing a recalled command: %q", out.String())
+	}
+
+	// Backspace on a recalled command clears the mark too.
+	out.Reset()
+	line, ok = readLine(feedBytes(up+"\x7f\r"), &out, "› ", "", []string{"/modelsx"}, 80)
+	if !ok || line != "/models" {
+		t.Errorf("backspace after recall: got (%q, %v), want (/models, true)", line, ok)
+	}
+	if !strings.Contains(out.String(), dim("List models")) {
+		t.Errorf("menu did not open after Backspace on a recalled command: %q", out.String())
+	}
+
+	// Tab completion also clears the history mark.
+	out.Reset()
+	line, ok = readLine(feedBytes(up+"\t\r"), &out, "› ", "", []string{"/mod"}, 80)
+	if !ok || line != "/model" {
+		t.Errorf("tab after recall: got (%q, %v), want (/model, true)", line, ok)
+	}
+	if !strings.Contains(out.String(), dim("Select a model")) {
+		t.Errorf("menu did not open after Tab completion: %q", out.String())
+	}
+
+	// Esc closes the menu; clearing to an empty line lets a fresh / open it again.
+	edTestSetMenu(t, []pickItem{
+		{"/model", "Select a model"},
+		{"/models", "List models"},
+	})
+	out.Reset()
+	line, ok = readLine(edTestDelayed("/", "\x1b", "\x15/", "\r"), &out, "› ", "", nil, 80)
+	if !ok || line != "/model" {
+		t.Fatalf("esc then new slash: got (%q, %v), want (/model, true)", line, ok)
+	}
+	if n := strings.Count(out.String(), "Select a model"); n != 2 {
+		t.Errorf("menu opened %d times, want 2 (before Esc and after Ctrl-U /): %q", n, out.String())
+	}
+}
+
+func TestReadLineSlashPasteAndUnknown(t *testing.T) {
+	edTestSetMenu(t, []pickItem{
+		{"/model", "Select a model"},
+		{"/thinking", "Set thinking level"},
+	})
+	var out bytes.Buffer
+	line, ok := readLine(feedBytes("\x1b[200~/usr/local/bin\x1b[201~\r"), &out, "› ", "", nil, 80)
+	if !ok || line != "/usr/local/bin" {
+		t.Errorf("pasted path: got (%q, %v), want (/usr/local/bin, true)", line, ok)
+	}
+	out.Reset()
+	line, ok = readLine(feedBytes("/zzz\r"), &out, "› ", "", nil, 80)
+	if !ok || line != "/zzz" {
+		t.Errorf("unknown command: got (%q, %v), want (/zzz, true)", line, ok)
+	}
+}
+
+func TestEdCompleteArgs(t *testing.T) {
+	edTestSetArgs(t, func(cmd string) []string {
+		switch cmd {
+		case "/model":
+			return []string{"GPT-4o", "gpt-4-turbo", "claude-opus", "llama-4o"}
+		case "/effort":
+			return []string{"low", "medium", "high"}
+		}
+		return nil
+	})
+	for _, c := range []struct {
+		name, in, want string
+		cands          int
+	}{
+		{"single candidate filled", "/effort m", "/effort medium", 0},
+		{"case-insensitive single", "/model CLAUDE", "/model claude-opus", 0},
+		{"contains fallback single", "/model turbo", "/model gpt-4-turbo", 0},
+		{"contains fallback case-insensitive", "/model OPUS", "/model claude-opus", 0},
+		{"several fill common prefix and list", "/model gpt", "/model GPT-4", 2},
+		{"empty prefix lists all", "/effort ", "/effort ", 3},
+		{"no match keeps buffer", "/effort z", "/effort z", 0},
+	} {
+		buf := []rune(c.in)
+		nb, pos, cands := edComplete(buf, len(buf), nil)
+		if string(nb) != c.want || len(cands) != c.cands {
+			t.Errorf("%s: got (%q, %d cands), want (%q, %d cands)",
+				c.name, nb, len(cands), c.want, c.cands)
+		}
+		if pos != len(nb) && c.cands == 0 {
+			t.Errorf("%s: cursor %d, want %d", c.name, pos, len(nb))
+		}
+	}
+	buf := []rune("/model gpt")
+	_, _, cands := edComplete(buf, len(buf), nil)
+	if !reflect.DeepEqual(cands, []string{"GPT-4o", "gpt-4-turbo"}) {
+		t.Errorf("candidates = %q", cands)
+	}
+	// nil args for a command leaves the normal completion in place.
+	buf = []rune("/other foo")
+	nb, _, _ := edComplete(buf, len(buf), func(string) []string { return []string{"foo.go"} })
+	if string(nb) != "/other foo.go" {
+		t.Errorf("nil args fallback: got %q, want /other foo.go", nb)
+	}
+	// Empty non-nil args: no completion.
+	edTestSetArgs(t, func(string) []string { return []string{} })
+	buf = []rune("/model x")
+	nb, _, cands = edComplete(buf, len(buf), nil)
+	if string(nb) != "/model x" || cands != nil {
+		t.Errorf("empty args: got (%q, %q)", nb, cands)
+	}
+}
+
+func TestReadLineArgComplete(t *testing.T) {
+	edTestSetArgs(t, func(cmd string) []string {
+		switch cmd {
+		case "/model":
+			return []string{"GPT-4o", "gpt-4-turbo", "claude-opus"}
+		case "/effort":
+			return []string{"low", "medium", "high"}
+		}
+		return nil
+	})
+	edTestSetMenu(t, nil)
+	var out bytes.Buffer
+	line, ok := readLine(feedBytes("/effort l\t\r"), &out, "› ", "", nil, 80)
+	if !ok || line != "/effort low" {
+		t.Fatalf("single arg: got (%q, %v), want (/effort low, true)", line, ok)
+	}
+	out.Reset()
+	line, ok = readLine(feedBytes("/model gpt\t\r"), &out, "› ", "", nil, 80)
+	if !ok || line != "/model GPT-4" {
+		t.Fatalf("common arg prefix: got (%q, %v), want (/model GPT-4, true)", line, ok)
+	}
+	for _, want := range []string{"GPT-4o", "gpt-4-turbo"} {
+		if !strings.Contains(out.String(), "\x1b[2m"+want+"\x1b[0m") {
+			t.Errorf("candidate %s not listed dim in %q", want, out.String())
+		}
+	}
+	out.Reset()
+	line, ok = readLine(feedBytes("/effort \t\r"), &out, "› ", "", nil, 80)
+	if !ok || line != "/effort " {
+		t.Fatalf("list all args: got (%q, %v), want (/effort , true)", line, ok)
+	}
+	for _, want := range []string{"low", "medium", "high"} {
 		if !strings.Contains(out.String(), "\x1b[2m"+want+"\x1b[0m") {
 			t.Errorf("candidate %s not listed dim in %q", want, out.String())
 		}
