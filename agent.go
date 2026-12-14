@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -335,12 +334,17 @@ func (u *usage) add(v usage) {
 // summaryPrompt asks the model for a summary the work can continue from.
 const summaryPrompt = `Summarize this conversation so that the work can continue from the summary alone. Include: what the user asked for and decided; what was done (files changed, commands run and their results); what is still to do; and the facts needed to continue (paths, names, errors, open questions). Be complete and compact.`
 
-// compact replaces the history with a summary of it; on failure it is unchanged.
-func compact(ctx context.Context, history *[]map[string]any, cfg config) error {
+// compactWith replaces the history with a summary of it, with extra instructions
+// from the user about what to keep; on failure it is unchanged.
+func compactWith(ctx context.Context, history *[]map[string]any, cfg config, instructions string) error {
 	if len(*history) == 0 {
 		return nil
 	}
-	msgs := append(messagesFor(*history), map[string]any{"role": "user", "content": summaryPrompt})
+	request := summaryPrompt
+	if instructions != "" {
+		request += "\n\nAdditional instructions from the user about what to keep:\n" + instructions
+	}
+	msgs := append(messagesFor(*history), map[string]any{"role": "user", "content": request})
 	uiWait("compacting")
 	text, u, err := complete(ctx, cfg, msgs)
 	uiWait("")
@@ -353,9 +357,14 @@ func compact(ctx context.Context, history *[]map[string]any, cfg config) error {
 	sessionStats.add(u)
 	sessionStats.last = 0 // the next request measures the new context
 	n := len(*history)
-	*history = []map[string]any{{"role": "user", "content": "Summary of the conversation so far:\n" + text}}
+	*history = []map[string]any{{"role": "user", "content": sessSummaryPrefix + "\n" + text}}
 	fmt.Fprintln(os.Stderr, dim(compactedLine(n)))
 	return nil
+}
+
+// compact replaces the history with a summary of it; on failure it is unchanged.
+func compact(ctx context.Context, history *[]map[string]any, cfg config) error {
+	return compactWith(ctx, history, cfg, "")
 }
 
 // compactedLine is the note printed after a successful compaction.
@@ -427,33 +436,4 @@ func run(ctx context.Context, history *[]map[string]any, cfg config) error {
 		}
 	}
 	return fmt.Errorf("step limit (%d) reached", limit)
-}
-
-// sessionPath is the history file for this directory: ~/.local/share/mini/<hash>.json.
-func sessionPath() string {
-	cwd, _ := os.Getwd()
-	sum := sha256.Sum256([]byte(cwd))
-	return filepath.Join(homeDir(), ".local", "share", "mini", fmt.Sprintf("%x", sum)[:12]+".json")
-}
-
-// saveSession writes the history as JSON for "-c" to load later.
-func saveSession(history []map[string]any) {
-	b, err := json.Marshal(history)
-	if err != nil {
-		return
-	}
-	p := sessionPath()
-	os.MkdirAll(filepath.Dir(p), 0755)
-	os.WriteFile(p, b, 0644)
-}
-
-// loadSession reads the saved history of this directory; empty when there is none.
-func loadSession() []map[string]any {
-	var history []map[string]any
-	b, err := os.ReadFile(sessionPath())
-	if err != nil {
-		return nil
-	}
-	json.Unmarshal(b, &history)
-	return history
 }

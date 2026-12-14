@@ -144,12 +144,13 @@ func TestSessionSavedAfterActions(t *testing.T) {
 		t.Fatalf("after a failed /compact: %v", got)
 	}
 
-	// /clear saves an empty history.
+	// /clear clears the history; an empty history is not written, so the
+	// existing session file stays as it is.
 	if !slashCommand("/clear", &cfg, &history) {
 		t.Fatal("/clear quit the session")
 	}
-	if got := loadSession(); len(got) != 0 {
-		t.Fatalf("after /clear: %v", got)
+	if got := loadSession(); len(got) != 1 || !strings.HasPrefix(got[0]["content"].(string), "Summary of the conversation") {
+		t.Fatalf("after /clear (the saved session should stay): %v", got)
 	}
 }
 
