@@ -201,6 +201,26 @@ func assistantMessage(text, reason, reasonField string, calls []call) map[string
 	return msg
 }
 
+// saveCut clips s to max bytes. When it is too long, the full text is first saved
+// to a new file in the temp directory and the cut marker names that file.
+func saveCut(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	f, err := os.CreateTemp(os.TempDir(), "mini-*.txt")
+	if err != nil {
+		return clip(s, max)
+	}
+	path := f.Name()
+	_, werr := f.WriteString(s)
+	cerr := f.Close()
+	if werr != nil || cerr != nil {
+		return clip(s, max)
+	}
+	half := max / 2
+	return s[:half] + fmt.Sprintf("\n…[%d bytes cut; full output in %s]…\n", len(s)-max, path) + s[len(s)-half:]
+}
+
 // runCall runs one tool call and returns its clipped result.
 func runCall(ctx context.Context, c call) string {
 	t := findTool(c.name)
@@ -221,7 +241,7 @@ func runCall(ctx context.Context, c call) string {
 		if err != nil {
 			return "error: " + err.Error()
 		}
-		return clip(res, 30000)
+		return saveCut(res, 30000)
 	}
 }
 

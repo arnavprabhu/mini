@@ -124,6 +124,36 @@ func TestSystemPromptInstructions(t *testing.T) {
 	}
 }
 
+func TestSaveCut(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TMPDIR", dir)
+	if got := saveCut("short", 10); got != "short" {
+		t.Errorf("short text changed: %q", got)
+	}
+	long := strings.Repeat("0123456789", 10)
+	got := saveCut(long, 20)
+	if !strings.HasPrefix(got, long[:10]) || !strings.HasSuffix(got, long[90:]) {
+		t.Errorf("head or tail missing: %q", got)
+	}
+	const marker = "…[80 bytes cut; full output in "
+	i := strings.Index(got, marker)
+	if i < 0 {
+		t.Fatalf("marker missing: %q", got)
+	}
+	path := got[i+len(marker):]
+	if j := strings.Index(path, "]…"); j >= 0 {
+		path = path[:j]
+	} else {
+		t.Fatalf("marker not closed: %q", got)
+	}
+	if filepath.Dir(path) != dir || !strings.HasPrefix(filepath.Base(path), "mini-") || !strings.HasSuffix(path, ".txt") {
+		t.Errorf("unexpected file path %q", path)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != long {
+		t.Errorf("saved file = %q, %v", data, err)
+	}
+}
+
 func TestGitBranchNoRepo(t *testing.T) {
 	if got := gitBranch(t.TempDir()); got != "" {
 		t.Errorf("branch of a non-repo = %q, want empty", got)
