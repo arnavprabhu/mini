@@ -36,12 +36,12 @@ With Go installed:
 
 ## Windows
 
-The API key goes in `%USERPROFILE%\.config\mini\key` (or set `MINI_API_KEY`),
-next to the other files under `%USERPROFILE%\.config\mini\`. Commands run
-through Git Bash when it is installed; otherwise `mini` uses PowerShell, and
-the model is told to write PowerShell in the `bash` tool. Use a terminal with
-ANSI support: Windows Terminal, or any console on Windows 10 version 1511 or
-later.
+Settings and provider keys go in `%USERPROFILE%\.config\mini\config` (see
+Configuration). The legacy key file `%USERPROFILE%\.config\mini\key` still works
+for `opencode`. Commands run through Git Bash when it is installed; otherwise
+`mini` uses PowerShell, and the model is told to write PowerShell in the `bash`
+tool. Use a terminal with ANSI support: Windows Terminal, or any console on
+Windows 10 version 1511 or later.
 
 ## Build
 
@@ -54,26 +54,73 @@ later.
     mini -p "prompt"         one-shot: run the agent until it finishes, then exit
     mini <tool> [args...]    run one tool directly and print its result
 
-Flags: `-m <model>` model id · `-code` codemode on · `-c` continue the last
-session of this directory · `-v` show the model's reasoning · `-version` print
-the version and exit. If stdin is not a terminal and `-p` is empty, stdin is
-the prompt.
+Flags: `-m <ref>` or `-model <ref>` model, `provider/model` or
+`provider/model:level` · `-provider <name>` provider · `-thinking <level>`
+thinking level · `-list-models [filter]` list the provider's models and exit ·
+`-code` codemode on · `-c` continue the last session of this directory · `-r`
+start with the session picker · `-v` show the model's reasoning · `-version`
+print the version and exit. If stdin is not a terminal and `-p` is empty, stdin
+is the prompt; `-r` with `-p` or piped input is an error (exit status 2).
 
 ## Configuration
 
 A setting comes from the environment first, then from `~/.config/mini/config`
-(`NAME=value` lines; blank lines and `#` comments are ignored), then the default.
+(`NAME=value` lines at the top; blank lines and `#` comments are ignored), then
+the default. Provider sections follow the top settings:
+
+    MINI_PROVIDER=opencode
+    MINI_MODEL=deepseek-v4.1-flash
+    MINI_EFFORT=high
+
+    [openrouter]
+    key=<your-key>
+    model=<model-id>
+
+    [local]
+    url=http://127.0.0.1:8000/v1
+    key=<optional-key>
+    model=<model-id>
+
+A `[provider]` section has `url`, `key` and `model`. Built-in providers are
+below; any other section with a `url` is a custom provider. `/login` saves a
+key into the config file and `/logout` removes the stored key.
+
+| provider | base URL | key |
+|---|---|---|
+| `opencode` | `https://opencode.ai/inference/go/openai/v1` | `MINI_API_KEY`, `[opencode] key`, or `~/.config/mini/key` |
+| `openai` | `https://api.openai.com/v1` | `[openai] key` or `OPENAI_API_KEY` |
+| `openrouter` | `https://openrouter.ai/api/v1` | `[openrouter] key` or `OPENROUTER_API_KEY` |
+| `deepseek` | `https://api.deepseek.com/v1` | `[deepseek] key` or `DEEPSEEK_API_KEY` |
+| `groq` | `https://api.groq.com/openai/v1` | `[groq] key` or `GROQ_API_KEY` |
+| `gemini` | `https://generativelanguage.googleapis.com/v1beta/openai` | `[gemini] key` or `GEMINI_API_KEY` |
+| `ollama` | `http://localhost:11434/v1` | none needed |
+| `lmstudio` | `http://localhost:1234/v1` | none needed |
+| `llamacpp` | `http://localhost:8080/v1` | none needed |
+| custom `[name]` | its `url` | its `key` (optional) |
+
+For `opencode` the key comes from `MINI_API_KEY`, then `[opencode] key`, then a
+top-level `MINI_API_KEY`, then `~/.config/mini/key`. Other providers use their
+section `key` or their own environment variable above. `MINI_API_KEY` is only
+ever used for `opencode` and for a server configured with `MINI_BASE_URL`.
 
 | variable | default | meaning |
 |---|---|---|
-| `MINI_BASE_URL` | `https://opencode.ai/inference/go/openai/v1` | OpenAI-compatible base URL |
-| `MINI_MODEL` | `deepseek-v4.1-flash` | model id |
-| `MINI_API_KEY` | contents of `~/.config/mini/key`, trimmed | bearer token |
-| `MINI_EFFORT` | `high` | sent as `reasoning_effort`; `none` leaves it out |
+| `MINI_PROVIDER` | `opencode` | provider name |
+| `MINI_BASE_URL` | provider URL | OpenAI-compatible base URL |
+| `MINI_MODEL` | provider model | model id |
+| `MINI_API_KEY` | `opencode` key file | key for `opencode` or a `MINI_BASE_URL` server |
+| `MINI_EFFORT` | `high` | thinking level; `off` (or `none`) sends no thinking setting |
 | `MINI_CODE` | off | `1` turns codemode on |
 | `MINI_THINK` | off | `1` shows the model's reasoning |
 | `MINI_STEPS` | `200` | maximum model responses in one run |
 | `MINI_CONTEXT` | `200000` | context size above which the history is compacted |
+
+Use `/login` to save a provider key, `/model [ref]` to choose a model (`model`,
+`provider/model`, each with optional `:level`) and `/thinking [level]` (alias
+`/effort`) to set the thinking level. Without an argument they open a picker.
+The flags `-m`/`-model`, `-provider`, `-thinking` and `-list-models` use the same
+provider/model references. Command-line flags apply to this run only; `/reload`
+re-reads the config file and drops those flag overrides.
 
 ## Tools
 
@@ -98,7 +145,7 @@ with the directory of the `mini` binary), so a script can chain, loop and filter
 Answer text is rendered as Markdown on a terminal and written unchanged when
 piped; long lines are wrapped at word boundaries, and the continuation lines of
 a bullet or numbered item line up under its text. Reasoning is hidden unless
-you turn it on (`-v`, `MINI_THINK=1` or `/think`). While the model works, a
+you turn it on (`-v`, `MINI_THINK=1` or `/reasoning`). While the model works, a
 spinner status line shows what it is doing; text typed during a run is shown at
 its end and becomes the start of the next prompt, and Backspace corrects it. Tool calls get a header with their
 arguments and a short preview of the result. In the header, a path inside the
@@ -111,36 +158,62 @@ cached tokens and time.
 
 ## Keys (interactive editor)
 
-Enter submits · Alt+Enter inserts a newline · Backspace, Ctrl-W, Ctrl-U delete the
-char, word or line before the cursor · Ctrl-K deletes to the end of the line ·
-Ctrl-A / Ctrl-E jump to start / end · Ctrl-L clears the screen · arrows, Home, End
-move the cursor and recall history (Up/Down also move between the lines of a
-multi-line buffer, reaching history only from the first and last line) ·
-Alt-B / Alt-F and Ctrl-Left / Ctrl-Right move by word · Tab completes a `/command`
-at the start of a line and file paths elsewhere, listing the candidates when
-there are several · paste is bracketed and keeps its newlines. Ctrl-C clears the
-line and quits when empty; while a turn runs, Ctrl-C or Esc interrupts it and
-text typed meanwhile starts the next prompt. Ctrl-D quits. Submitted lines are
-kept in `~/.local/share/mini/history` (the last 1000) across sessions.
+Enter submits · Alt+Enter inserts a newline · Backspace deletes the character
+before the cursor · Ctrl-W deletes the word before it · Ctrl-U clears the line ·
+Ctrl-K deletes to the end of the line · Ctrl-A / Ctrl-E jump to start / end ·
+Ctrl-L clears the screen · Left/Right move the cursor · Up/Down move between
+lines and then recall history · Alt-B / Alt-F and Ctrl-Left / Ctrl-Right move
+by word · Home / End jump to start / end · Tab completes a `/command`, its
+argument and file paths, listing the candidates when there are several · paste
+is bracketed and keeps its newlines. Typing `/` opens the command menu. In a
+picker, typing filters, Up/Down move, Enter selects and Esc cancels. Ctrl-C
+clears the line and quits when empty; while a turn runs, Ctrl-C or Esc
+interrupts it and text typed meanwhile starts the next prompt. Ctrl-D quits on
+an empty line. Submitted lines are kept in `~/.local/share/mini/history` (the
+last 1000) across sessions. `/hotkeys` prints this key list.
 
-## Slash commands
+## Commands
 
-`/exit` `/quit` quit · `/clear` empty the history (new session) · `/compact`
-summarize the history now · `/code` toggle codemode · `/effort [level]` show or
-set the effort · `/model [id]` show or set the model · `/status` show the model,
-effort, codemode, message count, context size and session totals · `/think`
-toggle the reasoning display · `/help` list commands.
+| command | behaviour |
+|---|---|
+| `/model [ref]` | choose a model from a picker or set `model`, `provider/model` or `provider/model:level` |
+| `/thinking [level]`, `/effort [level]` | choose or set the thinking level |
+| `/login [provider]` | pick a provider and save its API key, or add a custom provider |
+| `/logout [provider]` | remove a provider's stored key; the key file is never deleted |
+| `/settings` | change model, thinking level, provider login, codemode and reasoning display |
+| `/new`, `/clear` | start a new session; the old session file stays on disk |
+| `/resume` | load a saved session from this directory |
+| `/name [name]` | show or set the current session name |
+| `/session`, `/status` | show settings, session id, name, file path, usage and totals |
+| `/fork` | fork before an earlier typed message and put its text in the next prompt |
+| `/clone` | copy the session to a new id and print it |
+| `/compact [instructions]` | summarize the history now, keeping what the instructions ask for |
+| `/copy` | copy the last answer to the clipboard |
+| `/export [path]` | write the session as Markdown, or JSON lines when the path ends in `.jsonl` |
+| `/reload` | re-read the config file and rebuild the system prompt |
+| `/hotkeys` | print the editor's keys |
+| `/code` | toggle codemode |
+| `/reasoning` | toggle showing the model's reasoning |
+| `/help` | list commands and their notes |
+| `/quit`, `/exit` | quit mini |
 
 A line starting with `!` runs the rest as a shell command, shows its output and
 adds it to the conversation, without calling the model.
 
 ## Sessions and instruction files
 
-The history is kept current in `~/.local/share/mini/<hash of cwd>.json`: it is
-saved after every model turn, and also right after `/compact`, after every `!`
-line and after `/clear` (which saves an empty history), so `-c` continues
-exactly where you stopped. When the context grows past `MINI_CONTEXT`, or on
-`/compact`, the history is replaced by a summary the work can continue from.
+Sessions are stored as one JSON file per session in
+`~/.local/share/mini/sessions/<directory hash>/`, one directory per working
+directory. The old single-file session `~/.local/share/mini/<hash of cwd>.json`
+is still listed as a legacy session. `-c` continues the newest session of this
+directory; `-r` starts with the `/resume` picker (cancelling it starts empty).
+`/resume` loads a saved session, `/name` names the current one, `/fork` starts
+a new session before an earlier message, `/clone` copies the current session to
+a new id, and `/export` writes it to a file. The history is saved after every
+model turn, after `/compact` and after every `!` line; an empty history is not
+written. `/new` starts a fresh session and leaves the old file on disk. When
+the context grows past `MINI_CONTEXT`, or on `/compact`, the history is replaced
+by a summary the work can continue from.
 
 The system prompt includes `~/.config/mini/AGENTS.md` and, from the git root down
 to the working directory, each directory's `AGENTS.md` (or `CLAUDE.md` when there
