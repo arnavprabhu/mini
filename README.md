@@ -56,10 +56,17 @@ with the directory of the `mini` binary), so a script can chain, loop and filter
 ## Display
 
 Answer text is rendered as Markdown on a terminal and written unchanged when
-piped. Reasoning is hidden unless you turn it on (`-v`, `MINI_THINK=1` or
-`/think`). While the model works, a spinner status line shows what it is doing.
-Tool calls get a header with their arguments and a short preview of the result;
-the footer sums up steps, tokens, cached tokens and time.
+piped; long lines are wrapped at word boundaries, and the continuation lines of
+a bullet or numbered item line up under its text. Reasoning is hidden unless
+you turn it on (`-v`, `MINI_THINK=1` or `/think`). While the model works, a
+spinner status line shows what it is doing. Tool calls get a header with their
+arguments and a short preview of the result. In the header, a path inside the
+working directory is shown relative to it (`lib/tags.py`), a path elsewhere
+under your home starts with `~/`, and a leading `cd <working directory> && ` of
+a `bash` or `code` script is left out. The preview of an `edit` is a line diff:
+only the changed lines, removed ones in red with `-`, added ones in green with
+`+`, and one line of dim context around them. The footer sums up steps, tokens,
+cached tokens and time.
 
 ## Keys (interactive editor)
 
@@ -88,8 +95,10 @@ adds it to the conversation, without calling the model.
 
 ## Sessions and instruction files
 
-The history is saved after every run to `~/.local/share/mini/<hash of cwd>.json`;
-`-c` loads it again. When the context grows past `MINI_CONTEXT`, or on
+The history is kept current in `~/.local/share/mini/<hash of cwd>.json`: it is
+saved after every model turn, and also right after `/compact`, after every `!`
+line and after `/clear` (which saves an empty history), so `-c` continues
+exactly where you stopped. When the context grows past `MINI_CONTEXT`, or on
 `/compact`, the history is replaced by a summary the work can continue from.
 
 The system prompt includes `~/.config/mini/AGENTS.md` and, from the git root down
