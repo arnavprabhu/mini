@@ -59,7 +59,8 @@ Answer text is rendered as Markdown on a terminal and written unchanged when
 piped; long lines are wrapped at word boundaries, and the continuation lines of
 a bullet or numbered item line up under its text. Reasoning is hidden unless
 you turn it on (`-v`, `MINI_THINK=1` or `/think`). While the model works, a
-spinner status line shows what it is doing. Tool calls get a header with their
+spinner status line shows what it is doing; text typed during a run is shown at
+its end and becomes the start of the next prompt, and Backspace corrects it. Tool calls get a header with their
 arguments and a short preview of the result. In the header, a path inside the
 working directory is shown relative to it (`lib/tags.py`), a path elsewhere
 under your home starts with `~/`, and a leading `cd <working directory> && ` of
