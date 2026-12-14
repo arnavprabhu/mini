@@ -210,6 +210,50 @@ func TestEditTolerant(t *testing.T) {
 	}
 }
 
+func TestEditTolerantCRLF(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "f.ini")
+	os.WriteFile(p, []byte("a = 1   \r\nb = 2\r\nc = 3\r\n"), 0644)
+	got, err := toolEdit(context.Background(), map[string]any{"path": p, "old": "a = 1\nb = 2", "new": "a = 1\nb = 20"})
+	if err != nil || got != "edited "+p+": lines 1-2" {
+		t.Fatalf("got %q %v", got, err)
+	}
+	if b, _ := os.ReadFile(p); string(b) != "a = 1\r\nb = 20\r\nc = 3\r\n" {
+		t.Errorf("content = %q", b)
+	}
+
+	// With all, each match keeps the line-ending style of its own first line.
+	p = filepath.Join(t.TempDir(), "g.ini")
+	os.WriteFile(p, []byte("x \r\ny \r\nx \ny \n"), 0644)
+	got, err = toolEdit(context.Background(), map[string]any{"path": p, "old": "x\ny", "new": "z", "all": true})
+	if err != nil || got != "edited "+p+": 2 replacements" {
+		t.Fatalf("all: %q %v", got, err)
+	}
+	if b, _ := os.ReadFile(p); string(b) != "z\r\nz\n" {
+		t.Errorf("all content = %q", b)
+	}
+}
+
+func TestEditTolerantLF(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "f.txt")
+	os.WriteFile(p, []byte("a = 1   \nb = 2\nc = 3\n"), 0644)
+	got, err := toolEdit(context.Background(), map[string]any{"path": p, "old": "a = 1\nb = 2", "new": "a = 1\nb = 20"})
+	if err != nil || got != "edited "+p+": lines 1-2" {
+		t.Fatalf("got %q %v", got, err)
+	}
+	b, _ := os.ReadFile(p)
+	if string(b) != "a = 1\nb = 20\nc = 3\n" || strings.Contains(string(b), "\r") {
+		t.Errorf("content = %q", b)
+	}
+}
+
+func TestCrlfLines(t *testing.T) {
+	got := crlfLines([]string{"a", "b\r", ""})
+	want := []string{"a\r", "b\r", "\r"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+		t.Errorf("got %q want %q", got, want)
+	}
+}
+
 func TestEditTolerantAmbiguousAndAll(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "f.txt")
 	os.WriteFile(p, []byte("x \ny\nx\t\ny\n"), 0644)

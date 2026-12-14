@@ -131,6 +131,9 @@ func main() {
 				fmt.Fprintf(os.Stderr, "error: %v\n", err)
 				os.Exit(1)
 			}
+			if res != "" && !strings.HasSuffix(res, "\n") {
+				res += "\n"
+			}
 			fmt.Print(res)
 			return
 		}

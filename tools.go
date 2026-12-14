@@ -280,6 +280,19 @@ func closestLine(lines, old []string) int {
 	return -1
 }
 
+// crlfLines gives every line a carriage return that has none, so a CRLF file
+// keeps its line-ending style when lines are replaced.
+func crlfLines(lines []string) []string {
+	out := make([]string, len(lines))
+	for i, l := range lines {
+		if !strings.HasSuffix(l, "\r") {
+			l += "\r"
+		}
+		out[i] = l
+	}
+	return out
+}
+
 // numberedContext shows the lines around index i, numbered like read.
 func numberedContext(lines []string, i int) string {
 	var b strings.Builder
@@ -325,7 +338,11 @@ func toolEdit(ctx context.Context, a map[string]any) (string, error) {
 		prev := 0
 		for _, i := range hits {
 			out = append(out, lines[prev:i]...)
-			out = append(out, newLines...)
+			if strings.HasSuffix(lines[i], "\r") {
+				out = append(out, crlfLines(newLines)...)
+			} else {
+				out = append(out, newLines...)
+			}
 			prev = i + len(oldLines)
 		}
 		out = append(out, lines[prev:]...)
