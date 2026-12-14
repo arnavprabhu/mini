@@ -21,6 +21,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -680,20 +681,18 @@ func systemPrompt() string {
 	return b.String()
 }
 
-// execCall runs one tool call, shows it on stderr, and returns the clipped result.
-func execCall(ctx context.Context, c call) string {
+// showCallLine prints the one-line tool call header on stderr.
+func showCallLine(c call) {
 	t := findTool(c.name)
-	args := map[string]any{}
-	var aerr error
-	if t != nil {
-		aerr = json.Unmarshal([]byte(c.arguments), &args)
-	}
 	parts := []string{c.arguments}
-	if t != nil && aerr == nil {
-		parts = nil
-		for _, p := range t.params {
-			if v, ok := args[p.name]; ok {
-				parts = append(parts, fmt.Sprint(v))
+	if t != nil {
+		var args map[string]any
+		if json.Unmarshal([]byte(c.arguments), &args) == nil {
+			parts = nil
+			for _, p := range t.params {
+				if v, ok := args[p.name]; ok {
+					parts = append(parts, fmt.Sprint(v))
+				}
 			}
 		}
 	}
@@ -701,23 +700,11 @@ func execCall(ctx context.Context, c call) string {
 	fmt.Fprintf(os.Stderr, "\x1b[36m● %s\x1b[0m %s\n", c.name,
 		short(strings.ReplaceAll(strings.Join(parts, " "), "\n", "⏎"), 100))
 	endedNL = true
-	var res string
-	switch {
-	case t == nil:
-		res = "error: unknown tool " + c.name
-	case aerr != nil:
-		res = "error: invalid arguments: " + aerr.Error()
-	case ctx.Err() != nil:
-		res = "interrupted"
-	default:
-		var err error
-		res, err = t.fn(ctx, args)
-		if err != nil {
-			res = "error: " + err.Error()
-		}
-		res = clip(res, 30000)
-	}
-	lines := strings.Split(res, "\n")
+}
+
+// showCallResult prints the first lines of a tool result, dim, on stderr.
+func showCallResult(res string) {
+	lines := strings.Split(strings.TrimRight(res, "\n"), "\n")
 	for i, l := range lines {
 		if i == 3 {
 			fmt.Fprintf(os.Stderr, "\x1b[2m… (%d more lines)\x1b[0m\n", len(lines)-3)
@@ -726,7 +713,43 @@ func execCall(ctx context.Context, c call) string {
 		fmt.Fprintf(os.Stderr, "\x1b[2m%s\x1b[0m\n", short(l, 120))
 	}
 	endedNL = true
-	return res
+}
+
+// runCall runs one tool call and returns its clipped result.
+func runCall(ctx context.Context, c call) string {
+	t := findTool(c.name)
+	args := map[string]any{}
+	var aerr error
+	if t != nil {
+		aerr = json.Unmarshal([]byte(c.arguments), &args)
+	}
+	switch {
+	case t == nil:
+		return "error: unknown tool " + c.name
+	case aerr != nil:
+		return "error: invalid arguments: " + aerr.Error()
+	case ctx.Err() != nil:
+		return "interrupted"
+	default:
+		res, err := t.fn(ctx, args)
+		if err != nil {
+			return "error: " + err.Error()
+		}
+		return clip(res, 30000)
+	}
+}
+
+// readOnlyBatch reports whether every call is a read-only tool, safe to run concurrently.
+func readOnlyBatch(calls []call) bool {
+	if len(calls) == 0 {
+		return false
+	}
+	for _, c := range calls {
+		if c.name != "read" && c.name != "search" && c.name != "fetch" {
+			return false
+		}
+	}
+	return true
 }
 
 func run(ctx context.Context, history *[]map[string]any, cfg config) error {
@@ -794,11 +817,33 @@ func run(ctx context.Context, history *[]map[string]any, cfg config) error {
 			}
 			return nil
 		}
-		for _, c := range calls {
+		results := make([]string, len(calls))
+		if readOnlyBatch(calls) {
+			var wg sync.WaitGroup
+			for i := range calls {
+				wg.Add(1)
+				go func(i int) {
+					defer wg.Done()
+					results[i] = runCall(ctx, calls[i])
+				}(i)
+			}
+			wg.Wait()
+			for i := range calls {
+				showCallLine(calls[i])
+				showCallResult(results[i])
+			}
+		} else {
+			for i, c := range calls {
+				showCallLine(c)
+				results[i] = runCall(ctx, c)
+				showCallResult(results[i])
+			}
+		}
+		for i, c := range calls {
 			*history = append(*history, map[string]any{
 				"role":         "tool",
 				"tool_call_id": c.id,
-				"content":      execCall(ctx, c),
+				"content":      results[i],
 			})
 		}
 	}
