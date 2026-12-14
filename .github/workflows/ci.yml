@@ -1,0 +1,196 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+  pull_request:
+    paths-ignore:
+      - '**.md'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+          - macos-latest
+          - macos-15-intel
+          - windows-latest
+          - windows-11-arm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test -count=1 ./...
+      - run: go build
+      - name: Check the binary
+        if: runner.os != 'Windows'
+        run: ./mini -version
+      - name: Check the binary
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .\mini.exe -version
+      - name: Check formatting
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          out=$(gofmt -l .)
+          if [ -n "$out" ]; then
+            echo "$out"
+            exit 1
+          fi
+      - name: Build every target
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          for target in darwin/arm64 darwin/amd64 linux/arm64 linux/amd64 windows/arm64 windows/amd64; do
+            os=${target%/*}
+            arch=${target#*/}
+            echo "== $os/$arch"
+            CGO_ENABLED=0 GOOS=$os GOARCH=$arch go vet ./...
+            CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -o /dev/null .
+          done
+
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+          - macos-latest
+          - macos-15-intel
+          - windows-latest
+          - windows-11-arm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install with install.sh
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$RUNNER_TEMP/mini-install-test"
+          rm -rf "$tmp"
+          mkdir -p "$tmp/home" "$tmp/install" "$tmp/release/latest/download" "$tmp/release/download/v0.3.0"
+
+          go build -o "$tmp/mini" .
+          asset="mini-$(go env GOOS)-$(go env GOARCH)"
+          cp "$tmp/mini" "$tmp/release/latest/download/$asset"
+          cp "$tmp/mini" "$tmp/release/download/v0.3.0/$asset"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha() { sha256sum "$1" | awk '{print $1}'; }
+          else
+            sha() { shasum -a 256 "$1" | awk '{print $1}'; }
+          fi
+          sum=$(sha "$tmp/release/latest/download/$asset")
+          printf '%s  %s\n' "$sum" "$asset" >"$tmp/release/latest/download/checksums.txt"
+          cp "$tmp/release/latest/download/checksums.txt" "$tmp/release/download/v0.3.0/checksums.txt"
+
+          python3 -m http.server 8765 --bind 127.0.0.1 --directory "$tmp/release" &
+          server=$!
+          trap 'kill $server 2>/dev/null || true' EXIT
+          sleep 1
+
+          export HOME="$tmp/home"
+          export SHELL=/bin/bash
+          export MINI_DOWNLOAD_URL=http://127.0.0.1:8765
+          export MINI_INSTALL_DIR="$tmp/install"
+
+          sh install.sh
+          "$tmp/install/mini" -version
+
+          # A second run succeeds and does not add the PATH line again.
+          sh install.sh
+          [ "$(grep -c '# mini$' "$HOME/.bashrc")" -eq 1 ]
+
+          # MINI_VERSION uses download/<tag>/.
+          MINI_VERSION=v0.3.0 sh install.sh
+
+          # A corrupted checksums.txt fails and installs nothing.
+          printf '%064d  %s\n' 0 "$asset" >"$tmp/release/latest/download/checksums.txt"
+          if MINI_INSTALL_DIR="$tmp/install2" sh install.sh; then
+            echo "the installer should have failed on a bad checksum"
+            exit 1
+          fi
+          [ ! -e "$tmp/install2/mini" ]
+
+          [ "$("$tmp/install/mini" bash 'echo hello')" = hello ]
+
+      - name: Install with install.ps1
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tmp = Join-Path $env:RUNNER_TEMP 'mini-install-test'
+          Remove-Item -Path $tmp -Recurse -Force -ErrorAction SilentlyContinue
+          $release = Join-Path $tmp 'release'
+          $fakeHome = Join-Path $tmp 'home'
+          $install = Join-Path $tmp 'install'
+          New-Item -ItemType Directory -Force -Path (Join-Path $release 'latest\download'), (Join-Path $release 'download\v0.3.0'), $fakeHome, $install | Out-Null
+
+          go build
+          if ($LASTEXITCODE -ne 0) { throw 'go build failed' }
+          $asset = "mini-windows-$(go env GOARCH).exe"
+          Copy-Item -Path '.\mini.exe' -Destination (Join-Path $release "latest\download\$asset")
+          Copy-Item -Path '.\mini.exe' -Destination (Join-Path $release "download\v0.3.0\$asset")
+          $sum = (Get-FileHash -Algorithm SHA256 -Path (Join-Path $release "latest\download\$asset")).Hash.ToLowerInvariant()
+          "$sum  $asset" | Set-Content -Encoding ascii -Path (Join-Path $release 'latest\download\checksums.txt')
+          Copy-Item -Path (Join-Path $release 'latest\download\checksums.txt') -Destination (Join-Path $release 'download\v0.3.0\checksums.txt')
+
+          $python = 'python3'
+          if (-not (Get-Command python3 -ErrorAction SilentlyContinue)) { $python = 'python' }
+          $server = Start-Process -FilePath $python -ArgumentList '-m', 'http.server', '8765', '--bind', '127.0.0.1', '--directory', $release -PassThru
+          try {
+            Start-Sleep -Seconds 2
+
+            $env:HOME = $fakeHome
+            $env:MINI_DOWNLOAD_URL = 'http://127.0.0.1:8765'
+            $env:MINI_INSTALL_DIR = $install
+            $installed = Join-Path $install 'mini.exe'
+
+            powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+            if ($LASTEXITCODE -ne 0) { throw 'install.ps1 failed in Windows PowerShell' }
+            & $installed -version
+            if ($LASTEXITCODE -ne 0) { throw 'the installed binary does not run' }
+
+            # A second run succeeds, this time in PowerShell 7, and the user
+            # Path still has the directory once.
+            pwsh -NoProfile -File .\install.ps1
+            if ($LASTEXITCODE -ne 0) { throw 'install.ps1 failed in PowerShell 7' }
+            $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+            $count = @(($userPath -split ';') | Where-Object { $_ -and $_.TrimEnd('\') -ieq $install.TrimEnd('\') }).Count
+            if ($count -ne 1) { throw "the install directory appears $count times in the user Path" }
+
+            $hello = & $installed bash 'echo hello'
+            if ($hello -ne 'hello') { throw "mini bash failed: $hello" }
+
+            # MINI_VERSION uses download/<tag>/.
+            $env:MINI_VERSION = 'v0.3.0'
+            powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+            if ($LASTEXITCODE -ne 0) { throw 'install.ps1 failed with MINI_VERSION' }
+            Remove-Item Env:\MINI_VERSION
+
+            # A corrupted checksums.txt fails and installs nothing.
+            $zeros = '0' * 64
+            Set-Content -Encoding ascii -Path (Join-Path $release 'latest\download\checksums.txt') -Value "$zeros  $asset"
+            $env:MINI_INSTALL_DIR = Join-Path $tmp 'install2'
+            powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+            if ($LASTEXITCODE -eq 0) { throw 'install.ps1 succeeded with a corrupted checksum' }
+            if (Test-Path (Join-Path $env:MINI_INSTALL_DIR 'mini.exe')) { throw 'a binary was installed despite the bad checksum' }
+          } finally {
+            Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
+            Remove-Item -Path $tmp -Recurse -Force -ErrorAction SilentlyContinue
+          }
