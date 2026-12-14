@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -15,11 +16,40 @@ import (
 )
 
 type config struct {
-	baseURL, model, key, session string
+	baseURL, model, effort, key, session string
 }
 
-func envOr(k, def string) string {
-	if v := os.Getenv(k); v != "" {
+// settings is the parsed ~/.config/mini/config; nil until the file was read.
+var settings map[string]string
+
+// readSettings parses the NAME=value lines of ~/.config/mini/config.
+func readSettings() map[string]string {
+	m := map[string]string{}
+	data, err := os.ReadFile(filepath.Join(os.Getenv("HOME"), ".config", "mini", "config"))
+	if err != nil {
+		return m
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if k, v, ok := strings.Cut(line, "="); ok {
+			m[strings.TrimSpace(k)] = strings.TrimSpace(v)
+		}
+	}
+	return m
+}
+
+// setting looks a setting up in the environment, then the config file, then def.
+func setting(name, def string) string {
+	if v := os.Getenv(name); v != "" {
+		return v
+	}
+	if settings == nil {
+		settings = readSettings()
+	}
+	if v := settings[name]; v != "" {
 		return v
 	}
 	return def
@@ -77,16 +107,19 @@ func runToolCLI(ctx context.Context, t tool, args []string) (string, error) {
 
 func loadConfig() (config, error) {
 	cfg := config{
-		baseURL: envOr("MINI_BASE_URL", "https://openrouter.ai/api/v1"),
-		model:   envOr("MINI_MODEL", "deepseek/deepseek-v4.1-flash-1017"),
+		baseURL: setting("MINI_BASE_URL", "https://opencode.ai/inference/go/openai/v1"),
+		model:   setting("MINI_MODEL", "deepseek-v4.1-flash"),
+		effort:  setting("MINI_EFFORT", "high"),
+		key:     setting("MINI_API_KEY", ""),
 		session: fmt.Sprintf("%016x", rand.Int63()),
 	}
-	if cfg.key = os.Getenv("MINI_API_KEY"); cfg.key == "" {
-		k, err := os.ReadFile(filepath.Join(os.Getenv("HOME"), ".config", "mini", "key"))
-		if err != nil {
-			return cfg, err
+	if cfg.key == "" {
+		if k, err := os.ReadFile(filepath.Join(os.Getenv("HOME"), ".config", "mini", "key")); err == nil {
+			cfg.key = strings.TrimSpace(string(k))
 		}
-		cfg.key = strings.TrimSpace(string(k))
+	}
+	if cfg.key == "" {
+		return cfg, errors.New("no API key: set MINI_API_KEY or put the key in ~/.config/mini/key")
 	}
 	return cfg, nil
 }
@@ -107,7 +140,7 @@ func main() {
 	code := flag.Bool("code", false, "codemode on")
 	cont := flag.Bool("c", false, "continue the last session of this directory")
 	flag.Parse()
-	codeMode = *code || os.Getenv("MINI_CODE") == "1"
+	codeMode = *code || setting("MINI_CODE", "") == "1"
 	var history []map[string]any
 	if *cont {
 		history = loadSession()

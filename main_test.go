@@ -57,6 +57,36 @@ func TestHtml2text(t *testing.T) {
 	}
 }
 
+func TestSetting(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, ".config", "mini"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	conf := "# a comment\n\nMINI_MODEL = from-file \nMINI_BASE_URL=file-url\n"
+	if err := os.WriteFile(filepath.Join(dir, ".config", "mini", "config"), []byte(conf), 0644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", dir)
+	t.Setenv("MINI_MODEL", "")
+	t.Setenv("MINI_BASE_URL", "")
+	settings = nil
+	defer func() { settings = nil }()
+
+	if got := setting("MINI_MODEL", "def"); got != "from-file" {
+		t.Errorf("from file: got %q", got)
+	}
+	if got := setting("MINI_BASE_URL", "def"); got != "file-url" {
+		t.Errorf("from file: got %q", got)
+	}
+	if got := setting("MINI_EFFORT", "high"); got != "high" {
+		t.Errorf("default: got %q", got)
+	}
+	t.Setenv("MINI_MODEL", "from-env")
+	if got := setting("MINI_MODEL", "def"); got != "from-env" {
+		t.Errorf("environment wins: got %q", got)
+	}
+}
+
 func TestOffered(t *testing.T) {
 	codeMode = false
 	defer func() { codeMode = false }()

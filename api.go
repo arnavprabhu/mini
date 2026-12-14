@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 )
@@ -156,8 +155,8 @@ func streamChat(ctx context.Context, cfg config, history []map[string]any, onTex
 			"include_usage": true,
 		},
 	}
-	if e := os.Getenv("MINI_EFFORT"); e != "" {
-		body["reasoning_effort"] = e
+	if cfg.effort != "none" {
+		body["reasoning_effort"] = cfg.effort
 	}
 	b, err := json.Marshal(body)
 	if err != nil {
