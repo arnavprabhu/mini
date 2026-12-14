@@ -50,9 +50,10 @@ func nextByte(keys <-chan byte) (byte, bool) {
 
 // readLine is the interactive line editor. It returns the submitted line;
 // ok is false when the user quit (Ctrl-D or Ctrl-C on an empty line).
-func readLine(keys <-chan byte, out io.Writer, prompt string, history []string, width int) (string, bool) {
-	var buf []rune
-	pos := 0
+// initial is text already in the buffer when editing starts, cursor at its end.
+func readLine(keys <-chan byte, out io.Writer, prompt, initial string, history []string, width int) (string, bool) {
+	buf := []rune(initial)
+	pos := len(buf)
 	hidx := len(history)
 	prevRow := 0
 	redraw := func() {

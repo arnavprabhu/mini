@@ -295,17 +295,31 @@ func TestReadLine(t *testing.T) {
 		if c.hist != "" {
 			hist = []string{c.hist}
 		}
-		line, ok := readLine(feedBytes(c.input), &out, "› ", hist, 80)
+		line, ok := readLine(feedBytes(c.input), &out, "› ", "", hist, 80)
 		if ok != c.ok || line != c.want {
 			t.Errorf("%s: got (%q, %v) want (%q, %v)", c.name, line, ok, c.want, c.ok)
 		}
 	}
 }
 
+func TestReadLineInitial(t *testing.T) {
+	var out bytes.Buffer
+	// The cursor starts at the end of the initial text: left, left, insert.
+	line, ok := readLine(feedBytes("\x1b[D\x1b[DX\r"), &out, "› ", "abcd", nil, 80)
+	if !ok || line != "abXcd" {
+		t.Errorf("got (%q, %v), want (abXcd, true)", line, ok)
+	}
+	out.Reset()
+	line, ok = readLine(feedBytes("\r"), &out, "› ", "kept", nil, 80)
+	if !ok || line != "kept" {
+		t.Errorf("submit initial: got (%q, %v)", line, ok)
+	}
+}
+
 func TestReadLineClosedChannel(t *testing.T) {
 	ch := make(chan byte)
 	close(ch)
-	line, ok := readLine(ch, io.Discard, "› ", nil, 80)
+	line, ok := readLine(ch, io.Discard, "› ", "", nil, 80)
 	if ok || line != "" {
 		t.Errorf("got (%q, %v), want an immediate quit", line, ok)
 	}

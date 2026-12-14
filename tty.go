@@ -109,6 +109,9 @@ func watchCancel(keys <-chan byte, cancel context.CancelFunc, done <-chan struct
 	}
 }
 
+// slashNames lists the slash commands.
+var slashNames = []string{"/exit", "/quit", "/clear", "/code", "/model", "/help"}
+
 // slashCommand runs one /command; it returns false when the session should quit.
 func slashCommand(line string, cfg *config, history *[]map[string]any) bool {
 	f := strings.Fields(line)
@@ -131,7 +134,7 @@ func slashCommand(line string, cfg *config, history *[]map[string]any) bool {
 		}
 		fmt.Fprintf(os.Stderr, "model: %s\n", cfg.model)
 	case "/help":
-		fmt.Fprint(os.Stderr, "commands: /exit /quit /clear /code /model [id] /help\n")
+		fmt.Fprintf(os.Stderr, "commands: %s\n", strings.Join(slashNames, " "))
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command %s (try /help)\n", f[0])
 	}
@@ -147,7 +150,7 @@ func interactive(cfg config, history []map[string]any) {
 	go feedKeys(keys)
 	var input []string
 	for {
-		line, ok := readLine(keys, os.Stdout, "› ", input, termWidth())
+		line, ok := readLine(keys, os.Stdout, "› ", "", input, termWidth())
 		endedNL = true
 		if !ok {
 			return
