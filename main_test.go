@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -54,6 +55,16 @@ func TestHtml2text(t *testing.T) {
 	}
 	if got := html2text("<title></title><body>x</body>"); got != "x" {
 		t.Errorf("empty title: got %q", got)
+	}
+}
+
+func TestVersionLine(t *testing.T) {
+	want := "mini v0.3.0 " + runtime.GOOS + "/" + runtime.GOARCH
+	if got := versionLine("v0.3.0"); got != want {
+		t.Errorf("versionLine(v0.3.0) = %q, want %q", got, want)
+	}
+	if got := versionLine("dev"); got != "mini dev "+runtime.GOOS+"/"+runtime.GOARCH {
+		t.Errorf("versionLine(dev) = %q", got)
 	}
 }
 

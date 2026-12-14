@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -17,6 +18,14 @@ import (
 
 type config struct {
 	baseURL, model, effort, key, session string
+}
+
+// version is the release tag, set by the linker; "dev" for a local build.
+var version = "dev"
+
+// versionLine is the one line printed by -version.
+func versionLine(v string) string {
+	return fmt.Sprintf("mini %s %s/%s", v, runtime.GOOS, runtime.GOARCH)
 }
 
 // homeDir is the user's home directory: $HOME when set, else os.UserHomeDir,
@@ -156,7 +165,12 @@ func main() {
 	code := flag.Bool("code", false, "codemode on")
 	cont := flag.Bool("c", false, "continue the last session of this directory")
 	verbose := flag.Bool("v", false, "show the model's reasoning")
+	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println(versionLine(version))
+		return
+	}
 	codeMode = *code || setting("MINI_CODE", "") == "1"
 	if *verbose {
 		showReasoning = true

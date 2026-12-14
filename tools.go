@@ -451,7 +451,7 @@ func httpGet(ctx context.Context, u string, timeout time.Duration, limit int64) 
 	if err != nil {
 		return 0, "", "", err
 	}
-	r.Header.Set("User-Agent", "mini/0.1")
+	r.Header.Set("User-Agent", "mini/"+version)
 	resp, err := apiClient.Do(r)
 	if err != nil {
 		return 0, "", "", err
