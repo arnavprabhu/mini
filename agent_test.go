@@ -36,6 +36,41 @@ func TestAssistantMessage(t *testing.T) {
 	}
 }
 
+func TestPromptIntroLines(t *testing.T) {
+	lines := strings.Split(promptIntro, "\n")
+	for _, c := range []struct {
+		after string
+		line  string
+	}{
+		{
+			"- Prefer edit over rewriting",
+			"- Commands and relative paths start in the working directory. Do not cd into it, and use relative paths for files inside it.",
+		},
+		{
+			"- Never run destructive commands",
+			"- Instruction files (shown below, when there are any) are rules of this project. Follow every rule in them on every change, including rules about files to update alongside your change.",
+		},
+	} {
+		found := 0
+		for i, line := range lines {
+			if !strings.HasPrefix(line, c.after) {
+				continue
+			}
+			found++
+			next := ""
+			if i+1 < len(lines) {
+				next = lines[i+1]
+			}
+			if next != c.line {
+				t.Errorf("line after %q = %q, want %q", c.after, next, c.line)
+			}
+		}
+		if found != 1 {
+			t.Errorf("%d lines start with %q, want exactly one", found, c.after)
+		}
+	}
+}
+
 func TestSystemPromptCached(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	dir := t.TempDir()
