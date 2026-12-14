@@ -41,7 +41,25 @@ func codemodeSection() string {
 	return b.String()
 }
 
+// systemPromptCache keeps the prompt after its first build; "" means it is rebuilt.
+var systemPromptCache string
+
+// resetSystemPrompt makes the next request rebuild the system prompt.
+func resetSystemPrompt() {
+	systemPromptCache = ""
+}
+
+// systemPrompt returns the system prompt, built on first use and kept afterwards so
+// the start of every request stays byte-identical for the provider's cache.
 func systemPrompt() string {
+	if systemPromptCache == "" {
+		systemPromptCache = buildSystemPrompt()
+	}
+	return systemPromptCache
+}
+
+// buildSystemPrompt builds the system prompt from the current state.
+func buildSystemPrompt() string {
 	cwd, _ := os.Getwd()
 	var b strings.Builder
 	b.WriteString("You are mini, a coding agent working in the user's terminal. Be concise. " +

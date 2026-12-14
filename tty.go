@@ -121,8 +121,10 @@ func slashCommand(line string, cfg *config, history *[]map[string]any) bool {
 	case "/clear":
 		*history = nil
 		cfg.session = fmt.Sprintf("%016x", rand.Int63())
+		resetSystemPrompt()
 	case "/code":
 		codeMode = !codeMode
+		resetSystemPrompt()
 		state := "off"
 		if codeMode {
 			state = "on"
