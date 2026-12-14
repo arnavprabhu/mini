@@ -107,15 +107,18 @@ func TestOffered(t *testing.T) {
 
 func TestParseStream(t *testing.T) {
 	var text, reason string
-	_, calls, u, err := parseStream(strings.NewReader(sampleStream), func(s string) { text += s }, func(s string) { reason += s })
+	gotText, gotReason, field, calls, u, err := parseStream(strings.NewReader(sampleStream), func(s string) { text += s }, func(s string) { reason += s })
 	if err != nil {
 		t.Fatal(err)
 	}
-	if text != "I'll list the files" {
-		t.Errorf("text = %q", text)
+	if text != "I'll list the files" || gotText != text {
+		t.Errorf("text = %q, returned %q", text, gotText)
 	}
-	if reason != "The" {
-		t.Errorf("reasoning = %q", reason)
+	if reason != "The" || gotReason != reason {
+		t.Errorf("reasoning = %q, returned %q", reason, gotReason)
+	}
+	if field != "reasoning" {
+		t.Errorf("reasoning field = %q", field)
 	}
 	want := []call{
 		{id: "call-f98", name: "bash", arguments: `{"cmd":"ls -la"}`},
@@ -130,7 +133,7 @@ func TestParseStream(t *testing.T) {
 }
 
 func TestParseStreamError(t *testing.T) {
-	_, _, _, err := parseStream(strings.NewReader("data: {\"error\":{\"message\":\"boom\"}}\ndata: [DONE]\n"), func(string) {}, func(string) {})
+	_, _, _, _, _, err := parseStream(strings.NewReader("data: {\"error\":{\"message\":\"boom\"}}\ndata: [DONE]\n"), func(string) {}, func(string) {})
 	if err == nil || err.Error() != "boom" {
 		t.Errorf("err = %v", err)
 	}
@@ -328,11 +331,11 @@ func TestReadLineClosedChannel(t *testing.T) {
 func TestParseStreamReadError(t *testing.T) {
 	chunk := "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n"
 	r := io.MultiReader(strings.NewReader(chunk), iotest.ErrReader(errors.New("boom")))
-	if _, _, _, err := parseStream(r, func(string) {}, func(string) {}); err == nil || err.Error() != "boom" {
+	if _, _, _, _, _, err := parseStream(r, func(string) {}, func(string) {}); err == nil || err.Error() != "boom" {
 		t.Errorf("err = %v, want boom", err)
 	}
 	// Plain EOF without [DONE] still ends the stream normally.
-	if _, _, _, err := parseStream(strings.NewReader(chunk), func(string) {}, func(string) {}); err != nil {
+	if _, _, _, _, _, err := parseStream(strings.NewReader(chunk), func(string) {}, func(string) {}); err != nil {
 		t.Errorf("plain EOF: %v", err)
 	}
 }

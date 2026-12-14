@@ -57,6 +57,30 @@ func systemPrompt() string {
 	return b.String()
 }
 
+// assistantMessage builds the history message of one model response. The reasoning
+// is kept under the field name it arrived in, so it is sent back in later requests.
+func assistantMessage(text, reason, reasonField string, calls []call) map[string]any {
+	msg := map[string]any{"role": "assistant", "content": text}
+	if reason != "" {
+		msg[reasonField] = reason
+	}
+	if len(calls) > 0 {
+		var tcs []map[string]any
+		for _, c := range calls {
+			tcs = append(tcs, map[string]any{
+				"id":   c.id,
+				"type": "function",
+				"function": map[string]any{
+					"name":      c.name,
+					"arguments": c.arguments,
+				},
+			})
+		}
+		msg["tool_calls"] = tcs
+	}
+	return msg
+}
+
 // runCall runs one tool call and returns its clipped result.
 func runCall(ctx context.Context, c call) string {
 	t := findTool(c.name)
@@ -102,7 +126,7 @@ func run(ctx context.Context, history *[]map[string]any, cfg config) error {
 	}()
 	for step := 0; step < 50; step++ {
 		uiWait("thinking")
-		text, calls, u, err := streamChat(ctx, cfg, *history, uiText, uiReason)
+		text, reason, reasonField, calls, u, err := streamChat(ctx, cfg, *history, uiText, uiReason)
 		uiStepEnd(len(calls) == 0)
 		steps++
 		tot.prompt += u.prompt
@@ -115,22 +139,7 @@ func run(ctx context.Context, history *[]map[string]any, cfg config) error {
 		if err != nil {
 			return err // nothing appended for a failed or cancelled stream
 		}
-		msg := map[string]any{"role": "assistant", "content": text}
-		if len(calls) > 0 {
-			var tcs []map[string]any
-			for _, c := range calls {
-				tcs = append(tcs, map[string]any{
-					"id":   c.id,
-					"type": "function",
-					"function": map[string]any{
-						"name":      c.name,
-						"arguments": c.arguments,
-					},
-				})
-			}
-			msg["tool_calls"] = tcs
-		}
-		*history = append(*history, msg)
+		*history = append(*history, assistantMessage(text, reason, reasonField, calls))
 		if len(calls) == 0 {
 			return nil
 		}

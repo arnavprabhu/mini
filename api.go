@@ -23,15 +23,15 @@ type usage struct {
 }
 
 // parseStream consumes server-sent events, calling onText/onReason as they arrive.
-func parseStream(r io.Reader, onText, onReason func(string)) (string, []call, usage, error) {
-	var text string
+// It returns the answer text, the reasoning text and the name of the delta field
+// the reasoning arrived in ("reasoning" or "reasoning_content").
+func parseStream(r io.Reader, onText, onReason func(string)) (text, reason, reasonField string, calls []call, u usage, err error) {
 	var tcs []call
-	var u usage
 	br := bufio.NewReader(r)
 	for {
 		line, rerr := br.ReadString('\n')
 		if rerr != nil && !errors.Is(rerr, io.EOF) {
-			return text, nil, u, rerr // read error: the stream is not complete
+			return text, reason, reasonField, nil, u, rerr // read error: the stream is not complete
 		}
 		if !strings.HasPrefix(line, "data:") {
 			if rerr != nil {
@@ -72,10 +72,10 @@ func parseStream(r io.Reader, onText, onReason func(string)) (string, []call, us
 			}
 		}
 		if err := json.Unmarshal([]byte(payload), &ev); err != nil {
-			return text, nil, u, err
+			return text, reason, reasonField, nil, u, err
 		}
 		if ev.Error != nil {
-			return text, nil, u, errors.New(ev.Error.Message)
+			return text, reason, reasonField, nil, u, errors.New(ev.Error.Message)
 		}
 		if ev.Usage != nil {
 			u.prompt, u.completion = ev.Usage.PromptTokens, ev.Usage.CompletionTokens
@@ -92,9 +92,14 @@ func parseStream(r io.Reader, onText, onReason func(string)) (string, []call, us
 				text += ch.Delta.Content
 				onText(ch.Delta.Content)
 			}
-			for _, rc := range []*string{ch.Delta.Reasoning, ch.Delta.ReasoningContent} {
-				if rc != nil && *rc != "" {
-					onReason(*rc)
+			for _, rc := range []struct {
+				field string
+				v     *string
+			}{{"reasoning", ch.Delta.Reasoning}, {"reasoning_content", ch.Delta.ReasoningContent}} {
+				if rc.v != nil && *rc.v != "" {
+					reason += *rc.v
+					reasonField = rc.field
+					onReason(*rc.v)
 				}
 			}
 			for _, tc := range ch.Delta.ToolCalls {
@@ -115,13 +120,13 @@ func parseStream(r io.Reader, onText, onReason func(string)) (string, []call, us
 			break
 		}
 	}
-	return text, tcs, u, nil
+	return text, reason, reasonField, tcs, u, nil
 }
 
 // apiClient is shared so connections stay alive; no timeout, cancellation comes from the context.
 var apiClient = &http.Client{}
 
-func streamChat(ctx context.Context, cfg config, history []map[string]any, onText, onReason func(string)) (string, []call, usage, error) {
+func streamChat(ctx context.Context, cfg config, history []map[string]any, onText, onReason func(string)) (string, string, string, []call, usage, error) {
 	msgs := append([]map[string]any{{"role": "system", "content": systemPrompt()}}, history...)
 	var schemas []map[string]any
 	for _, t := range offered() {
@@ -160,13 +165,13 @@ func streamChat(ctx context.Context, cfg config, history []map[string]any, onTex
 	}
 	b, err := json.Marshal(body)
 	if err != nil {
-		return "", nil, usage{}, err
+		return "", "", "", nil, usage{}, err
 	}
 	var lastErr error
 	for attempt := 0; ; attempt++ {
 		r, err := http.NewRequestWithContext(ctx, "POST", cfg.baseURL+"/chat/completions", bytes.NewReader(b))
 		if err != nil {
-			return "", nil, usage{}, err
+			return "", "", "", nil, usage{}, err
 		}
 		r.Header.Set("Authorization", "Bearer "+cfg.key)
 		r.Header.Set("Content-Type", "application/json")
@@ -181,12 +186,12 @@ func streamChat(ctx context.Context, cfg config, history []map[string]any, onTex
 			resp.Body.Close()
 			lastErr = fmt.Errorf("HTTP %d: %s", resp.StatusCode, clip(string(b), 500))
 			if resp.StatusCode != 429 && resp.StatusCode < 500 {
-				return "", nil, usage{}, lastErr
+				return "", "", "", nil, usage{}, lastErr
 			}
 		} else {
-			text, calls, u, err := parseStream(resp.Body, onText, onReason)
+			text, reason, reasonField, calls, u, err := parseStream(resp.Body, onText, onReason)
 			resp.Body.Close()
-			return text, calls, u, err
+			return text, reason, reasonField, calls, u, err
 		}
 		if attempt >= 3 {
 			break
@@ -194,9 +199,9 @@ func streamChat(ctx context.Context, cfg config, history []map[string]any, onTex
 		d := time.Duration(1<<uint(attempt)) * time.Second // 1s, 2s, 4s
 		select {
 		case <-ctx.Done():
-			return "", nil, usage{}, ctx.Err()
+			return "", "", "", nil, usage{}, ctx.Err()
 		case <-time.After(d):
 		}
 	}
-	return "", nil, usage{}, lastErr
+	return "", "", "", nil, usage{}, lastErr
 }
