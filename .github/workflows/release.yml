@@ -1,0 +1,89 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+          - macos-latest
+          - macos-15-intel
+          - windows-latest
+          - windows-11-arm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test -count=1 ./...
+      - run: go build
+      - name: Check the binary
+        if: runner.os != 'Windows'
+        run: ./mini -version
+      - name: Check the binary
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .\mini.exe -version
+      - name: Check formatting
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          out=$(gofmt -l .)
+          if [ -n "$out" ]; then
+            echo "$out"
+            exit 1
+          fi
+      - name: Build every target
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          for target in darwin/arm64 darwin/amd64 linux/arm64 linux/amd64 windows/arm64 windows/amd64; do
+            os=${target%/*}
+            arch=${target#*/}
+            echo "== $os/$arch"
+            CGO_ENABLED=0 GOOS=$os GOARCH=$arch go vet ./...
+            CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -o /dev/null .
+          done
+
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build the release binaries
+        run: |
+          tag="$GITHUB_REF_NAME"
+          mkdir -p dist
+          for target in darwin/arm64 darwin/amd64 linux/arm64 linux/amd64 windows/arm64 windows/amd64; do
+            os=${target%/*}
+            arch=${target#*/}
+            asset="mini-$os-$arch"
+            if [ "$os" = windows ]; then
+              asset="$asset.exe"
+            fi
+            CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -ldflags "-s -w -X main.version=$tag" -o "dist/$asset" .
+          done
+          (cd dist && sha256sum mini-* >checksums.txt)
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          gh release create "$tag" --title "$tag" --generate-notes \
+            dist/mini-darwin-arm64 dist/mini-darwin-amd64 \
+            dist/mini-linux-arm64 dist/mini-linux-amd64 \
+            dist/mini-windows-arm64.exe dist/mini-windows-amd64.exe \
+            dist/checksums.txt install.sh install.ps1

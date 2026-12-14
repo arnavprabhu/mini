@@ -1,0 +1,205 @@
+#!/bin/sh
+# Install mini on macOS and Linux.
+# Environment: MINI_VERSION, MINI_INSTALL_DIR, MINI_DOWNLOAD_URL, MINI_NO_MODIFY_PATH.
+set -eu
+
+repo=arnavprabhu/mini
+download_url=${MINI_DOWNLOAD_URL:-https://github.com/arnavprabhu/mini/releases}
+version=${MINI_VERSION:-}
+no_modify_path=${MINI_NO_MODIFY_PATH:-}
+home=${HOME:-}
+
+err() {
+	printf 'error: %s\n' "$*" >&2
+	exit 1
+}
+
+note() {
+	printf '%s\n' "$*"
+}
+
+[ -n "$home" ] || err "HOME is not set"
+
+# The platform decides the asset name.
+os=$(uname -s)
+case $os in
+Darwin) os=darwin ;;
+Linux) os=linux ;;
+*) err "unsupported operating system: $os (on Windows use install.ps1)" ;;
+esac
+
+arch=$(uname -m)
+case $arch in
+x86_64 | amd64) arch=amd64 ;;
+arm64 | aarch64) arch=arm64 ;;
+*) err "unsupported architecture: $arch" ;;
+esac
+
+# Under Rosetta, uname reports x86_64 on an Apple Silicon Mac; the native
+# binary is the one to install.
+if [ "$os" = darwin ] && [ "$arch" = amd64 ]; then
+	if [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || true)" = 1 ]; then
+		arch=arm64
+	fi
+fi
+
+asset=mini-$os-$arch
+
+# Settings.
+if [ -n "${MINI_INSTALL_DIR:-}" ]; then
+	install_dir=$MINI_INSTALL_DIR
+else
+	install_dir=$home/.local/bin
+fi
+# A trailing slash would keep the directory from matching its PATH entry.
+while [ "$install_dir" != "/" ] && [ "${install_dir%/}" != "$install_dir" ]; do
+	install_dir=${install_dir%/}
+done
+download_url=${download_url%/}
+if [ -n "$version" ]; then
+	base=$download_url/download/$version
+else
+	base=$download_url/latest/download
+fi
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/mini-install.XXXXXX")
+new=
+cleanup() {
+	rm -rf "$tmp"
+	if [ -n "$new" ]; then
+		rm -f "$new"
+	fi
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM HUP
+
+# fetch downloads one release file into $tmp, from the release URL or, when
+# that fails, through the GitHub CLI.
+fetch() {
+	file=$1
+	url=$base/$file
+	if command -v curl >/dev/null 2>&1; then
+		if curl -fsSL -o "$tmp/$file" "$url"; then
+			return 0
+		fi
+	elif command -v wget >/dev/null 2>&1; then
+		if wget -q -O "$tmp/$file" "$url"; then
+			return 0
+		fi
+	fi
+	rm -f "$tmp/$file"
+	if command -v gh >/dev/null 2>&1; then
+		if [ -n "$version" ]; then
+			if gh release download "$version" --repo "$repo" --pattern "$file" --dir "$tmp"; then
+				return 0
+			fi
+		else
+			if gh release download --repo "$repo" --pattern "$file" --dir "$tmp"; then
+				return 0
+			fi
+		fi
+	fi
+	err "download failed: $url
+Check your network connection and the URL, then try again."
+}
+
+fetch "$asset"
+fetch checksums.txt
+
+# Verify the SHA-256 against checksums.txt before anything is installed.
+sum=$(tr -d '\r' <"$tmp/checksums.txt" | awk -v f="$asset" '$2 == f { print $1; exit }')
+[ -n "$sum" ] || err "checksums.txt has no line for $asset"
+if command -v sha256sum >/dev/null 2>&1; then
+	actual=$(sha256sum "$tmp/$asset" | awk '{ print $1 }')
+elif command -v shasum >/dev/null 2>&1; then
+	actual=$(shasum -a 256 "$tmp/$asset" | awk '{ print $1 }')
+else
+	err "need sha256sum or shasum to verify the download"
+fi
+if [ "$(printf %s "$sum" | tr 'A-F' 'a-f')" != "$(printf %s "$actual" | tr 'A-F' 'a-f')" ]; then
+	err "checksum mismatch for $asset: expected $sum, got $actual"
+fi
+
+# Write next to the old binary and rename over it, so replacing a running
+# mini is safe.
+mkdir -p "$install_dir"
+new=$install_dir/.mini.$$.tmp
+cp "$tmp/$asset" "$new"
+chmod 755 "$new"
+mv -f "$new" "$install_dir/mini"
+new=
+
+path_has_dir() {
+	dir=$1
+	old_ifs=$IFS
+	IFS=:
+	for entry in $PATH; do
+		if [ "$entry" = "$dir" ]; then
+			IFS=$old_ifs
+			return 0
+		fi
+	done
+	IFS=$old_ifs
+	return 1
+}
+
+single_quote() {
+	printf "'"
+	printf '%s' "$1" | sed "s/'/'\\\\''/g"
+	printf "'"
+}
+
+# fish_escape quotes a word for fish by backslash-escaping what is not safe.
+fish_escape() {
+	printf '%s' "$1" | sed 's|[^A-Za-z0-9_@%+=:,./~-]|\\&|g'
+}
+
+changed=
+# add_line appends line to file unless a line ending with the "# mini" marker
+# is already there.
+add_line() {
+	file=$1
+	line=$2
+	if [ -f "$file" ] && grep -q '# mini$' "$file"; then
+		return 0
+	fi
+	mkdir -p "$(dirname "$file")"
+	if [ -s "$file" ] && [ -n "$(tail -c 1 "$file")" ]; then
+		printf '\n' >>"$file"
+	fi
+	printf '%s\n' "$line" >>"$file"
+	changed="$changed
+  $file"
+}
+
+if ! path_has_dir "$install_dir" && [ "$no_modify_path" != 1 ]; then
+	shell_name=$(basename "${SHELL:-sh}")
+	path_line="export PATH=$(single_quote "$install_dir"):\"\$PATH\" # mini"
+	case $shell_name in
+	zsh) add_line "${ZDOTDIR:-$home}/.zshrc" "$path_line" ;;
+	bash)
+		add_line "$home/.bashrc" "$path_line"
+		if [ "$os" = darwin ]; then
+			add_line "$home/.bash_profile" "$path_line"
+		fi
+		;;
+	fish) add_line "$home/.config/fish/config.fish" "set -gx PATH $(fish_escape "$install_dir") \$PATH # mini" ;;
+	*) add_line "$home/.profile" "$path_line" ;;
+	esac
+fi
+
+version_line=$("$install_dir/mini" -version 2>/dev/null || true)
+if [ -n "$version_line" ]; then
+	note "$version_line"
+fi
+note "installed to $install_dir/mini"
+if [ -n "$changed" ]; then
+	printf 'updated PATH in:%s\n' "$changed"
+	note "open a new terminal for PATH to take effect"
+elif ! path_has_dir "$install_dir"; then
+	if [ "$no_modify_path" = 1 ]; then
+		note "PATH was not modified (MINI_NO_MODIFY_PATH=1); add $install_dir to PATH yourself"
+	else
+		note "add $install_dir to PATH to run mini from any directory"
+	fi
+fi
