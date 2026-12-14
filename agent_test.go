@@ -389,3 +389,14 @@ func TestCompactFailure(t *testing.T) {
 		t.Errorf("history changed on failure: %v", history)
 	}
 }
+
+func TestCompactEmpty(t *testing.T) {
+	var history []map[string]any
+	// An empty history makes no request: an empty base URL would fail.
+	if err := compact(context.Background(), &history, config{}); err != nil {
+		t.Errorf("empty history: %v", err)
+	}
+	if len(history) != 0 {
+		t.Errorf("history = %v, want it still empty", history)
+	}
+}

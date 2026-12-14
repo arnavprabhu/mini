@@ -329,6 +329,9 @@ const summaryPrompt = `Summarize this conversation so that the work can continue
 
 // compact replaces the history with a summary of it; on failure it is unchanged.
 func compact(ctx context.Context, history *[]map[string]any, cfg config) error {
+	if len(*history) == 0 {
+		return nil
+	}
 	msgs := append(append([]map[string]any{}, *history...), map[string]any{"role": "user", "content": summaryPrompt})
 	text, _, err := complete(ctx, cfg, msgs)
 	if err != nil {
