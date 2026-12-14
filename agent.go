@@ -95,40 +95,16 @@ func readOnlyBatch(calls []call) bool {
 }
 func run(ctx context.Context, history *[]map[string]any, cfg config) error {
 	var tot usage
+	steps := 0
 	start := time.Now()
 	defer func() {
-		needNL()
-		fmt.Fprintf(os.Stderr, "\x1b[2m[%d in · %d out · $%.4f · %.1fs]\x1b[0m\n",
-			tot.prompt, tot.completion, tot.cost, time.Since(start).Seconds())
-		endedNL = true
+		uiUsage(tot, steps, time.Since(start))
 	}()
-	reasoning := false
 	for step := 0; step < 50; step++ {
-		text, calls, u, err := streamChat(ctx, cfg, *history,
-			func(s string) {
-				if reasoning {
-					fmt.Fprint(os.Stderr, "\x1b[0m")
-					reasoning = false
-					endedNL = false
-					needNL()
-				}
-				fmt.Print(s)
-				endedNL = strings.HasSuffix(s, "\n")
-			},
-			func(s string) {
-				if !reasoning {
-					needNL()
-					fmt.Fprint(os.Stderr, "\x1b[2m")
-					reasoning = true
-				}
-				fmt.Fprint(os.Stderr, s)
-				endedNL = strings.HasSuffix(s, "\n")
-			})
-		if reasoning {
-			fmt.Fprint(os.Stderr, "\x1b[0m")
-			reasoning = false
-			endedNL = false
-		}
+		uiWait("thinking")
+		text, calls, u, err := streamChat(ctx, cfg, *history, uiText, uiReason)
+		uiStepEnd(len(calls) == 0)
+		steps++
 		tot.prompt += u.prompt
 		tot.completion += u.completion
 		tot.cost += u.cost
@@ -152,14 +128,11 @@ func run(ctx context.Context, history *[]map[string]any, cfg config) error {
 		}
 		*history = append(*history, msg)
 		if len(calls) == 0 {
-			if text != "" && !strings.HasSuffix(text, "\n") {
-				fmt.Print("\n")
-				endedNL = true
-			}
 			return nil
 		}
 		results := make([]string, len(calls))
 		if readOnlyBatch(calls) {
+			uiWait("tools")
 			var wg sync.WaitGroup
 			for i := range calls {
 				wg.Add(1)
@@ -169,15 +142,18 @@ func run(ctx context.Context, history *[]map[string]any, cfg config) error {
 				}(i)
 			}
 			wg.Wait()
+			uiWait("")
 			for i := range calls {
-				showCallLine(calls[i])
-				showCallResult(results[i])
+				uiCall(calls[i])
+				uiResult(calls[i], results[i])
 			}
 		} else {
 			for i, c := range calls {
-				showCallLine(c)
+				uiCall(c)
+				uiWait(c.name)
 				results[i] = runCall(ctx, c)
-				showCallResult(results[i])
+				uiWait("")
+				uiResult(c, results[i])
 			}
 		}
 		for i, c := range calls {
