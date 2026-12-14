@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // savedStty holds the terminal state printed by "stty -g", for restore().
@@ -80,15 +81,15 @@ func feedKeys(keys chan byte) {
 // bracketed paste keeps its text and newlines. cancelled reports Ctrl-C or a
 // lone Esc, which still interrupt the run.
 func keyText(raw []byte) (text string, cancelled bool) {
-	var b strings.Builder
+	var b []byte
 	for i := 0; i < len(raw); i++ {
 		c := raw[i]
 		switch {
 		case c == 0x03:
-			return b.String(), true
+			return string(b), true
 		case c == 0x1b:
 			if i+1 == len(raw) {
-				return b.String(), true // lone Esc
+				return string(b), true // lone Esc
 			}
 			i++
 			if raw[i] != '[' {
@@ -99,29 +100,35 @@ func keyText(raw []byte) (text string, cancelled bool) {
 				j++
 			}
 			if j == len(raw) {
-				return b.String(), false // incomplete escape sequence: dropped
+				return string(b), false // incomplete escape sequence: dropped
 			}
 			if raw[j] == '~' && string(raw[i+1:j]) == "200" {
 				rest := raw[j+1:]
 				end := bytes.Index(rest, []byte("\x1b[201~"))
 				if end < 0 {
-					b.WriteString(pasteText(rest))
-					return b.String(), false
+					b = append(b, pasteText(rest)...)
+					return string(b), false
 				}
-				b.WriteString(pasteText(rest[:end]))
+				b = append(b, pasteText(rest[:end])...)
 				i = j + 1 + end + len("\x1b[201~") - 1
 			} else {
 				i = j
 			}
 		case c == '\r' || c == '\n':
 			// Enter is dropped
-		case c < 0x20 || c == 0x7f:
+		case c == 0x7f || c == 0x08:
+			// Backspace removes the last character, a whole UTF-8 rune.
+			if len(b) > 0 {
+				_, n := utf8.DecodeLastRune(b)
+				b = b[:len(b)-n]
+			}
+		case c < 0x20:
 			// other control bytes are dropped
 		default:
-			b.WriteByte(c)
+			b = append(b, c)
 		}
 	}
-	return b.String(), false
+	return string(b), false
 }
 
 // pasteText normalizes the line ends of pasted text.
@@ -134,8 +141,17 @@ func pasteText(p []byte) string {
 // lone Esc cancels it. The collected text is sent on typed when it ends.
 func watchCancel(keys <-chan byte, cancel context.CancelFunc, done <-chan struct{}, typed chan<- string) {
 	var raw []byte
+	note := ""
+	showTyped := func() { // update the status line when the typed text changed
+		text, _ := keyText(raw)
+		if text != note {
+			note = text
+			uiNote(text)
+		}
+	}
 	finish := func() {
 		text, _ := keyText(raw)
+		uiNote("") // nothing is left over for the next run
 		typed <- text
 	}
 	for {
@@ -156,6 +172,7 @@ func watchCancel(keys <-chan byte, cancel context.CancelFunc, done <-chan struct
 				return
 			}
 			if b != 0x1b {
+				showTyped()
 				continue
 			}
 			b2, ok := nextByte(keys)
@@ -177,6 +194,7 @@ func watchCancel(keys <-chan byte, cancel context.CancelFunc, done <-chan struct
 					}
 				}
 			}
+			showTyped()
 		}
 	}
 }

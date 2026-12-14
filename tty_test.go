@@ -167,7 +167,11 @@ func TestKeyText(t *testing.T) {
 		{"ctrl-c", "abc\x03def", "abc", true},
 		{"lone esc", "abc\x1b", "abc", true},
 		{"alt key", "a\x1bb", "a", false},
-		{"backspace", "a\x7fb", "ab", false},
+		{"backspace", "abc\x7f", "ab", false},
+		{"backspace ctrl-h", "abc\x08", "ab", false},
+		{"backspace utf8", "é\x7f", "", false},
+		{"backspace empty", "\x7f", "", false},
+		{"backspace mixed", "a\x7fb", "b", false},
 		{"incomplete csi", "a\x1b[", "a", false},
 	} {
 		got, stop := keyText([]byte(c.in))

@@ -35,12 +35,14 @@ type statusLine struct {
 	label string
 	start time.Time
 	frame int
+	width int
 	stop  chan struct{}
 }
 
 var (
 	status      *statusLine
 	statusDrawn bool
+	statusNote  string // text typed for the next prompt, shown at the end of the status line
 )
 
 // needNL prints a single newline if the last output did not end with one. Never a blank line.
@@ -75,10 +77,18 @@ func uiWait(label string) {
 		status.drawLocked()
 		return
 	}
-	s := &statusLine{label: label, start: time.Now(), stop: make(chan struct{})}
+	s := &statusLine{label: label, start: time.Now(), width: uiWidth(), stop: make(chan struct{})}
 	status = s
 	s.drawLocked()
 	go s.loop()
+}
+
+// uiNote stores the text typed for the next prompt; the status line shows it
+// after "next:". It never starts or stops the status line by itself.
+func uiNote(text string) {
+	uiMu.Lock()
+	defer uiMu.Unlock()
+	statusNote = text
 }
 
 // loop redraws the status line every 100 ms until it is stopped.
@@ -108,10 +118,46 @@ func (s *statusLine) drawLocked() {
 	} else if !endedNL {
 		return // never draw over text that did not end with a newline
 	}
-	fmt.Fprintf(os.Stderr, "\x1b[2m%s %s %.1fs\x1b[0m",
-		spinnerFrames[s.frame%len(spinnerFrames)], s.label, time.Since(s.start).Seconds())
+	line := statusLineText(spinnerFrames[s.frame%len(spinnerFrames)], s.label, time.Since(s.start), statusNote, s.width)
+	fmt.Fprintf(os.Stderr, "\x1b[2m%s\x1b[0m", line)
 	s.frame++
 	statusDrawn = true
+}
+
+// statusLineText is one whole status line: spinner frame, label, elapsed time
+// and the text typed for the next prompt, cut to width display columns.
+func statusLineText(frame, label string, elapsed time.Duration, note string, width int) string {
+	s := fmt.Sprintf("%s %s %.1fs", frame, label, elapsed.Seconds())
+	if note != "" {
+		s += " · next: " + strings.ReplaceAll(note, "\n", "⏎")
+	}
+	return cutCols(s, width)
+}
+
+// cutCols cuts s to at most n display columns, the ellipsis included.
+func cutCols(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	col := 0
+	for _, r := range s {
+		col += edWidth(r)
+	}
+	if col <= n {
+		return s
+	}
+	var b strings.Builder
+	col = 0
+	for _, r := range s {
+		w := edWidth(r)
+		if col+w > n-1 {
+			break
+		}
+		b.WriteRune(r)
+		col += w
+	}
+	b.WriteString("…")
+	return b.String()
 }
 
 // clearStatusLocked erases the status line but keeps it running. uiMu must be held.

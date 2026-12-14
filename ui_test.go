@@ -358,3 +358,65 @@ func TestStatusLineLifecycle(t *testing.T) {
 		t.Fatal("status line did not stop")
 	}
 }
+
+func TestStatusLineText(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		frame string
+		label string
+		d     time.Duration
+		note  string
+		width int
+		want  string
+	}{
+		{
+			name: "no note", frame: "⠋", label: "thinking", d: 3200 * time.Millisecond, width: 100,
+			want: "⠋ thinking 3.2s",
+		},
+		{
+			name: "short note", frame: "⠋", label: "thinking", d: 3200 * time.Millisecond,
+			note: "fix the tests", width: 100,
+			want: "⠋ thinking 3.2s · next: fix the tests",
+		},
+		{
+			name: "note with a newline", frame: "⠙", label: "bash", d: 1200 * time.Millisecond,
+			note: "one\ntwo", width: 100,
+			want: "⠙ bash 1.2s · next: one⏎two",
+		},
+		{
+			name: "note cut", frame: "⠋", label: "thinking", d: 3200 * time.Millisecond,
+			note: "fix the tests", width: 30,
+			want: "⠋ thinking 3.2s · next: fix t…",
+		},
+		{
+			name: "wide characters at the cut", frame: "⠋", label: "thinking", d: 3200 * time.Millisecond,
+			note: "日本語テスト", width: 30,
+			want: "⠋ thinking 3.2s · next: 日本…",
+		},
+	} {
+		got := statusLineText(c.frame, c.label, c.d, c.note, c.width)
+		if got != c.want {
+			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
+		}
+		cols := 0
+		for _, r := range got {
+			cols += edWidth(r)
+		}
+		if cols > c.width {
+			t.Errorf("%s: %q is %d columns wide, over %d", c.name, got, cols, c.width)
+		}
+	}
+}
+
+func TestUINote(t *testing.T) {
+	old := statusNote
+	defer func() { statusNote = old }()
+	uiNote("fix the tests")
+	if statusNote != "fix the tests" {
+		t.Errorf("note = %q", statusNote)
+	}
+	uiNote("")
+	if statusNote != "" {
+		t.Errorf("note not cleared: %q", statusNote)
+	}
+}
