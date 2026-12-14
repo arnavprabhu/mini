@@ -1,4 +1,4 @@
-# mini
+<img src="assets/header.svg" alt="mini" width="100%">
 
 A small terminal coding agent: a few Go files, standard library only, one static
 binary. It runs shell commands and edits files in your working directory
@@ -55,8 +55,9 @@ later.
     mini <tool> [args...]    run one tool directly and print its result
 
 Flags: `-m <model>` model id · `-code` codemode on · `-c` continue the last
-session of this directory · `-v` show the model's reasoning. If stdin is not a
-terminal and `-p` is empty, stdin is the prompt.
+session of this directory · `-v` show the model's reasoning · `-version` print
+the version and exit. If stdin is not a terminal and `-p` is empty, stdin is
+the prompt.
 
 ## Configuration
 
