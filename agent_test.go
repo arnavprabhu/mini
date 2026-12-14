@@ -154,6 +154,24 @@ func TestSaveCut(t *testing.T) {
 	}
 }
 
+func TestStepLimit(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	settings = nil
+	defer func() { settings = nil }()
+	t.Setenv("MINI_STEPS", "")
+	if got := stepLimit(); got != 200 {
+		t.Errorf("default = %d, want 200", got)
+	}
+	t.Setenv("MINI_STEPS", "7")
+	if got := stepLimit(); got != 7 {
+		t.Errorf("from env = %d, want 7", got)
+	}
+	t.Setenv("MINI_STEPS", "nope")
+	if got := stepLimit(); got != 200 {
+		t.Errorf("invalid = %d, want 200", got)
+	}
+}
+
 func TestGitBranchNoRepo(t *testing.T) {
 	if got := gitBranch(t.TempDir()); got != "" {
 		t.Errorf("branch of a non-repo = %q, want empty", got)

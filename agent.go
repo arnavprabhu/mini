@@ -4,12 +4,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -257,6 +257,16 @@ func readOnlyBatch(calls []call) bool {
 	}
 	return true
 }
+
+// stepLimit is the maximum number of model responses in one run (MINI_STEPS).
+func stepLimit() int {
+	n, err := strconv.Atoi(setting("MINI_STEPS", "200"))
+	if err != nil || n < 1 {
+		return 200
+	}
+	return n
+}
+
 func run(ctx context.Context, history *[]map[string]any, cfg config) error {
 	var tot usage
 	steps := 0
@@ -264,7 +274,8 @@ func run(ctx context.Context, history *[]map[string]any, cfg config) error {
 	defer func() {
 		uiUsage(tot, steps, time.Since(start))
 	}()
-	for step := 0; step < 50; step++ {
+	limit := stepLimit()
+	for step := 0; step < limit; step++ {
 		uiWait("thinking")
 		text, reason, reasonField, calls, u, err := streamChat(ctx, cfg, *history, uiText, uiReason)
 		uiStepEnd(len(calls) == 0)
@@ -317,7 +328,7 @@ func run(ctx context.Context, history *[]map[string]any, cfg config) error {
 			})
 		}
 	}
-	return errors.New("step limit (50) reached")
+	return fmt.Errorf("step limit (%d) reached", limit)
 }
 
 // sessionPath is the history file for this directory: ~/.local/share/mini/<hash>.json.
