@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -56,6 +59,8 @@ func TestSlashEffortAndThink(t *testing.T) {
 }
 
 func TestBangCommand(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Chdir(t.TempDir())
 	var history []map[string]any
 	bangCommand(context.Background(), "!echo hello", &history)
 	if len(history) != 1 {
@@ -74,6 +79,8 @@ func TestBangCommand(t *testing.T) {
 }
 
 func TestBangCommandInterrupted(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Chdir(t.TempDir())
 	var history []map[string]any
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -87,6 +94,61 @@ func TestBangCommandInterrupted(t *testing.T) {
 	}
 	if strings.Contains(content, "[exit -1]") {
 		t.Errorf("still reports an exit code: %q", content)
+	}
+}
+
+func TestSessionSavedAfterActions(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Chdir(t.TempDir())
+	oldStats := sessionStats
+	defer func() { sessionStats = oldStats }()
+	cfg := config{}
+
+	// A ! line saves the message it added.
+	var history []map[string]any
+	bangCommand(context.Background(), "!echo saved-marker", &history)
+	got := loadSession()
+	if len(got) != 1 || !strings.Contains(got[0]["content"].(string), "saved-marker") {
+		t.Fatalf("after !: %v", got)
+	}
+
+	// A successful /compact saves the summary.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"the summary\"}}]}\n\n"+
+			"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\n"+
+			"data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+	cfg.baseURL, cfg.model, cfg.effort, cfg.key = srv.URL, "m", "none", "k"
+	history = []map[string]any{{"role": "user", "content": "do it"}}
+	if err := compactAndSave(context.Background(), &history, cfg); err != nil {
+		t.Fatal(err)
+	}
+	got = loadSession()
+	if len(got) != 1 || !strings.HasPrefix(got[0]["content"].(string), "Summary of the conversation so far:\nthe summary") {
+		t.Fatalf("after /compact: %v", got)
+	}
+
+	// A failed compaction leaves the saved session alone.
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "boom", http.StatusBadRequest)
+	}))
+	defer bad.Close()
+	cfg.baseURL = bad.URL
+	history = []map[string]any{{"role": "user", "content": "unchanged"}}
+	if err := compactAndSave(context.Background(), &history, cfg); err == nil {
+		t.Fatal("expected an error")
+	}
+	if got := loadSession(); len(got) != 1 || !strings.HasPrefix(got[0]["content"].(string), "Summary of the conversation") {
+		t.Fatalf("after a failed /compact: %v", got)
+	}
+
+	// /clear saves an empty history.
+	if !slashCommand("/clear", &cfg, &history) {
+		t.Fatal("/clear quit the session")
+	}
+	if got := loadSession(); len(got) != 0 {
+		t.Fatalf("after /clear: %v", got)
 	}
 }
 

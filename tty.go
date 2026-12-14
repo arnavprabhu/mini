@@ -240,6 +240,16 @@ func bangCommand(ctx context.Context, line string, history *[]map[string]any) {
 		"role":    "user",
 		"content": "I ran `" + cmd + "`:\n" + clip(out, 30000),
 	})
+	saveSession(*history)
+}
+
+// compactAndSave compacts the history and, when that worked, saves the session.
+func compactAndSave(ctx context.Context, history *[]map[string]any, cfg config) error {
+	err := compact(ctx, history, cfg)
+	if err == nil {
+		saveSession(*history)
+	}
+	return err
 }
 
 // slashCommand runs one /command; it returns false when the session should quit.
@@ -253,6 +263,7 @@ func slashCommand(line string, cfg *config, history *[]map[string]any) bool {
 		sessionStats = usage{}
 		cfg.session = fmt.Sprintf("%016x", rand.Int63())
 		resetSystemPrompt()
+		saveSession(*history)
 	case "/code":
 		codeMode = !codeMode
 		resetSystemPrompt()
@@ -313,7 +324,7 @@ func interactive(cfg config, history []map[string]any) {
 			if strings.Fields(line)[0] == "/compact" {
 				var cerr error
 				cancelled, typed := underKeys(keys, func(ctx context.Context) {
-					cerr = compact(ctx, &history, cfg)
+					cerr = compactAndSave(ctx, &history, cfg)
 				})
 				initial = typed
 				if cancelled {
@@ -341,7 +352,7 @@ func interactive(cfg config, history []map[string]any) {
 		if sessionStats.last > contextLimit() {
 			var cerr error
 			cancelled, typed := underKeys(keys, func(ctx context.Context) {
-				cerr = compact(ctx, &history, cfg)
+				cerr = compactAndSave(ctx, &history, cfg)
 			})
 			if cancelled {
 				initial = line + typed // the user decides what to do with the message
