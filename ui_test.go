@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -21,6 +22,143 @@ func TestFmtCount(t *testing.T) {
 		if got := fmtCount(c.n); got != c.want {
 			t.Errorf("fmtCount(%d) = %q, want %q", c.n, got, c.want)
 		}
+	}
+}
+
+func TestCutWidth(t *testing.T) {
+	for _, c := range []struct {
+		s    string
+		n    int
+		want string
+	}{
+		{"abc", 5, "abc"},
+		{"abcdef", 4, "abc…"},
+		{"abcdef", 1, "…"},
+		{"abcdef", 0, ""},
+		{"日本語テスト", 3, "日本…"},
+	} {
+		if got := cutWidth(c.s, c.n); got != c.want {
+			t.Errorf("cutWidth(%q, %d) = %q, want %q", c.s, c.n, got, c.want)
+		}
+	}
+}
+
+func TestLineCount(t *testing.T) {
+	for _, c := range []struct {
+		s    string
+		want int
+	}{
+		{"", 0},
+		{"a", 1},
+		{"a\n", 1},
+		{"a\nb", 2},
+		{"a\nb\n", 2},
+		{"a\n\nb\n", 3},
+	} {
+		if got := lineCount(c.s); got != c.want {
+			t.Errorf("lineCount(%q) = %d, want %d", c.s, got, c.want)
+		}
+	}
+}
+
+func TestOneLine(t *testing.T) {
+	if got := oneLine("a\nb\n\nc\n"); got != "a b  c" {
+		t.Errorf("oneLine = %q", got)
+	}
+}
+
+func TestCallHeader(t *testing.T) {
+	for _, c := range []struct {
+		name, args, want string
+	}{
+		{"bash", `{"command":"echo hi"}`, "\x1b[36m● bash\x1b[0m echo hi"},
+		{"bash", `{"command":"echo hi\nls\ndate"}`, "\x1b[36m● bash\x1b[0m echo hi\x1b[2m (+2 lines)\x1b[0m"},
+		{"bash", `{"cmd":"echo hi"}`, "\x1b[36m● bash\x1b[0m echo hi"},
+		{"code", `{"script":"ls\ncat go.mod"}`, "\x1b[36m● code\x1b[0m ls\x1b[2m (+1 lines)\x1b[0m"},
+		{"read", `{"path":"a.go"}`, "\x1b[36m● read\x1b[0m a.go"},
+		{"read", `{"path":"a.go","offset":2}`, "\x1b[36m● read\x1b[0m a.go:2"},
+		{"write", `{"path":"x","content":"a\nb\n"}`, "\x1b[36m● write\x1b[0m x\x1b[2m (2 lines)\x1b[0m"},
+		{"edit", `{"path":"x","old":"a","new":"b"}`, "\x1b[36m● edit\x1b[0m x"},
+		{"search", `{"query":"go fmt"}`, "\x1b[36m● search\x1b[0m go fmt"},
+		{"fetch", `{"url":"https://example.com"}`, "\x1b[36m● fetch\x1b[0m https://example.com"},
+		{"weird", `{"a":1}`, "\x1b[36m● weird\x1b[0m {\"a\":1}"},
+		{"bash", "not json\nmore", "\x1b[36m● bash\x1b[0m not json more"},
+	} {
+		got := callHeader(call{name: c.name, arguments: c.args}, 100)
+		if got != c.want {
+			t.Errorf("callHeader(%s, %q):\n got %q\nwant %q", c.name, c.args, got, c.want)
+		}
+	}
+	got := callHeader(call{name: "bash", arguments: `{"command":"abcdefghij"}`}, 14)
+	if want := "\x1b[36m● bash\x1b[0m abcdef…"; got != want {
+		t.Errorf("narrow header: got %q, want %q", got, want)
+	}
+}
+
+func TestResultPreview(t *testing.T) {
+	for _, c := range []struct {
+		tool, args, res, want string
+	}{
+		{
+			tool: "bash", res: "error: boom\nsecond\nthird\nfourth",
+			want: "\x1b[31merror: boom\x1b[0m\n\x1b[31msecond\x1b[0m\n\x1b[31mthird\x1b[0m",
+		},
+		{
+			tool: "edit", args: `{"path":"f","old":"one\ntwo\nthree","new":"one\n2\nthree"}`,
+			res:  "edited f: line 2",
+			want: "\x1b[31m- two\x1b[0m\n\x1b[32m+ 2\x1b[0m",
+		},
+		{
+			tool: "edit", args: `{"path":"f","old":"a\nb","new":"a\nb\nc"}`,
+			res:  "edited f: lines 3-3",
+			want: "\x1b[32m+ c\x1b[0m",
+		},
+		{
+			tool: "write", res: "wrote 5 bytes to x",
+			want: "\x1b[2mwrote 5 bytes to x\x1b[0m",
+		},
+		{
+			tool: "read", res: "     1\ta\n     2\tb\n",
+			want: "\x1b[2m2 lines\x1b[0m",
+		},
+		{
+			tool: "bash", res: "l1\nl2\nl3\nl4\nl5\nl6\nl7\n",
+			want: "\x1b[2m… 2 lines above\x1b[0m\n" +
+				"\x1b[2ml3\x1b[0m\n\x1b[2ml4\x1b[0m\n\x1b[2ml5\x1b[0m\n\x1b[2ml6\x1b[0m\n\x1b[2ml7\x1b[0m",
+		},
+		{
+			tool: "bash", res: "hi\n",
+			want: "\x1b[2mhi\x1b[0m",
+		},
+		{
+			tool: "bash", res: "",
+			want: "",
+		},
+		{
+			tool: "search", res: "1. First\n   https://a\n   snippet\n2. Second\n   https://b\n   snippet\n3. Third\n4. Fourth",
+			want: "\x1b[2m1. First\x1b[0m\n\x1b[2m2. Second\x1b[0m\n\x1b[2m3. Third\x1b[0m",
+		},
+		{
+			tool: "fetch", res: "\nexample text\nmore",
+			want: "\x1b[2mexample text (18 chars)\x1b[0m",
+		},
+	} {
+		got := resultPreview(call{name: c.tool, arguments: c.args}, c.res, 100)
+		if got != c.want {
+			t.Errorf("%s %q:\n got %q\nwant %q", c.tool, c.res, got, c.want)
+		}
+	}
+}
+
+func TestDiffPreviewLimit(t *testing.T) {
+	old := strings.Repeat("a\n", 20)
+	new := strings.Repeat("b\n", 20)
+	out := diffPreview(old, new, 100)
+	if len(out) != 17 {
+		t.Fatalf("got %d lines, want 16 plus the marker", len(out))
+	}
+	if out[16] != "\x1b[2m… 24 more lines\x1b[0m" {
+		t.Errorf("marker = %q", out[16])
 	}
 }
 
