@@ -333,16 +333,19 @@ func compact(ctx context.Context, history *[]map[string]any, cfg config) error {
 		return nil
 	}
 	msgs := append(messagesFor(*history), map[string]any{"role": "user", "content": summaryPrompt})
-	text, _, err := complete(ctx, cfg, msgs)
+	uiWait("compacting")
+	text, u, err := complete(ctx, cfg, msgs)
+	uiWait("")
 	if err != nil {
 		return err
 	}
 	if strings.TrimSpace(text) == "" {
 		return errors.New("the model returned an empty summary")
 	}
+	sessionStats.add(u)
+	sessionStats.last = 0 // the next request measures the new context
 	n := len(*history)
 	*history = []map[string]any{{"role": "user", "content": "Summary of the conversation so far:\n" + text}}
-	sessionStats.last = 0 // the next request measures the new context
 	fmt.Fprintf(os.Stderr, "\x1b[2mcompacted %d messages\x1b[0m\n", n)
 	return nil
 }

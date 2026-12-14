@@ -253,10 +253,6 @@ func slashCommand(line string, cfg *config, history *[]map[string]any) bool {
 		sessionStats = usage{}
 		cfg.session = fmt.Sprintf("%016x", rand.Int63())
 		resetSystemPrompt()
-	case "/compact":
-		if err := compact(context.Background(), history, *cfg); err != nil {
-			fmt.Fprintf(os.Stderr, "\x1b[31merror: %v\x1b[0m\n", err)
-		}
 	case "/code":
 		codeMode = !codeMode
 		resetSystemPrompt()
@@ -313,6 +309,19 @@ func interactive(cfg config, history []map[string]any) {
 		}
 		input = append(input, line)
 		if strings.HasPrefix(line, "/") {
+			if strings.Fields(line)[0] == "/compact" {
+				var cerr error
+				cancelled, typed := underKeys(keys, func(ctx context.Context) {
+					cerr = compact(ctx, &history, cfg)
+				})
+				initial = typed
+				if cancelled {
+					fmt.Fprintln(os.Stderr, "interrupted")
+				} else if cerr != nil {
+					fmt.Fprintf(os.Stderr, "\x1b[31merror: %v\x1b[0m\n", cerr)
+				}
+				continue
+			}
 			if !slashCommand(line, &cfg, &history) {
 				return
 			}
@@ -329,8 +338,17 @@ func interactive(cfg config, history []map[string]any) {
 			continue
 		}
 		if sessionStats.last > contextLimit() {
-			if err := compact(context.Background(), &history, cfg); err != nil {
-				fmt.Fprintf(os.Stderr, "\x1b[31mcompaction failed: %v\x1b[0m\n", err)
+			var cerr error
+			cancelled, typed := underKeys(keys, func(ctx context.Context) {
+				cerr = compact(ctx, &history, cfg)
+			})
+			if cancelled {
+				initial = line + typed // the user decides what to do with the message
+				fmt.Fprintln(os.Stderr, "interrupted")
+				continue
+			}
+			if cerr != nil {
+				fmt.Fprintf(os.Stderr, "\x1b[31mcompaction failed: %v\x1b[0m\n", cerr)
 			}
 		}
 		history = append(history, map[string]any{"role": "user", "content": line})

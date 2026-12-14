@@ -413,3 +413,30 @@ func TestCompactEmpty(t *testing.T) {
 		t.Errorf("history = %v, want it still empty", history)
 	}
 }
+
+func TestCompactCancelled(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+	}))
+	defer srv.Close()
+	defer close(release)
+	cfg := config{baseURL: srv.URL, model: "m", effort: "none", key: "k"}
+	history := []map[string]any{{"role": "user", "content": "hi"}}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- compact(ctx, &history, cfg) }()
+	time.Sleep(100 * time.Millisecond) // let the request start
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected an error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("compact did not stop after the cancel")
+	}
+	if len(history) != 1 || history[0]["content"] != "hi" {
+		t.Errorf("history changed on cancellation: %v", history)
+	}
+}
