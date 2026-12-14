@@ -1,8 +1,11 @@
 package main
 
 import (
+	"context"
 	"runtime"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestSysPickShell(t *testing.T) {
@@ -47,5 +50,21 @@ func TestSysShell(t *testing.T) {
 		}
 	default:
 		t.Errorf("unknown shell kind %q", kind)
+	}
+}
+
+// TestShellKillsProcessTree checks that a timeout kills the whole tree: the
+// background sleep must not keep the script alive.
+func TestShellKillsProcessTree(t *testing.T) {
+	start := time.Now()
+	got, err := shell(context.Background(), "sleep 30 & wait", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d > 10*time.Second {
+		t.Errorf("shell returned after %s, want a few seconds", d)
+	}
+	if !strings.HasSuffix(got, "[timed out after 2s]") {
+		t.Errorf("result = %q, want the timeout marker", got)
 	}
 }

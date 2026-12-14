@@ -42,6 +42,7 @@ var sysTermSaved bool
 
 var (
 	sysSavedInMode, sysSavedOutMode uint32
+	sysSavedOutOK                  bool
 	sysSavedInCP, sysSavedOutCP     uint32
 )
 
@@ -104,16 +105,15 @@ func sysTerminalSetup() error {
 		return errors.New("stdin is not a console")
 	}
 	out := syscall.Handle(os.Stdout.Fd())
-	outMode, err := sysGetConsoleMode(out)
-	if err != nil {
-		return err
-	}
-	sysSavedInMode, sysSavedOutMode = inMode, outMode
+	outMode, outErr := sysGetConsoleMode(out)
+	sysSavedInMode, sysSavedOutMode, sysSavedOutOK = inMode, outMode, outErr == nil
 	sysSavedInCP = sysConsoleCP(sysProcGetConsoleCP)
 	sysSavedOutCP = sysConsoleCP(sysProcGetConsoleOutputCP)
 	sysTermSaved = true
 	sysSetConsoleMode(in, inMode&^(sysEnableLineInput|sysEnableEchoInput|sysEnableProcessedInput)|sysEnableVTInput)
-	sysSetConsoleMode(out, outMode|sysEnableVTProcessing)
+	if outErr == nil {
+		sysSetConsoleMode(out, outMode|sysEnableVTProcessing)
+	}
 	sysSetCP(sysProcSetConsoleCP, sysUTF8)
 	sysSetCP(sysProcSetConsoleOutputCP, sysUTF8)
 	return nil
@@ -126,7 +126,9 @@ func sysRestore() {
 	}
 	sysTermSaved = false
 	sysSetConsoleMode(syscall.Handle(os.Stdin.Fd()), sysSavedInMode)
-	sysSetConsoleMode(syscall.Handle(os.Stdout.Fd()), sysSavedOutMode)
+	if sysSavedOutOK {
+		sysSetConsoleMode(syscall.Handle(os.Stdout.Fd()), sysSavedOutMode)
+	}
 	sysSetCP(sysProcSetConsoleCP, sysSavedInCP)
 	sysSetCP(sysProcSetConsoleOutputCP, sysSavedOutCP)
 }

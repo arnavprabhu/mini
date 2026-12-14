@@ -1,8 +1,10 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -99,16 +101,18 @@ func TestCallHeader(t *testing.T) {
 }
 
 func TestShortPath(t *testing.T) {
-	cwd, home := "/work/mini", "/home/me"
+	base := t.TempDir()
+	cwd, home := filepath.Join(base, "work", "mini"), filepath.Join(base, "home")
+	outside := filepath.Join(base, "etc", "hosts")
 	for _, c := range []struct{ path, want string }{
-		{"/work/mini/lib/tags.py", "lib/tags.py"},
-		{"/work/mini", "."},
-		{"/work/mini/", "."},
-		{"/home/me/notes.txt", "~/notes.txt"},
-		{"/home/me", "~"},
-		{"/home/me/other/a.go", "~/other/a.go"},
-		{"/etc/hosts", "/etc/hosts"},
-		{"lib/tags.py", "lib/tags.py"},
+		{filepath.Join(cwd, "lib", "tags.py"), filepath.Join("lib", "tags.py")},
+		{cwd, "."},
+		{cwd + string(filepath.Separator), "."},
+		{filepath.Join(home, "notes.txt"), filepath.Join("~", "notes.txt")},
+		{home, "~"},
+		{filepath.Join(home, "other", "a.go"), filepath.Join("~", "other", "a.go")},
+		{outside, outside},
+		{filepath.Join("lib", "tags.py"), filepath.Join("lib", "tags.py")},
 		{"", ""},
 	} {
 		if got := shortPath(c.path, cwd, home); got != c.want {
@@ -116,11 +120,13 @@ func TestShortPath(t *testing.T) {
 		}
 	}
 	// A shared prefix string does not make a path inside the directory.
-	if got := shortPath("/a/bc/file", "/a/b", home); got != "/a/bc/file" {
-		t.Errorf("shortPath(%q) = %q, want it unchanged", "/a/bc/file", got)
+	shared := filepath.Join(base, "a", "bc", "file")
+	if got := shortPath(shared, filepath.Join(base, "a", "b"), home); got != shared {
+		t.Errorf("shortPath(%q) = %q, want it unchanged", shared, got)
 	}
 	// A working directory under home is still shown relative to itself.
-	if got := shortPath("/home/me/work/mini/a.go", "/home/me/work/mini", home); got != "a.go" {
+	wd := filepath.Join(home, "work", "mini")
+	if got := shortPath(filepath.Join(wd, "a.go"), wd, home); got != "a.go" {
 		t.Errorf("shortPath under home = %q, want %q", got, "a.go")
 	}
 }
@@ -130,11 +136,14 @@ func TestCallHeaderShowsDisplayPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := callHeader(call{name: "read", arguments: `{"path":"` + cwd + `/lib/x.go"}`}, 100)
-	if want := "\x1b[36m● read\x1b[0m lib/x.go"; got != want {
+	p := filepath.Join(cwd, "lib", "x.go")
+	args, _ := json.Marshal(map[string]any{"path": p})
+	got := callHeader(call{name: "read", arguments: string(args)}, 100)
+	if want := "\x1b[36m● read\x1b[0m " + filepath.Join("lib", "x.go"); got != want {
 		t.Errorf("read header = %q, want %q", got, want)
 	}
-	got = callHeader(call{name: "bash", arguments: `{"command":"cd ` + cwd + ` && ls"}`}, 100)
+	args, _ = json.Marshal(map[string]any{"command": "cd " + cwd + " && ls"})
+	got = callHeader(call{name: "bash", arguments: string(args)}, 100)
 	if want := "\x1b[36m● bash\x1b[0m ls"; got != want {
 		t.Errorf("bash header = %q, want %q", got, want)
 	}

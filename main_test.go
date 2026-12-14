@@ -407,7 +407,11 @@ func TestBash(t *testing.T) {
 	}
 	start := time.Now()
 	got, err = toolBash(ctx, map[string]any{"command": "sleep 5", "timeout": float64(1)})
-	if err != nil || time.Since(start) > 3*time.Second || !strings.HasSuffix(got, "[timed out after 1s]") {
+	bound := 3 * time.Second
+	if runtime.GOOS == "windows" {
+		bound = 4 * time.Second // taskkill is slower than a signal
+	}
+	if err != nil || time.Since(start) > bound || !strings.HasSuffix(got, "[timed out after 1s]") {
 		t.Errorf("timeout: %q %v (%s)", got, err, time.Since(start))
 	}
 }
