@@ -10,7 +10,7 @@ If something here is impossible or wrong, stop and say so in your final report i
 
 1. Language: Go (installed: go1.27). **Standard library only.** `go.mod` must contain no `require` line.
 2. All program code lives in **one file: `main.go`**. Tests live in `main_test.go`.
-   Final size budget for `main.go`: **at most 1100 lines** after `gofmt`. Stay small by not writing code that is not needed: no dead code, no unused helpers, no speculative features.
+   Final size budget for `main.go`: **at most 1300 lines** after `gofmt`. Stay small by not writing code that is not needed: no dead code, no unused helpers, no speculative features.
    **Never** pack several statements onto one line, shorten names, or fight `gofmt` to save lines. Readable, `gofmt`-clean code is required.
 3. Files allowed in the repo: `go.mod`, `main.go`, `main_test.go`, `.gitignore`, `README.md`, `PLAN.md`. Nothing else.
 4. Every stage must end with all of these passing, run from the repo root:
@@ -158,6 +158,7 @@ Rules:
 - Tool calls arrive in pieces. Accumulate **by `index`**: set `id` when non-empty, set `name` when non-empty, **append** `arguments`. Several tool calls can arrive in one response.
 - `choices` can be empty (usage-only chunk). `usage` can appear on any chunk; keep the last one. `usage.cost` may be absent.
 - A chunk with a top-level `error` object: return an error with its `message`.
+- A read error other than `io.EOF` (connection dropped, request cancelled) is returned as an error. Plain EOF without `[DONE]` ends the stream normally.
 - HTTP status other than 200: read the body and return `HTTP <status>: <body clipped to 500 bytes>`.
 - Retry: on a network error before any chunk was received, or on status 429 or 5xx, retry up to 3 more times, sleeping 1s, 2s, 4s. Abort the sleep if the context is cancelled.
 - Use one shared `http.Client` (keeps the connection alive). No client timeout (streams are long); cancellation comes from the context.
@@ -320,9 +321,9 @@ Acceptance:
 
 Only when stdin is a terminal and there is no one-shot prompt.
 
-- Save state: run `stty -g` (with `cmd.Stdin = os.Stdin`), keep the output. Then run `stty -icanon -echo -isig`. Output post-processing stays on, so `\n` still moves to the start of the next line.
-- Enable bracketed paste: print `\x1b[?2004h`. On exit print `\x1b[?2004l` and run `stty <saved state>`. Restore on **every** exit path (normal exit, `/exit`, Ctrl-D, error, SIGTERM, SIGHUP) — use one `restore()` function and call it before every `os.Exit`.
-- One goroutine reads stdin byte by byte and sends each byte to `keys := make(chan byte, 4096)`. Nothing else reads stdin.
+- Save state: run `stty -g` (with `cmd.Stdin = os.Stdin`), keep the output. Then run `stty -icanon -echo -isig -icrnl`. Output post-processing stays on, so `\n` still moves to the start of the next line. With `-icrnl` the Enter key arrives as `\r`.
+- Enable bracketed paste: print `\x1b[?2004h`. On exit print `\x1b[?2004l` and run `stty <saved state>`. Restore on **every** exit path (normal exit, `/exit`, Ctrl-D, error, SIGINT, SIGTERM, SIGHUP) — use one `restore()` function and call it before every `os.Exit`.
+- One goroutine reads stdin byte by byte and sends each byte to `keys := make(chan byte, 4096)`. Nothing else reads stdin. When stdin fails or reaches EOF it **closes** `keys`. Every reader of `keys` must handle the closed channel: the editor quits (`ok == false`), the cancel watcher cancels the run and returns. No reader may spin on a closed channel.
 - Terminal width: run `stty size` (with `cmd.Stdin = os.Stdin`, output `rows cols`) at the start of every line read; fall back to 80.
 
 ### Line editor
@@ -334,7 +335,7 @@ State: `buf []rune`, `pos int` (cursor index into `buf`), `hidx int` (history po
 | input bytes | action |
 |---|---|
 | `\r` or `\n` | submit the line |
-| `ESC` `\r` (Alt+Enter) | insert a newline into `buf` |
+| `ESC` then `\r` or `\n` (Alt+Enter) | insert a newline into `buf` |
 | `ESC [ 200 ~` … `ESC [ 201 ~` | bracketed paste: insert everything between the markers verbatim; convert `\r\n` and `\r` to `\n` |
 | `0x7f` or `0x08` | delete the rune before the cursor |
 | `ESC [ 3 ~` | delete the rune under the cursor |
@@ -351,10 +352,10 @@ State: `buf []rune`, `pos int` (cursor index into `buf`), `hidx int` (history po
 Reading escape sequences (write one small helper for this and use it in the editor):
 
 - After an `ESC` byte, wait up to 50 ms for the next byte (`select` on the channel and `time.After`). No byte: it was a lone Esc key; the editor ignores it.
-- Next byte `\r`: Alt+Enter. Next byte `[`: a CSI sequence; keep reading bytes until one in the range `0x40`–`0x7E` arrives (the final byte). The sequence is the bytes after `[` including the final byte: `D`, `C`, `A`, `B`, `H`, `F`, `3~`, `200~`, `201~`. Any other next byte or any other sequence: ignore.
-- After `200~`, read bytes into a buffer until the buffer ends with `ESC [ 201 ~`; remove that marker; the rest is the pasted text.
+- Next byte `\r` or `\n`: Alt+Enter. Next byte `[`: a CSI sequence; keep reading bytes until one in the range `0x40`–`0x7E` arrives (the final byte). The sequence is the bytes after `[` including the final byte: `D`, `C`, `A`, `B`, `H`, `F`, `3~`, `200~`, `201~`. Any other next byte or any other sequence: ignore.
+- After `200~`, read bytes (blocking reads, **no** 50 ms timeout) into a buffer until the buffer ends with `ESC [ 201 ~` or the channel is closed; remove that marker; the rest is the pasted text.
 
-Redraw after every change (this algorithm handles wrapped and multi-line input):
+Redraw after every change (this algorithm handles wrapped and multi-line input). Build the whole redraw in one buffer and send it with a single `Write`:
 
 ```
 if prevRow > 0: print "\x1b[<prevRow>A"          // go up to the first row of the previous draw
@@ -388,15 +389,16 @@ loop:
     ctx, cancel = context.WithCancel(...)
     start a goroutine that reads `keys` until the run is done: byte 0x03 (Ctrl-C) → cancel(); 0x1b → use the same 50 ms rule: a lone Esc → cancel(), an escape sequence is read to its end and dropped; other bytes are dropped
     err = run(ctx, history); stop that goroutine
-    if err: print it in red on stderr. If the run was cancelled print `interrupted` instead.
-    print the status line; save the session
+    if the context was cancelled (whether or not run returned an error): print `interrupted` on stderr
+    else if err: print it in red on stderr
+    save the session (always)
 ```
 
-After a failed or interrupted run the history must still be valid for the next request: remove trailing messages until the history ends with an assistant message without tool calls, or a tool message whose whole batch is complete, or is empty. The simplest correct rule: remember `len(history)` before appending the user message, and on error truncate the history back to that length.
+After a failed or interrupted run the history is **kept as it is**. `run` only ever appends complete units (an assistant message, then all of its tool messages), so the history is always valid for the next request, and the model still knows what it was doing when the user types "continue".
 
 Slash commands: `/exit` and `/quit` (quit), `/clear` (empty the history, new session id), `/code` (toggle codemode, print the new state), `/model <id>` (set the model; without an argument print the current one), `/help` (list these). Unknown command: print a one-line hint.
 
-Sessions: after every successful run write the history as JSON to `~/.local/share/mini/<first 12 hex chars of sha256(cwd)>.json` (create the directory). `-c` loads that file at start, for both interactive and one-shot mode.
+Sessions: after every successful run write the history as JSON to `~/.local/share/mini/<first 12 hex chars of sha256(cwd)>.json` (create the directory). `-c` loads that file at start, for both interactive and one-shot mode; in interactive mode print `resumed N messages` on stderr when N > 0.
 
 `README.md`: at most 60 lines — what it is, build, configuration table, tools, codemode, keys, slash commands.
 
