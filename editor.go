@@ -362,11 +362,40 @@ func edLCP(ss []string) string {
 	return string(prefix)
 }
 
-// edComplete completes the word at pos: a slash command when the word starts
-// a line with /, a file path otherwise. listDir lists a directory, with a
-// trailing slash on directories. It returns the new buffer and cursor, and the
+// edComplete completes the word at pos: arguments of a slash command when
+// slashArgs knows the command, a slash command when the word starts a line
+// with /, a file path otherwise. listDir lists a directory, with a trailing
+// slash on directories. It returns the new buffer and cursor, and the
 // candidates to show when several exist and nothing more could be added.
 func edComplete(buf []rune, pos int, listDir func(string) []string) ([]rune, int, []string) {
+	if slashArgs != nil {
+		if cmd, ws, we, ok := edSlashArg(buf, pos); ok {
+			if args := slashArgs(cmd); args != nil {
+				prefix := string(buf[ws:pos])
+				cands := edArgCands(args, prefix)
+				if len(cands) == 0 {
+					return buf, pos, nil
+				}
+				if len(cands) == 1 {
+					repl := []rune(cands[0])
+					out := make([]rune, 0, len(buf)-(we-ws)+len(repl))
+					out = append(out, buf[:ws]...)
+					out = append(out, repl...)
+					out = append(out, buf[we:]...)
+					return out, ws + len(repl), nil
+				}
+				repl := []rune(edArgLCP(cands))
+				if len(repl) > len([]rune(prefix)) {
+					out := make([]rune, 0, len(buf)-(we-ws)+len(repl))
+					out = append(out, buf[:ws]...)
+					out = append(out, repl...)
+					out = append(out, buf[we:]...)
+					return out, ws + len(repl), cands
+				}
+				return buf, pos, cands
+			}
+		}
+	}
 	start, end := edWordBounds(buf, pos)
 	prefix := string(buf[start:pos])
 	var cands []string
@@ -410,6 +439,13 @@ func readLine(keys <-chan byte, out io.Writer, prompt, initial string, history [
 	pos := len(buf)
 	hidx := len(history)
 	prevRow := 0
+	menuClosed := false
+	menuText := ""
+	var menuCands []pickItem
+	menuSel, menuTop, menuRows := 0, 0, 0
+	menuActive := func() bool {
+		return slashMenu != nil && !menuClosed && edSlashWord(buf)
+	}
 	redraw := func() {
 		var b strings.Builder
 		if prevRow > 0 {
@@ -420,24 +456,58 @@ func readLine(keys <-chan byte, out io.Writer, prompt, initial string, history [
 		if endCol == 0 && len(buf) > 0 && buf[len(buf)-1] != '\n' {
 			b.WriteString("\n") // force the pending wrap
 		}
-		if endRow > curRow {
-			fmt.Fprintf(&b, "\x1b[%dA", endRow-curRow)
-		}
-		b.WriteString("\r")
-		if curCol > 0 {
-			fmt.Fprintf(&b, "\x1b[%dC", curCol)
+		if menuActive() {
+			text := string(buf)
+			if text != menuText {
+				menuText = text
+				menuSel, menuTop = 0, 0
+			}
+			menuCands = edMenuFilter(slashMenu, text)
+			if menuSel >= len(menuCands) {
+				menuSel = len(menuCands) - 1
+			}
+			if menuSel < 0 {
+				menuSel = 0
+			}
+			menuTop = pickScroll(menuTop, menuSel, len(menuCands), edMenuRows)
+			menuRows = edMenuDraw(&b, menuCands, menuSel, menuTop, width, curRow, curCol, endRow)
+		} else {
+			if endRow > curRow {
+				fmt.Fprintf(&b, "\x1b[%dA", endRow-curRow)
+			}
+			b.WriteString("\r")
+			if curCol > 0 {
+				fmt.Fprintf(&b, "\x1b[%dC", curCol)
+			}
+			menuCands = nil
+			menuText = ""
+			menuRows = 0
 		}
 		out.Write([]byte(b.String()))
 		prevRow = curRow
+	}
+	clearMenu := func() {
+		if menuRows == 0 {
+			return
+		}
+		curRow, curCol, endRow, _ := layout(buf, pos, width, edWidth)
+		edMenuClear(out, menuRows, curRow, curCol, endRow)
+		menuRows = 0
 	}
 	redraw()
 	for {
 		b, ok := <-keys
 		if !ok {
+			clearMenu()
 			return "", false // stdin closed
 		}
 		switch {
 		case b == '\r' || b == '\n':
+			line := string(buf)
+			if menuActive() && len(menuCands) > 0 && !edHasCommand(slashMenu, line) {
+				line = menuCands[menuSel].label
+			}
+			clearMenu()
 			curRow, _, endRow, endCol := layout(buf, pos, width, edWidth)
 			if endRow > curRow {
 				fmt.Fprintf(out, "\x1b[%dB", endRow-curRow)
@@ -447,7 +517,7 @@ func readLine(keys <-chan byte, out io.Writer, prompt, initial string, history [
 				fmt.Fprintf(out, "\x1b[%dC", endCol)
 			}
 			fmt.Fprint(out, "\n")
-			return string(buf), true
+			return line, true
 		case b == 0x7f || b == 0x08:
 			if pos > 0 {
 				from := edPrev(buf, pos)
@@ -457,6 +527,7 @@ func readLine(keys <-chan byte, out io.Writer, prompt, initial string, history [
 		case b == 0x15 || (b == 0x03 && len(buf) > 0): // Ctrl-U, or Ctrl-C on a non-empty line
 			buf, pos = buf[:0], 0
 		case b == 0x03 || (b == 0x04 && len(buf) == 0): // Ctrl-C or Ctrl-D on an empty line: quit
+			clearMenu()
 			return "", false
 		case b == 0x17: // Ctrl-W: delete the word before the cursor
 			i := pos
@@ -469,20 +540,25 @@ func readLine(keys <-chan byte, out io.Writer, prompt, initial string, history [
 			buf = append(buf[:i], buf[pos:]...)
 			pos = i
 		case b == '\t': // Tab: complete the word under the cursor
-			var cands []string
-			buf, pos, cands = edComplete(buf, pos, edListDir)
-			if len(cands) > 0 {
-				// List the candidates above the prompt line.
-				var l strings.Builder
-				if prevRow > 0 {
-					fmt.Fprintf(&l, "\x1b[%dA", prevRow)
+			if menuActive() && len(menuCands) > 0 {
+				buf = []rune(menuCands[menuSel].label + " ")
+				pos = len(buf)
+			} else {
+				var cands []string
+				buf, pos, cands = edComplete(buf, pos, edListDir)
+				if len(cands) > 0 {
+					// List the candidates above the prompt line.
+					var l strings.Builder
+					if prevRow > 0 {
+						fmt.Fprintf(&l, "\x1b[%dA", prevRow)
+					}
+					l.WriteString("\r\x1b[J")
+					for _, c := range cands {
+						l.WriteString("\x1b[2m" + c + "\x1b[0m\n")
+					}
+					out.Write([]byte(l.String()))
+					prevRow = 0
 				}
-				l.WriteString("\r\x1b[J")
-				for _, c := range cands {
-					l.WriteString("\x1b[2m" + c + "\x1b[0m\n")
-				}
-				out.Write([]byte(l.String()))
-				prevRow = 0
 			}
 		case b == 0x0b: // Ctrl-K: delete to the end of the line
 			buf = edKillLine(buf, pos)
@@ -496,7 +572,11 @@ func readLine(keys <-chan byte, out io.Writer, prompt, initial string, history [
 		case b == 0x1b:
 			b2, ok := nextByte(keys)
 			if !ok {
-				continue // lone Esc: ignore
+				if !menuActive() {
+					continue // lone Esc: ignore
+				}
+				menuClosed = true // lone Esc closes the menu for this line
+				break
 			}
 			switch b2 {
 			case '\r', '\n': // Alt+Enter: insert a newline
@@ -527,16 +607,26 @@ func readLine(keys <-chan byte, out io.Writer, prompt, initial string, history [
 					pos = edWordLeft(buf, pos)
 				case "1;5C", "1;3C": // Ctrl-Right, Option-Right
 					pos = edWordRight(buf, pos)
-				case "A": // up: the previous line, then the history from the first line
-					if p, moved := edMoveUp(buf, pos); moved {
+				case "A": // up: menu selection, the previous line, then the history from the first line
+					if menuActive() {
+						if menuSel > 0 {
+							menuSel--
+						}
+						menuTop = pickScroll(menuTop, menuSel, len(menuCands), edMenuRows)
+					} else if p, moved := edMoveUp(buf, pos); moved {
 						pos = p
 					} else if hidx > 0 {
 						hidx--
 						buf = []rune(history[hidx])
 						pos = len(buf)
 					}
-				case "B": // down: the next line, then the history from the last line
-					if p, moved := edMoveDown(buf, pos); moved {
+				case "B": // down: menu selection, the next line, then the history from the last line
+					if menuActive() {
+						if menuSel < len(menuCands)-1 {
+							menuSel++
+						}
+						menuTop = pickScroll(menuTop, menuSel, len(menuCands), edMenuRows)
+					} else if p, moved := edMoveDown(buf, pos); moved {
 						pos = p
 					} else if hidx < len(history) {
 						hidx++
@@ -561,6 +651,7 @@ func readLine(keys <-chan byte, out io.Writer, prompt, initial string, history [
 					for {
 						c, ok := <-keys
 						if !ok {
+							clearMenu()
 							return "", false // stdin closed mid-paste
 						}
 						paste = append(paste, c)
