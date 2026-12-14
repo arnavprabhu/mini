@@ -30,6 +30,47 @@ func edWidth(r rune) int {
 	return 1
 }
 
+// edPrev is the position one step left of pos: over any zero-width runes and
+// then one more rune. A zero-width rune at the very start of the buffer has
+// nothing before it, so it is a rune of its own.
+func edPrev(buf []rune, pos int) int {
+	if pos > len(buf) {
+		pos = len(buf)
+	}
+	for pos > 0 && edWidth(buf[pos-1]) == 0 {
+		pos--
+	}
+	if pos > 0 {
+		pos--
+	}
+	return pos
+}
+
+// edNext is the position one step right of pos: over one rune and then any
+// zero-width runes that follow it.
+func edNext(buf []rune, pos int) int {
+	if pos < 0 {
+		pos = 0
+	}
+	if pos < len(buf) {
+		pos++
+	}
+	for pos < len(buf) && edWidth(buf[pos]) == 0 {
+		pos++
+	}
+	return pos
+}
+
+// edSnap moves pos forward past zero-width runes that would sit directly
+// after the cursor, so they stay with the rune before them. At the start of
+// the buffer a zero-width rune is a rune of its own and pos 0 is kept.
+func edSnap(buf []rune, pos int) int {
+	for pos > 0 && pos < len(buf) && edWidth(buf[pos]) == 0 {
+		pos++
+	}
+	return pos
+}
+
 // layout computes the cursor and end row/col of prompt (2 columns) + buf.
 // rw gives the width of a rune in columns; a wide rune that does not fit in
 // the last column wraps whole, and a rune reaching the last column wraps.
@@ -211,7 +252,7 @@ func edMoveUp(buf []rune, pos int) (int, bool) {
 	if start == 0 {
 		return pos, false
 	}
-	return edPosAt(buf, edLineStart(buf, start-1), edCol(buf, pos)), true
+	return edSnap(buf, edPosAt(buf, edLineStart(buf, start-1), edCol(buf, pos))), true
 }
 
 // edMoveDown moves pos one line down, keeping the column where possible.
@@ -221,7 +262,7 @@ func edMoveDown(buf []rune, pos int) (int, bool) {
 	if end == len(buf) {
 		return pos, false
 	}
-	return edPosAt(buf, end+1, edCol(buf, pos)), true
+	return edSnap(buf, edPosAt(buf, end+1, edCol(buf, pos))), true
 }
 
 // edWordRune reports whether r is part of a word.
@@ -238,7 +279,7 @@ func edWordLeft(buf []rune, pos int) int {
 	for i > 0 && edWordRune(buf[i-1]) {
 		i--
 	}
-	return i
+	return edSnap(buf, i)
 }
 
 // edWordRight moves to the end of the word after pos.
@@ -250,7 +291,7 @@ func edWordRight(buf []rune, pos int) int {
 	for i < len(buf) && edWordRune(buf[i]) {
 		i++
 	}
-	return i
+	return edSnap(buf, i)
 }
 
 // edKillLine deletes from pos to the end of its line. At the end of a line
@@ -409,8 +450,9 @@ func readLine(keys <-chan byte, out io.Writer, prompt, initial string, history [
 			return string(buf), true
 		case b == 0x7f || b == 0x08:
 			if pos > 0 {
-				buf = append(buf[:pos-1], buf[pos:]...)
-				pos--
+				from := edPrev(buf, pos)
+				buf = append(buf[:from], buf[pos:]...)
+				pos = from
 			}
 		case b == 0x15 || (b == 0x03 && len(buf) > 0): // Ctrl-U, or Ctrl-C on a non-empty line
 			buf, pos = buf[:0], 0
@@ -478,13 +520,9 @@ func readLine(keys <-chan byte, out io.Writer, prompt, initial string, history [
 				}
 				switch string(seq) {
 				case "D":
-					if pos > 0 {
-						pos--
-					}
+					pos = edPrev(buf, pos)
 				case "C":
-					if pos < len(buf) {
-						pos++
-					}
+					pos = edNext(buf, pos)
 				case "1;5D", "1;3D": // Ctrl-Left, Option-Left
 					pos = edWordLeft(buf, pos)
 				case "1;5C", "1;3C": // Ctrl-Right, Option-Right
@@ -513,9 +551,10 @@ func readLine(keys <-chan byte, out io.Writer, prompt, initial string, history [
 					pos = 0
 				case "F":
 					pos = len(buf)
-				case "3~": // delete the rune under the cursor
+				case "3~": // delete the rune under the cursor, with the zero-width runes after it
 					if pos < len(buf) {
-						buf = append(buf[:pos], buf[pos+1:]...)
+						to := edNext(buf, pos)
+						buf = append(buf[:pos], buf[to:]...)
 					}
 				case "200~": // bracketed paste: blocking reads, no timeout
 					var paste []byte
