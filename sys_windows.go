@@ -42,7 +42,7 @@ var sysTermSaved bool
 
 var (
 	sysSavedInMode, sysSavedOutMode uint32
-	sysSavedOutOK                  bool
+	sysSavedOutOK                   bool
 	sysSavedInCP, sysSavedOutCP     uint32
 )
 
