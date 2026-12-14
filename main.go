@@ -83,6 +83,20 @@ func runToolCLI(ctx context.Context, t tool, args []string) (string, error) {
 	return t.fn(ctx, a)
 }
 
+// flagArgError rejects -r combined with a prompt or piped input.
+func flagArgError(resume bool, prompt string, piped bool) error {
+	if !resume {
+		return nil
+	}
+	if prompt != "" {
+		return errors.New("-r cannot be combined with -p")
+	}
+	if piped {
+		return errors.New("-r cannot be combined with piped input")
+	}
+	return nil
+}
+
 // exitNow restores the console before exiting: os.Exit skips deferred calls.
 func exitNow(code int) {
 	sysOutputRestore()
@@ -128,6 +142,7 @@ func main() {
 	list := flag.Bool("list-models", false, "list the provider's models and exit")
 	code := flag.Bool("code", false, "codemode on")
 	cont := flag.Bool("c", false, "continue the last session of this directory")
+	resume := flag.Bool("r", false, "start with the session picker")
 	verbose := flag.Bool("v", false, "show the model's reasoning")
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	if err := flag.CommandLine.Parse(os.Args[1:]); err != nil {
@@ -140,12 +155,16 @@ func main() {
 		fmt.Println(versionLine(version))
 		return
 	}
+	if err := flagArgError(*resume, *prompt, stdinNotTerminal()); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		exitNow(2)
+	}
 	codeMode = *code || setting("MINI_CODE", "") == "1"
 	if *verbose {
 		showReasoning = true
 	}
 	var history []map[string]any
-	if *cont {
+	if *cont && !*resume {
 		history = loadSession()
 	}
 	cfg, err := loadConfig()
@@ -212,7 +231,7 @@ func main() {
 			restore()
 			exitNow(1)
 		}()
-		interactive(cfg, history)
+		interactive(cfg, history, *resume)
 		restore()
 		return
 	}

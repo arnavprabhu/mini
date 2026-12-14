@@ -1,60 +1,94 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestStatusText(t *testing.T) {
-	oldMode, oldStats := codeMode, sessionStats
-	defer func() { codeMode, sessionStats = oldMode, oldStats }()
+	t.Setenv("HOME", t.TempDir())
+	t.Chdir(t.TempDir())
+	oldMode, oldStats, oldSess := codeMode, sessionStats, sessActive
+	defer func() { codeMode, sessionStats, sessActive = oldMode, oldStats, oldSess }()
+	sessActive = sessCurrent{}
 	codeMode = true
 	sessionStats = usage{prompt: 12345, completion: 450, cached: 9100, cost: 0.0012, last: 54321}
-	got := statusText(config{model: "m1", effort: "low"}, []map[string]any{{"role": "user"}})
+	got := statusText(config{provider: "opencode", model: "m1", effort: "low"}, []map[string]any{{"role": "user"}})
 	want := "model: m1\n" +
-		"effort: low\n" +
+		"provider: opencode\n" +
+		"thinking: low\n" +
 		"codemode: on\n" +
 		"messages: 1\n" +
 		"context: 54.3k\n" +
-		"session: 12.3k in (9.1k cached) · 450 out · $0.0012"
+		"session: 12.3k in (9.1k cached) · 450 out · $0.0012\n" +
+		"session: not saved yet"
 	if got != want {
 		t.Errorf("got:\n%s\nwant:\n%s", got, want)
 	}
 }
 
 func TestSlashNamesComplete(t *testing.T) {
-	for _, name := range []string{"/exit", "/quit", "/clear", "/compact", "/code", "/effort", "/model", "/status", "/think", "/help"} {
+	for _, name := range []string{"/model", "/thinking", "/effort", "/login", "/logout", "/settings",
+		"/new", "/clear", "/resume", "/name", "/session", "/status", "/fork", "/clone", "/compact",
+		"/copy", "/export", "/reload", "/hotkeys", "/code", "/reasoning", "/help", "/quit", "/exit"} {
 		if !slices.Contains(slashNames, name) {
 			t.Errorf("%s is missing from slashNames", name)
 		}
 	}
+	if slices.Contains(slashNames, "/think") {
+		t.Error("/think must not be in slashNames")
+	}
 }
 
 func TestSlashEffortAndThink(t *testing.T) {
-	cfg := config{effort: "high"}
+	t.Setenv("HOME", t.TempDir())
+	t.Chdir(t.TempDir())
+	settings = nil
+	defer func() { settings = nil }()
+	cfg := config{provider: "opencode", baseURL: "http://models", model: "m", effort: "high"}
+	modelCacheMu.Lock()
+	modelCache["http://models"] = []modelInfo{{id: "m", levels: []string{"low", "high"}}}
+	modelCacheMu.Unlock()
+	t.Cleanup(func() {
+		modelCacheMu.Lock()
+		modelCache = map[string][]modelInfo{}
+		modelCacheMu.Unlock()
+	})
 	var history []map[string]any
+	keys := make(chan byte, 8)
+	st := &cmdState{cfg: &cfg, history: &history, keys: keys}
 	old := showReasoning
 	defer func() { showReasoning = old }()
 
-	if !slashCommand("/effort low", &cfg, &history) {
+	if out := cmdExec(st, "/effort low"); out.quit {
 		t.Fatal("/effort quit the session")
 	}
 	if cfg.effort != "low" {
 		t.Errorf("effort = %q, want low", cfg.effort)
 	}
-	slashCommand("/effort", &cfg, &history)
+	keys <- 0x1b // Esc cancels the bare /effort picker.
+	cmdExec(st, "/effort")
 	if cfg.effort != "low" {
 		t.Errorf("bare /effort changed the effort to %q", cfg.effort)
 	}
 	before := showReasoning
-	slashCommand("/think", &cfg, &history)
+	cmdExec(st, "/reasoning")
 	if showReasoning == before {
-		t.Error("/think did not toggle the reasoning display")
+		t.Error("/reasoning did not toggle the reasoning display")
+	}
+	before = showReasoning
+	cmdExec(st, "/think")
+	if showReasoning != before {
+		t.Error("/think must not toggle the reasoning display")
 	}
 }
 
@@ -144,13 +178,15 @@ func TestSessionSavedAfterActions(t *testing.T) {
 		t.Fatalf("after a failed /compact: %v", got)
 	}
 
-	// /clear clears the history; an empty history is not written, so the
+	// /new clears the history; an empty history is not written, so the
 	// existing session file stays as it is.
-	if !slashCommand("/clear", &cfg, &history) {
-		t.Fatal("/clear quit the session")
+	keys := make(chan byte, 8)
+	st := &cmdState{cfg: &cfg, history: &history, keys: keys}
+	if out := cmdExec(st, "/new"); out.quit {
+		t.Fatal("/new quit the session")
 	}
 	if got := loadSession(); len(got) != 1 || !strings.HasPrefix(got[0]["content"].(string), "Summary of the conversation") {
-		t.Fatalf("after /clear (the saved session should stay): %v", got)
+		t.Fatalf("after /new (the saved session should stay): %v", got)
 	}
 }
 
@@ -200,4 +236,195 @@ func TestWatchCancelCollectsText(t *testing.T) {
 	if ctx.Err() == nil {
 		t.Error("a closed stdin must cancel the run")
 	}
+}
+
+func TestInteractiveFirstRun(t *testing.T) {
+	var mu sync.Mutex
+	auth, chat := "", ""
+	gets := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/models":
+			mu.Lock()
+			gets++
+			mu.Unlock()
+			fmt.Fprint(w, cmdTestModelsJSON("test-model", "other-model"))
+		case r.Method == http.MethodPost && r.URL.Path == "/chat/completions":
+			b, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			auth, chat = r.Header.Get("Authorization"), string(b)
+			mu.Unlock()
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hello back\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	_, keys, e := cmdTestState(t, config{}, nil)
+	cmdTestConfig(t, fmt.Sprintf("[opencode]\nurl=%s\nmodel=test-model\n", srv.URL))
+	cfg, err := loadConfig()
+	if err == nil || cfgKeyError(cfg) == nil {
+		t.Fatalf("expected no key: cfg=%+v err=%v", cfg, err)
+	}
+	done := make(chan struct{})
+	go func() { interactiveLoop(&cfg, nil, false, keys); close(done) }()
+	cmdTestWait(t, e.err, "no API key is set")
+	cmdTestWait(t, e.err, "press Esc to continue")
+	cmdTestSend(keys, "\r")
+	cmdTestWait(t, e.out, "API key for opencode: ")
+	cmdTestSend(keys, "test-key\r")
+	cmdTestWait(t, e.err, "logged in to opencode (2 models)")
+	cmdTestWait(t, e.err, "opencode/test-model · thinking high · / for commands")
+	cmdTestSend(keys, "hello\r")
+	cmdTestWait(t, e.out, "hello back")
+	time.Sleep(30 * time.Millisecond)
+	cmdTestSend(keys, "\x04")
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("interactive loop did not exit")
+	}
+	mu.Lock()
+	gotAuth, gotChat, gotGets := auth, chat, gets
+	mu.Unlock()
+	if gotGets == 0 || gotAuth != "Bearer test-key" || !strings.Contains(gotChat, `"model":"test-model"`) {
+		t.Errorf("gets=%d auth=%q chat=%q", gotGets, gotAuth, gotChat)
+	}
+	conf := cfgTestRead(t)
+	if !strings.Contains(conf, "key=test-key") || !strings.Contains(conf, "MINI_MODEL=test-model") {
+		t.Errorf("config after first run = %q", conf)
+	}
+	if got := loadSession(); len(got) != 2 || got[0]["content"] != "hello" || got[1]["content"] != "hello back" {
+		t.Errorf("saved session = %v", got)
+	}
+}
+
+func TestInteractiveBlockedModelCall(t *testing.T) {
+	posts := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			posts++
+		}
+		fmt.Fprint(w, cmdTestModelsJSON("test-model"))
+	}))
+	defer srv.Close()
+	_, keys, e := cmdTestState(t, config{}, nil)
+	cmdTestConfig(t, fmt.Sprintf("[opencode]\nurl=%s\nmodel=test-model\n", srv.URL))
+	cfg, _ := loadConfig()
+	done := make(chan struct{})
+	go func() { interactiveLoop(&cfg, nil, false, keys); close(done) }()
+	cmdTestWait(t, e.err, "no API key is set")
+	keys <- 0x1b
+	cmdTestWait(t, e.err, "opencode/test-model · thinking high · / for commands")
+	cmdTestSend(keys, "blocked message\r")
+	cmdTestWait(t, e.err, "error:")
+	cmdTestWait(t, e.err, "no API key for opencode")
+	deadline := time.Now().Add(2 * time.Second)
+	for strings.Count(e.out.String(), "blocked message") < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if strings.Count(e.out.String(), "blocked message") < 2 {
+		t.Errorf("typed message was not restored as initial text: %q", e.out.String())
+	}
+	cmdTestSend(keys, "\x15\x04")
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("interactive loop did not exit")
+	}
+	if posts != 0 {
+		t.Errorf("model was called %d times without a key", posts)
+	}
+	if len(sessList()) != 0 {
+		t.Errorf("blocked message was saved: %v", sessList())
+	}
+	if cfg.key != "" {
+		t.Errorf("cfg.key changed to %q", cfg.key)
+	}
+}
+
+func TestReadLineMenuEnterShowsLabel(t *testing.T) {
+	old := slashMenu
+	slashMenu = []pickItem{{"/model", "select a model"}, {"/thinking", "set thinking level"}}
+	defer func() { slashMenu = old }()
+	var out bytes.Buffer
+	line, ok := readLine(feedBytes("/mo\r"), &out, "› ", "", nil, 80)
+	if !ok || line != "/model" {
+		t.Fatalf("got (%q, %v), want (/model, true)", line, ok)
+	}
+	if !strings.Contains(out.String(), "\x1b[1m› \x1b[0m/model") {
+		t.Errorf("output after Enter did not show the selected label: %q", out.String())
+	}
+}
+
+func TestInteractivePreloadModels(t *testing.T) {
+	t.Run("key present fetches in background", func(t *testing.T) {
+		srv := cmdTestModelServer(t, cmdTestModelsJSON("m1"))
+		_, keys, e := cmdTestState(t, config{}, nil)
+		cmdTestConfig(t, fmt.Sprintf("[opencode]\nurl=%s\nkey=k\nmodel=m1\n", srv.URL))
+		cfg, err := loadConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		go func() { interactiveLoop(&cfg, nil, false, keys); close(done) }()
+		cmdTestWait(t, e.err, "opencode/m1 · thinking high · / for commands")
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			modelCacheMu.Lock()
+			n := len(modelCache[srv.URL])
+			modelCacheMu.Unlock()
+			if n > 0 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("background model list was not fetched")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if strings.Contains(e.out.String(), "model for") || strings.Contains(e.err.String(), "error:") {
+			t.Errorf("background fetch printed output: out=%q err=%q", e.out.String(), e.err.String())
+		}
+		cmdTestSend(keys, "\x04")
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("interactive loop did not exit")
+		}
+	})
+	t.Run("missing key does not fetch", func(t *testing.T) {
+		var mu sync.Mutex
+		reqs := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			reqs++
+			mu.Unlock()
+			fmt.Fprint(w, cmdTestModelsJSON("m1"))
+		}))
+		defer srv.Close()
+		_, keys, e := cmdTestState(t, config{}, nil)
+		cmdTestConfig(t, fmt.Sprintf("[opencode]\nurl=%s\nmodel=m1\n", srv.URL))
+		cfg, err := loadConfig()
+		if err == nil || cfgKeyError(cfg) == nil {
+			t.Fatalf("expected missing key: cfg=%+v err=%v", cfg, err)
+		}
+		done := make(chan struct{})
+		go func() { interactiveLoop(&cfg, nil, false, keys); close(done) }()
+		cmdTestWait(t, e.err, "no API key is set")
+		keys <- 0x1b
+		cmdTestWait(t, e.err, "opencode/m1 · thinking high · / for commands")
+		time.Sleep(50 * time.Millisecond)
+		mu.Lock()
+		got := reqs
+		mu.Unlock()
+		if got != 0 {
+			t.Errorf("models were requested %d times without a key", got)
+		}
+		cmdTestSend(keys, "\x04")
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("interactive loop did not exit")
+		}
+	})
 }

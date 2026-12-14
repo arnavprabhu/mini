@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"math/rand"
 	"os"
 	"strings"
 	"unicode/utf8"
@@ -183,10 +182,60 @@ func underKeys(keys <-chan byte, f func(ctx context.Context)) (cancelled bool, t
 	return cancelled, <-typedCh
 }
 
-// slashNames lists the slash commands.
-var slashNames = []string{"/exit", "/quit", "/clear", "/compact", "/code", "/effort", "/model", "/status", "/think", "/help"}
+// slashNames lists every slash command and alias for Tab completion.
+var slashNames = cmdAllNames()
 
-// statusText is the /status report: settings, history size and session totals.
+// cmdSlashArgs returns the argument completion candidates for a slash command.
+func cmdSlashArgs(command string) []string {
+	if cmdCfg == nil {
+		return nil
+	}
+	switch command {
+	case "/model":
+		cfg := *cmdCfg
+		var out []string
+		for _, id := range modelCachedIDs(cfg) {
+			if strings.Contains(id, "/") {
+				id = cfg.provider + "/" + id
+			}
+			out = append(out, id)
+		}
+		for _, p := range providers() {
+			out = append(out, p.name+"/")
+		}
+		return out
+	case "/thinking", "/effort":
+		return modelLevels(*cmdCfg)
+	case "/login":
+		out := []string{}
+		for _, p := range providers() {
+			out = append(out, p.name)
+		}
+		return out
+	case "/logout":
+		out := []string{}
+		for _, p := range providers() {
+			if p.key != "" {
+				out = append(out, p.name)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+// cmdErr prints an error on stderr in the existing red style.
+func cmdErr(err error) {
+	fmt.Fprintln(os.Stderr, red("error: "+err.Error()))
+}
+
+// cmdWelcome prints the two-line first-run notice when no API key is set.
+func cmdWelcome(cfg config) {
+	fmt.Fprintf(os.Stderr, "no API key is set for %s\n", cfg.provider)
+	fmt.Fprintln(os.Stderr, "pick a provider to log in, or press Esc to continue")
+}
+
+// statusText is the /session report: settings, session details, history size and totals.
 func statusText(cfg config, history []map[string]any) string {
 	code := "off"
 	if codeMode {
@@ -194,7 +243,8 @@ func statusText(cfg config, history []map[string]any) string {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "model: %s\n", cfg.model)
-	fmt.Fprintf(&b, "effort: %s\n", cfg.effort)
+	fmt.Fprintf(&b, "provider: %s\n", cfg.provider)
+	fmt.Fprintf(&b, "thinking: %s\n", cfg.effort)
 	fmt.Fprintf(&b, "codemode: %s\n", code)
 	fmt.Fprintf(&b, "messages: %d\n", len(history))
 	fmt.Fprintf(&b, "context: %s\n", fmtCount(sessionStats.last))
@@ -205,6 +255,13 @@ func statusText(cfg config, history []map[string]any) string {
 	fmt.Fprintf(&b, " · %s out", fmtCount(sessionStats.completion))
 	if sessionStats.cost > 0 {
 		fmt.Fprintf(&b, " · $%.4f", sessionStats.cost)
+	}
+	if sessID() != "" {
+		fmt.Fprintf(&b, "\nsession id: %s", sessID())
+		fmt.Fprintf(&b, "\nsession name: %s", sessName())
+		fmt.Fprintf(&b, "\nsession file: %s", cmdSessionPath())
+	} else {
+		b.WriteString("\nsession: not saved yet")
 	}
 	return b.String()
 }
@@ -230,71 +287,71 @@ func bangCommand(ctx context.Context, line string, history *[]map[string]any) {
 	saveSession(*history)
 }
 
-// compactAndSave compacts the history and, when that worked, saves the session.
+// compactAndSave compacts the history without instructions and saves the session.
 func compactAndSave(ctx context.Context, history *[]map[string]any, cfg config) error {
-	err := compact(ctx, history, cfg)
+	return compactAndSaveWith(ctx, history, cfg, "")
+}
+
+// compactAndSaveWith compacts the history with instructions and, when that worked, saves the session.
+func compactAndSaveWith(ctx context.Context, history *[]map[string]any, cfg config, instructions string) error {
+	err := compactWith(ctx, history, cfg, instructions)
 	if err == nil {
 		saveSession(*history)
 	}
 	return err
 }
 
-// slashCommand runs one /command; it returns false when the session should quit.
-func slashCommand(line string, cfg *config, history *[]map[string]any) bool {
-	f := strings.Fields(line)
-	switch f[0] {
-	case "/exit", "/quit":
-		return false
-	case "/clear":
-		*history = nil
-		sessionStats = usage{}
-		cfg.session = fmt.Sprintf("%016x", rand.Int63())
-		resetSystemPrompt()
-		saveSession(*history)
-	case "/code":
-		codeMode = !codeMode
-		resetSystemPrompt()
-		state := "off"
-		if codeMode {
-			state = "on"
-		}
-		fmt.Fprintf(os.Stderr, "codemode %s\n", state)
-	case "/effort":
-		if len(f) > 1 {
-			cfg.effort = f[1]
-		}
-		fmt.Fprintf(os.Stderr, "effort: %s\n", cfg.effort)
-	case "/think":
-		showReasoning = !showReasoning
-		state := "off"
-		if showReasoning {
-			state = "on"
-		}
-		fmt.Fprintf(os.Stderr, "thinking %s\n", state)
-	case "/status":
-		fmt.Fprintln(os.Stderr, statusText(*cfg, *history))
-	case "/model":
-		if len(f) > 1 {
-			cfg.model = f[1]
-		}
-		fmt.Fprintf(os.Stderr, "model: %s\n", cfg.model)
-	case "/help":
-		fmt.Fprintf(os.Stderr, "commands: %s\n", strings.Join(slashNames, " "))
-	default:
-		fmt.Fprintf(os.Stderr, "unknown command %s (try /help)\n", f[0])
+// cmdHotkeyLines is the /hotkeys list, matching the editor keys in editor.go and the README.
+var cmdHotkeyLines = []string{
+	"Enter submit · Alt+Enter newline",
+	"Backspace delete char · Ctrl-W delete word · Ctrl-U clear line · Ctrl-K delete to end",
+	"Ctrl-A / Ctrl-E start / end of line · Ctrl-L clear screen",
+	"Left/Right move · Up/Down move between lines, then recall history",
+	"Alt-B/Alt-F or Ctrl-Left/Ctrl-Right move by word · Home/End start or end of line",
+	"Tab complete a command, its argument or a file path",
+	"Ctrl-C clear the line, quit when empty, interrupt a running turn",
+	"Ctrl-D quit on an empty line · Esc close the menu, cancel a picker, interrupt a turn",
+	"Bracketed paste keeps its newlines",
+}
+
+// cmdHotkeys prints the editor's key bindings.
+func cmdHotkeys() {
+	for _, line := range cmdHotkeyLines {
+		fmt.Fprintln(os.Stderr, line)
 	}
-	return true
 }
 
 // interactive is the terminal session loop.
-func interactive(cfg config, history []map[string]any) {
-	if n := len(history); n > 0 {
-		fmt.Fprintf(os.Stderr, "resumed %d messages\n", n)
-	}
+func interactive(cfg config, history []map[string]any, resume bool) {
 	keys := make(chan byte, 4096)
 	go feedKeys(keys)
+	interactiveLoop(&cfg, history, resume, keys)
+}
+
+// interactiveLoop runs one interactive session on keys, with cfg and history owned by the caller.
+func interactiveLoop(cfg *config, history []map[string]any, resume bool, keys <-chan byte) {
+	cmdSync(cfg)
+	st := &cmdState{cfg: cfg, history: &history, keys: keys}
+	if cfgKeyError(*cfg) == nil {
+		preload := *cfg
+		go func() { _, _ = listModels(context.Background(), preload) }()
+	}
+	if !resume && len(history) > 0 {
+		fmt.Fprintf(os.Stderr, "resumed %d messages\n", len(history))
+	}
+	if cfgKeyError(*cfg) != nil {
+		cmdWelcome(*cfg)
+		cmdExec(st, "/login")
+	}
+	if resume {
+		sessNew()
+		history = nil
+		cmdExec(st, "/resume")
+	}
+	initial := st.initial
+	st.initial = ""
+	fmt.Fprintln(os.Stderr, dim(fmt.Sprintf("%s/%s · thinking %s · / for commands", cfg.provider, cfg.model, cfg.effort)))
 	input := histLoad()
-	initial := ""
 	for {
 		line, ok := readLine(keys, os.Stdout, "› ", initial, input, termWidth())
 		initial = ""
@@ -308,20 +365,9 @@ func interactive(cfg config, history []map[string]any) {
 		input = append(input, line)
 		histAppend(line)
 		if strings.HasPrefix(line, "/") {
-			if strings.Fields(line)[0] == "/compact" {
-				var cerr error
-				cancelled, typed := underKeys(keys, func(ctx context.Context) {
-					cerr = compactAndSave(ctx, &history, cfg)
-				})
-				initial = typed
-				if cancelled {
-					fmt.Fprintln(os.Stderr, "interrupted")
-				} else if cerr != nil {
-					fmt.Fprintf(os.Stderr, "\x1b[31merror: %v\x1b[0m\n", cerr)
-				}
-				continue
-			}
-			if !slashCommand(line, &cfg, &history) {
+			out := cmdExec(st, line)
+			initial = out.initial
+			if out.quit {
 				return
 			}
 			continue
@@ -336,10 +382,15 @@ func interactive(cfg config, history []map[string]any) {
 			}
 			continue
 		}
+		if err := cfgKeyError(*cfg); err != nil {
+			fmt.Fprintln(os.Stderr, red("error: "+err.Error()))
+			initial = line
+			continue
+		}
 		if sessionStats.last > contextLimit() {
 			var cerr error
 			cancelled, typed := underKeys(keys, func(ctx context.Context) {
-				cerr = compactAndSave(ctx, &history, cfg)
+				cerr = compactAndSaveWith(ctx, &history, *cfg, "")
 			})
 			if cancelled {
 				initial = line + typed // the user decides what to do with the message
@@ -347,20 +398,20 @@ func interactive(cfg config, history []map[string]any) {
 				continue
 			}
 			if cerr != nil {
-				fmt.Fprintf(os.Stderr, "\x1b[31mcompaction failed: %v\x1b[0m\n", cerr)
+				fmt.Fprintln(os.Stderr, red(fmt.Sprintf("compaction failed: %v", cerr)))
 			}
 		}
 		history = append(history, map[string]any{"role": "user", "content": line})
 		var err error
 		cancelled, typed := underKeys(keys, func(ctx context.Context) {
-			err = run(ctx, &history, cfg)
+			err = run(ctx, &history, *cfg)
 		})
 		initial = typed // text typed during the run starts the next prompt
 		needNL()
 		if cancelled {
 			fmt.Fprintln(os.Stderr, "interrupted")
 		} else if err != nil {
-			fmt.Fprintf(os.Stderr, "\x1b[31merror: %v\x1b[0m\n", err)
+			fmt.Fprintln(os.Stderr, red(fmt.Sprintf("error: %v", err)))
 		}
 		saveSession(history) // the history is kept as it is, even after an error
 	}

@@ -75,6 +75,15 @@ func TestPickMatch(t *testing.T) {
 			t.Errorf("%s: pickMatch(%q) = %v, want %v", c.name, c.filter, got, c.want)
 		}
 	}
+	pickerItems := []pickItem{
+		{"openai/", "switch provider"},
+		{"claude-pro", "model"},
+		{"ollama/", "switch provider"},
+		{"gemini-pro", "model"},
+	}
+	if got, want := pickMatch(pickerItems, "pro"), []int{1, 3, 0, 2}; !reflect.DeepEqual(got, want) {
+		t.Errorf("label matches before note matches: pickMatch(%q) = %v, want %v", "pro", got, want)
+	}
 }
 
 func TestPickScroll(t *testing.T) {

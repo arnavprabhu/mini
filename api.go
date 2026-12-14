@@ -196,6 +196,18 @@ func listModels(ctx context.Context, cfg config) ([]modelInfo, error) {
 	return models, nil
 }
 
+// modelCachedIDs returns the cached model ids for cfg's base URL in server order.
+func modelCachedIDs(cfg config) []string {
+	modelCacheMu.Lock()
+	models := modelCache[cfg.baseURL]
+	modelCacheMu.Unlock()
+	ids := make([]string, 0, len(models))
+	for _, m := range models {
+		ids = append(ids, m.id)
+	}
+	return ids
+}
+
 // modelCachedLevels returns the cached levels for the current model, if known.
 func modelCachedLevels(cfg config) ([]string, bool) {
 	modelCacheMu.Lock()
