@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -126,6 +127,103 @@ func parseStream(r io.Reader, onText, onReason func(string)) (text, reason, reas
 // apiClient is shared so connections stay alive; no timeout, cancellation comes from the context.
 var apiClient = &http.Client{}
 
+// modelInfo is one entry of a provider's model list.
+type modelInfo struct {
+	id, name string
+	levels   []string
+}
+
+// modelCache keeps the last successful model list per base URL.
+var modelCache = map[string][]modelInfo{}
+var modelCacheMu sync.Mutex
+
+// modelListPayload is the OpenAI /models response, including OpenCode's extra fields.
+type modelListPayload struct {
+	Data []struct {
+		ID           string `json:"id"`
+		Name         string `json:"name"`
+		Capabilities *struct {
+			Reasoning *struct {
+				Effort []string `json:"effort"`
+			} `json:"reasoning"`
+		} `json:"capabilities"`
+	} `json:"data"`
+}
+
+// listModels fetches GET <baseURL>/models and caches the successful result per base URL.
+func listModels(ctx context.Context, cfg config) ([]modelInfo, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "GET", cfg.baseURL+"/models", nil)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.key != "" {
+		req.Header.Set("Authorization", "Bearer "+cfg.key)
+	}
+	req.Header.Set("User-Agent", "mini/"+version)
+	resp, err := apiClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 200))
+		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(b))
+	}
+	var payload modelListPayload
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return nil, err
+	}
+	models := make([]modelInfo, 0, len(payload.Data))
+	for _, m := range payload.Data {
+		if m.ID == "" {
+			continue
+		}
+		info := modelInfo{id: m.ID, name: m.Name}
+		if m.Capabilities != nil && m.Capabilities.Reasoning != nil {
+			for _, l := range m.Capabilities.Reasoning.Effort {
+				if l = strings.TrimSpace(l); l != "" {
+					info.levels = append(info.levels, l)
+				}
+			}
+		}
+		models = append(models, info)
+	}
+	modelCacheMu.Lock()
+	modelCache[cfg.baseURL] = models
+	modelCacheMu.Unlock()
+	return models, nil
+}
+
+// modelCachedLevels returns the cached levels for the current model, if known.
+func modelCachedLevels(cfg config) ([]string, bool) {
+	modelCacheMu.Lock()
+	models := modelCache[cfg.baseURL]
+	modelCacheMu.Unlock()
+	for _, m := range models {
+		if m.id == cfg.model && len(m.levels) > 0 {
+			return m.levels, true
+		}
+	}
+	return nil, false
+}
+
+// modelLevels returns off then the cached model levels, else thinkLevels.
+func modelLevels(cfg config) []string {
+	levels, ok := modelCachedLevels(cfg)
+	if !ok {
+		return thinkLevels
+	}
+	out := []string{"off"}
+	for _, l := range levels {
+		if thinkNormalize(l) != "off" {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
 // toolSchemas describes the tools offered to the model in this request.
 func toolSchemas() []map[string]any {
 	var schemas []map[string]any
@@ -176,7 +274,7 @@ func chatBody(cfg config, msgs []map[string]any, schemas []map[string]any, toolC
 	if toolChoice != "" {
 		body["tool_choice"] = toolChoice
 	}
-	if cfg.effort != "none" {
+	if cfg.effort != "none" && cfg.effort != "off" {
 		body["reasoning_effort"] = cfg.effort
 	}
 	return body
@@ -211,7 +309,9 @@ func postStream(ctx context.Context, cfg config, b []byte, onText, onReason func
 		if err != nil {
 			return "", "", "", nil, usage{}, err
 		}
-		r.Header.Set("Authorization", "Bearer "+cfg.key)
+		if cfg.key != "" {
+			r.Header.Set("Authorization", "Bearer "+cfg.key)
+		}
 		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("User-Agent", "mini/"+version)
 		r.Header.Set("X-Title", "mini")
