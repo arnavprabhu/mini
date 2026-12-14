@@ -4,6 +4,45 @@ A small terminal coding agent: a few Go files, standard library only, one static
 binary. It runs shell commands and edits files in your working directory
 **without asking for confirmation**; run it in a directory you trust.
 
+## Install
+
+macOS and Linux:
+
+    curl -fsSL https://github.com/arnavprabhu/mini/releases/latest/download/install.sh | sh
+
+Windows, in PowerShell:
+
+    irm https://github.com/arnavprabhu/mini/releases/latest/download/install.ps1 | iex
+
+The installers put `mini` in `~/.local/bin` (macOS and Linux) or
+`%LOCALAPPDATA%\Programs\mini` (Windows), add that directory to `PATH` in your
+shell's start-up file when it is missing, and print the installed version. Open
+a new terminal afterwards.
+
+| variable | default | meaning |
+|---|---|---|
+| `MINI_VERSION` | latest release | a tag to install, such as `v0.3.0` |
+| `MINI_INSTALL_DIR` | `~/.local/bin` (macOS, Linux), `%LOCALAPPDATA%\Programs\mini` (Windows) | where `mini` goes |
+| `MINI_DOWNLOAD_URL` | `https://github.com/arnavprabhu/mini/releases` | where the release files come from |
+| `MINI_NO_MODIFY_PATH` | off | `1` never edits your shell start-up files |
+
+To update, run the same command again. To uninstall, delete the `mini` binary
+(and `mini.exe` on Windows) and the line that ends with `# mini` from your
+shell's start-up file.
+
+With Go installed:
+
+    go install github.com/arnavprabhu/mini@latest
+
+## Windows
+
+The API key goes in `%USERPROFILE%\.config\mini\key` (or set `MINI_API_KEY`),
+next to the other files under `%USERPROFILE%\.config\mini\`. Commands run
+through Git Bash when it is installed; otherwise `mini` uses PowerShell, and
+the model is told to write PowerShell in the `bash` tool. Use a terminal with
+ANSI support: Windows Terminal, or any console on Windows 10 version 1511 or
+later.
+
 ## Build
 
     go build -o mini .
@@ -105,3 +144,11 @@ exactly where you stopped. When the context grows past `MINI_CONTEXT`, or on
 The system prompt includes `~/.config/mini/AGENTS.md` and, from the git root down
 to the working directory, each directory's `AGENTS.md` (or `CLAUDE.md` when there
 is no `AGENTS.md`).
+
+## Releases
+
+Pushing a tag that starts with `v` (for example `v0.3.0`) runs the release
+workflow: it tests on Linux, macOS and Windows, arm64 and x86-64, then publishes
+a GitHub release with the nine files `mini-darwin-arm64`, `mini-darwin-amd64`,
+`mini-linux-arm64`, `mini-linux-amd64`, `mini-windows-arm64.exe`,
+`mini-windows-amd64.exe`, `checksums.txt`, `install.sh` and `install.ps1`.
