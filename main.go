@@ -383,6 +383,9 @@ func parseStream(r io.Reader, onText, onReason func(string)) (string, []call, us
 	br := bufio.NewReader(r)
 	for {
 		line, rerr := br.ReadString('\n')
+		if rerr != nil && !errors.Is(rerr, io.EOF) {
+			return text, nil, u, rerr // read error: the stream is not complete
+		}
 		if !strings.HasPrefix(line, "data:") {
 			if rerr != nil {
 				break
@@ -845,7 +848,10 @@ func layout(buf []rune, pos, width int) (curRow, curCol, endRow, endCol int) {
 // nextByte waits up to 50 ms for the next byte from keys.
 func nextByte(keys <-chan byte) (byte, bool) {
 	select {
-	case b := <-keys:
+	case b, ok := <-keys:
+		if !ok {
+			return 0, false // channel closed
+		}
 		return b, true
 	case <-time.After(50 * time.Millisecond):
 		return 0, false
@@ -860,26 +866,31 @@ func readLine(keys <-chan byte, out io.Writer, prompt string, history []string, 
 	hidx := len(history)
 	prevRow := 0
 	redraw := func() {
+		var b strings.Builder
 		if prevRow > 0 {
-			fmt.Fprintf(out, "\x1b[%dA", prevRow)
+			fmt.Fprintf(&b, "\x1b[%dA", prevRow)
 		}
-		fmt.Fprint(out, "\r\x1b[J\x1b[1m"+prompt+"\x1b[0m"+string(buf))
+		b.WriteString("\r\x1b[J\x1b[1m" + prompt + "\x1b[0m" + string(buf))
 		curRow, curCol, endRow, endCol := layout(buf, pos, width)
 		if endCol == 0 && len(buf) > 0 && buf[len(buf)-1] != '\n' {
-			fmt.Fprint(out, "\n") // force the pending wrap
+			b.WriteString("\n") // force the pending wrap
 		}
 		if endRow > curRow {
-			fmt.Fprintf(out, "\x1b[%dA", endRow-curRow)
+			fmt.Fprintf(&b, "\x1b[%dA", endRow-curRow)
 		}
-		fmt.Fprint(out, "\r")
+		b.WriteString("\r")
 		if curCol > 0 {
-			fmt.Fprintf(out, "\x1b[%dC", curCol)
+			fmt.Fprintf(&b, "\x1b[%dC", curCol)
 		}
+		out.Write([]byte(b.String()))
 		prevRow = curRow
 	}
 	redraw()
 	for {
-		b := <-keys
+		b, ok := <-keys
+		if !ok {
+			return "", false // stdin closed
+		}
 		switch {
 		case b == '\r' || b == '\n':
 			curRow, _, endRow, endCol := layout(buf, pos, width)
@@ -911,13 +922,17 @@ func readLine(keys <-chan byte, out io.Writer, prompt string, history []string, 
 			}
 			buf = append(buf[:i], buf[pos:]...)
 			pos = i
+		case b == 0x01: // Ctrl-A: cursor to the start of the line
+			pos = 0
+		case b == 0x05: // Ctrl-E: cursor to the end of the line
+			pos = len(buf)
 		case b == 0x1b:
 			b2, ok := nextByte(keys)
 			if !ok {
 				continue // lone Esc: ignore
 			}
 			switch b2 {
-			case '\r': // Alt+Enter: insert a newline
+			case '\r', '\n': // Alt+Enter: insert a newline
 				buf = append(buf[:pos], append([]rune{'\n'}, buf[pos:]...)...)
 				pos++
 			case '[':
@@ -965,12 +980,12 @@ func readLine(keys <-chan byte, out io.Writer, prompt string, history []string, 
 					if pos < len(buf) {
 						buf = append(buf[:pos], buf[pos+1:]...)
 					}
-				case "200~": // bracketed paste
+				case "200~": // bracketed paste: blocking reads, no timeout
 					var paste []byte
 					for {
-						c, ok := nextByte(keys)
+						c, ok := <-keys
 						if !ok {
-							break
+							return "", false // stdin closed mid-paste
 						}
 						paste = append(paste, c)
 						if bytes.HasSuffix(paste, []byte("\x1b[201~")) {
@@ -1024,7 +1039,7 @@ func terminalSetup() error {
 		return err
 	}
 	savedStty = saved
-	if _, err := sttyOut("-icanon", "-echo", "-isig"); err != nil {
+	if _, err := sttyOut("-icanon", "-echo", "-isig", "-icrnl"); err != nil {
 		return err
 	}
 	fmt.Print("\x1b[?2004h")
@@ -1055,8 +1070,8 @@ func termWidth() int {
 	return 80
 }
 
-// feedKeys sends every stdin byte to keys until stdin fails.
-func feedKeys(keys chan<- byte) {
+// feedKeys sends every stdin byte to keys, and closes keys when stdin fails or ends.
+func feedKeys(keys chan byte) {
 	b := make([]byte, 1)
 	for {
 		n, err := os.Stdin.Read(b)
@@ -1064,6 +1079,7 @@ func feedKeys(keys chan<- byte) {
 			keys <- b[0]
 		}
 		if err != nil {
+			close(keys)
 			return
 		}
 	}
@@ -1075,7 +1091,11 @@ func watchCancel(keys <-chan byte, cancel context.CancelFunc, done <-chan struct
 		select {
 		case <-done:
 			return
-		case b := <-keys:
+		case b, ok := <-keys:
+			if !ok {
+				cancel() // stdin closed
+				return
+			}
 			if b == 0x03 {
 				cancel()
 				return
@@ -1131,6 +1151,9 @@ func slashCommand(line string, cfg *config, history *[]map[string]any) bool {
 
 // interactive is the terminal session loop.
 func interactive(cfg config, history []map[string]any) {
+	if n := len(history); n > 0 {
+		fmt.Fprintf(os.Stderr, "resumed %d messages\n", n)
+	}
 	keys := make(chan byte, 4096)
 	go feedKeys(keys)
 	var input []string
@@ -1150,7 +1173,6 @@ func interactive(cfg config, history []map[string]any) {
 			}
 			continue
 		}
-		mark := len(history)
 		history = append(history, map[string]any{"role": "user", "content": line})
 		xctx, cancel := context.WithCancel(context.Background())
 		cdone := make(chan struct{})
@@ -1159,17 +1181,13 @@ func interactive(cfg config, history []map[string]any) {
 		close(cdone)
 		cancelled := xctx.Err() != nil
 		cancel()
-		if err != nil {
-			history = history[:mark] // keep the history valid for the next request
-			needNL()
-			if cancelled {
-				fmt.Fprintln(os.Stderr, "interrupted")
-			} else {
-				fmt.Fprintf(os.Stderr, "\x1b[31merror: %v\x1b[0m\n", err)
-			}
-			continue
+		needNL()
+		if cancelled {
+			fmt.Fprintln(os.Stderr, "interrupted")
+		} else if err != nil {
+			fmt.Fprintf(os.Stderr, "\x1b[31merror: %v\x1b[0m\n", err)
 		}
-		saveSession(history)
+		saveSession(history) // the history is kept as it is, even after an error
 	}
 }
 
@@ -1242,7 +1260,7 @@ func main() {
 			os.Exit(1)
 		}
 		sigs := make(chan os.Signal, 1)
-		signal.Notify(sigs, syscall.SIGTERM, syscall.SIGHUP)
+		signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 		go func() {
 			<-sigs
 			restore()

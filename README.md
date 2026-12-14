@@ -1,7 +1,9 @@
 # mini
 
 The smallest terminal coding agent that is still good enough to use every day.
-One Go file, standard library only, one static binary. Build with `go build -o mini .`.
+One Go file, standard library only, one static binary: `go build -o mini .`,
+or `go build -ldflags "-s -w" -o mini .` for a smaller binary. mini runs shell
+commands and edits files in your working directory without asking for confirmation.
 
 ## Usage
 
@@ -10,8 +12,8 @@ One Go file, standard library only, one static binary. Build with `go build -o m
     mini <tool> [args...]    run one tool directly and print its result
 
 Flags: `-m <model>` model id · `-code` codemode on · `-c` continue the last
-session of this directory. If stdin is not a terminal and `-p` is empty, all
-of stdin is read as the one-shot prompt.
+session of this directory. If stdin is not a terminal and `-p` is empty, stdin
+is read as the one-shot prompt.
 
 ## Configuration (environment, all optional)
 
@@ -38,22 +40,21 @@ of stdin is read as the one-shot prompt.
 ## Codemode
 
 With `-code` (or `MINI_CODE=1`) the model is offered only `code`, which runs a
-bash script. Every mini tool is available as a command inside scripts (the
-shell PATH starts with the directory of the `mini` binary), so a script can
-chain steps, loop, filter output, and print only what the model needs.
+bash script. Every mini tool is a command inside scripts (the shell PATH starts
+with the directory of the `mini` binary), so a script can chain, loop and filter.
 
 ## Keys (interactive editor)
 
 Enter submits · Alt+Enter inserts a newline · Backspace, Ctrl-W, Ctrl-U delete
-the char, word or line before the cursor · Ctrl-C clears the line and quits
-when it is empty · Ctrl-D quits on an empty line · arrows, Home, End move the
-cursor and recall history · paste is bracketed, newlines inside are kept.
+the char, word or line before the cursor · Ctrl-A / Ctrl-E jump to start / end ·
+arrows, Home, End move the cursor and recall history · paste is bracketed.
+Ctrl-C clears the line and quits when empty; while a turn is running, Ctrl-C or
+Esc interrupts it. Ctrl-D quits on an empty line.
 
 ## Slash commands
 
 `/exit` `/quit` quit · `/clear` empty the history (new session) · `/code`
 toggle codemode · `/model [id]` show or set the model · `/help` list commands.
 
-After every successful run the history is saved to
-`~/.local/share/mini/<hash of the working directory>.json`; `-c` loads it
-again, in interactive and one-shot mode alike.
+After every run the history is saved to `~/.local/share/mini/<hash of the
+working directory>.json`; `-c` loads it again, interactive and one-shot alike.

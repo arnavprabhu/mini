@@ -3,10 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -251,6 +254,9 @@ func TestReadLine(t *testing.T) {
 		{"history up", "\x1b[A\r", "prev", "prev", true},
 		{"bracketed paste", "\x1b[200~l1\r\nl2\x1b[201~\r", "", "l1\nl2", true},
 		{"alt enter", "a\x1b\rb\r", "", "a\nb", true},
+		{"alt enter LF", "a\x1b\nb\r", "", "a\nb", true},
+		{"ctrl-A", "abc\x01X\r", "", "Xabc", true},
+		{"ctrl-E", "abc\x1b[D\x1b[D\x05X\r", "", "abcX", true},
 		{"ctrl-D empty", "\x04", "", "", false},
 		{"ctrl-C clears then submits", "abc\x03\r", "", "", true},
 	} {
@@ -263,5 +269,26 @@ func TestReadLine(t *testing.T) {
 		if ok != c.ok || line != c.want {
 			t.Errorf("%s: got (%q, %v) want (%q, %v)", c.name, line, ok, c.want, c.ok)
 		}
+	}
+}
+
+func TestReadLineClosedChannel(t *testing.T) {
+	ch := make(chan byte)
+	close(ch)
+	line, ok := readLine(ch, io.Discard, "› ", nil, 80)
+	if ok || line != "" {
+		t.Errorf("got (%q, %v), want an immediate quit", line, ok)
+	}
+}
+
+func TestParseStreamReadError(t *testing.T) {
+	chunk := "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n"
+	r := io.MultiReader(strings.NewReader(chunk), iotest.ErrReader(errors.New("boom")))
+	if _, _, _, err := parseStream(r, func(string) {}, func(string) {}); err == nil || err.Error() != "boom" {
+		t.Errorf("err = %v, want boom", err)
+	}
+	// Plain EOF without [DONE] still ends the stream normally.
+	if _, _, _, err := parseStream(strings.NewReader(chunk), func(string) {}, func(string) {}); err != nil {
+		t.Errorf("plain EOF: %v", err)
 	}
 }
