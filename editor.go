@@ -163,6 +163,108 @@ func histAppend(line string) {
 	os.WriteFile(path, []byte(b.String()), 0o644)
 }
 
+// edLineStart is the index of the first rune of the line containing pos.
+func edLineStart(buf []rune, pos int) int {
+	for pos > 0 && buf[pos-1] != '\n' {
+		pos--
+	}
+	return pos
+}
+
+// edLineEnd is the index just past the last rune of the line containing pos.
+func edLineEnd(buf []rune, pos int) int {
+	for pos < len(buf) && buf[pos] != '\n' {
+		pos++
+	}
+	return pos
+}
+
+// edCol is the display column of pos from the start of its line.
+func edCol(buf []rune, pos int) int {
+	col := 0
+	for _, r := range buf[edLineStart(buf, pos):pos] {
+		col += edWidth(r)
+	}
+	return col
+}
+
+// edPosAt is the closest index on the line starting at start to column col,
+// never past it and never inside a wide rune.
+func edPosAt(buf []rune, start, col int) int {
+	end := edLineEnd(buf, start)
+	c, i := 0, start
+	for i < end {
+		w := edWidth(buf[i])
+		if c+w > col {
+			break
+		}
+		c += w
+		i++
+	}
+	return i
+}
+
+// edMoveUp moves pos one line up, keeping the column where possible.
+// moved is false on the first line.
+func edMoveUp(buf []rune, pos int) (int, bool) {
+	start := edLineStart(buf, pos)
+	if start == 0 {
+		return pos, false
+	}
+	return edPosAt(buf, edLineStart(buf, start-1), edCol(buf, pos)), true
+}
+
+// edMoveDown moves pos one line down, keeping the column where possible.
+// moved is false on the last line.
+func edMoveDown(buf []rune, pos int) (int, bool) {
+	end := edLineEnd(buf, pos)
+	if end == len(buf) {
+		return pos, false
+	}
+	return edPosAt(buf, end+1, edCol(buf, pos)), true
+}
+
+// edWordRune reports whether r is part of a word.
+func edWordRune(r rune) bool {
+	return r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)
+}
+
+// edWordLeft moves to the start of the word before pos.
+func edWordLeft(buf []rune, pos int) int {
+	i := pos
+	for i > 0 && !edWordRune(buf[i-1]) {
+		i--
+	}
+	for i > 0 && edWordRune(buf[i-1]) {
+		i--
+	}
+	return i
+}
+
+// edWordRight moves to the end of the word after pos.
+func edWordRight(buf []rune, pos int) int {
+	i := pos
+	for i < len(buf) && !edWordRune(buf[i]) {
+		i++
+	}
+	for i < len(buf) && edWordRune(buf[i]) {
+		i++
+	}
+	return i
+}
+
+// edKillLine deletes from pos to the end of its line. At the end of a line
+// it also deletes the newline, joining the next line.
+func edKillLine(buf []rune, pos int) []rune {
+	end := edLineEnd(buf, pos)
+	if pos == end && end < len(buf) {
+		end++
+	}
+	out := make([]rune, 0, len(buf)-(end-pos))
+	out = append(out, buf[:pos]...)
+	return append(out, buf[end:]...)
+}
+
 // readLine is the interactive line editor. It returns the submitted line;
 // ok is false when the user quit (Ctrl-D or Ctrl-C on an empty line).
 // initial is text already in the buffer when editing starts, cursor at its end.
@@ -228,6 +330,11 @@ func readLine(keys <-chan byte, out io.Writer, prompt, initial string, history [
 			}
 			buf = append(buf[:i], buf[pos:]...)
 			pos = i
+		case b == 0x0b: // Ctrl-K: delete to the end of the line
+			buf = edKillLine(buf, pos)
+		case b == 0x0c: // Ctrl-L: clear the screen, then redraw the prompt
+			fmt.Fprint(out, "\x1b[H\x1b[2J")
+			prevRow = 0
 		case b == 0x01: // Ctrl-A: cursor to the start of the line
 			pos = 0
 		case b == 0x05: // Ctrl-E: cursor to the end of the line
@@ -241,6 +348,10 @@ func readLine(keys <-chan byte, out io.Writer, prompt, initial string, history [
 			case '\r', '\n': // Alt+Enter: insert a newline
 				buf = append(buf[:pos], append([]rune{'\n'}, buf[pos:]...)...)
 				pos++
+			case 'b': // Alt-B: word left
+				pos = edWordLeft(buf, pos)
+			case 'f': // Alt-F: word right
+				pos = edWordRight(buf, pos)
 			case '[':
 				var seq []byte
 				for {
@@ -262,14 +373,22 @@ func readLine(keys <-chan byte, out io.Writer, prompt, initial string, history [
 					if pos < len(buf) {
 						pos++
 					}
-				case "A": // history up
-					if hidx > 0 {
+				case "1;5D", "1;3D": // Ctrl-Left, Option-Left
+					pos = edWordLeft(buf, pos)
+				case "1;5C", "1;3C": // Ctrl-Right, Option-Right
+					pos = edWordRight(buf, pos)
+				case "A": // up: the previous line, then the history from the first line
+					if p, moved := edMoveUp(buf, pos); moved {
+						pos = p
+					} else if hidx > 0 {
 						hidx--
-						buf, pos = []rune(history[hidx]), 0
+						buf = []rune(history[hidx])
 						pos = len(buf)
 					}
-				case "B": // history down
-					if hidx < len(history) {
+				case "B": // down: the next line, then the history from the last line
+					if p, moved := edMoveDown(buf, pos); moved {
+						pos = p
+					} else if hidx < len(history) {
 						hidx++
 						if hidx == len(history) {
 							buf = buf[:0]

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -51,6 +52,106 @@ func TestLayoutWide(t *testing.T) {
 	two := func(rune) int { return 2 }
 	if cr, cc, er, ec := layout([]rune("aa"), 1, 6, two); cr != 0 || cc != 4 || er != 1 || ec != 0 {
 		t.Errorf("custom rule: %d %d %d %d", cr, cc, er, ec)
+	}
+}
+
+func TestEdMoveUpDown(t *testing.T) {
+	buf := []rune("ab\ncd")
+	if p, ok := edMoveUp(buf, 5); !ok || p != 2 {
+		t.Errorf("up from the end: (%d, %v), want (2, true)", p, ok)
+	}
+	if p, ok := edMoveDown(buf, 2); !ok || p != 5 {
+		t.Errorf("down from line 1 end: (%d, %v), want (5, true)", p, ok)
+	}
+	if _, ok := edMoveUp(buf, 0); ok {
+		t.Errorf("up on the first line moved")
+	}
+	if _, ok := edMoveDown(buf, 5); ok {
+		t.Errorf("down on the last line moved")
+	}
+	// The column is kept, and clamped to the shorter line.
+	long := []rune("ab\ncde")
+	if p, ok := edMoveUp(long, 6); !ok || p != 2 {
+		t.Errorf("clamped up: (%d, %v), want (2, true)", p, ok)
+	}
+	if p, ok := edMoveDown(long, 2); !ok || p != 5 {
+		t.Errorf("down to a longer line: (%d, %v), want (6, true)", p, ok)
+	}
+	// A wide rune is never split: column 1 on the line "漢x" lands before 漢,
+	// column 2 lands after it.
+	wide := []rune("ab\n漢x")
+	if p, _ := edMoveDown(wide, 1); p != 3 {
+		t.Errorf("wide column 1: got %d, want 3 (before 漢)", p)
+	}
+	if p, _ := edMoveDown(wide, 2); p != 4 {
+		t.Errorf("wide column 2: got %d, want 4 (after 漢)", p)
+	}
+}
+
+func TestEdWord(t *testing.T) {
+	buf := []rune("hello world")
+	if p := edWordLeft(buf, 11); p != 6 {
+		t.Errorf("word left: %d, want 6", p)
+	}
+	if p := edWordRight(buf, 0); p != 5 {
+		t.Errorf("word right: %d, want 5", p)
+	}
+	path := []rune("foo/bar")
+	if p := edWordLeft(path, 7); p != 4 {
+		t.Errorf("word left over punctuation: %d, want 4", p)
+	}
+	if p := edWordRight(path, 0); p != 3 {
+		t.Errorf("word right over punctuation: %d, want 3", p)
+	}
+}
+
+func TestEdKillLine(t *testing.T) {
+	buf := []rune("ab\ncd")
+	if got := string(edKillLine(buf, 1)); got != "a\ncd" {
+		t.Errorf("mid-line: %q, want %q", got, "a\ncd")
+	}
+	if got := string(edKillLine(buf, 2)); got != "abcd" {
+		t.Errorf("at the end of a line: %q, want %q", got, "abcd")
+	}
+	if got := string(edKillLine(buf, 3)); got != "ab\n" {
+		t.Errorf("last line: %q, want %q", got, "ab\n")
+	}
+}
+
+func TestReadLineMultiline(t *testing.T) {
+	var out bytes.Buffer
+	type tc struct {
+		name, input string
+		hist        []string
+		want        string
+	}
+	for _, c := range []tc{
+		{"up keeps the column", "ab\x1b\rcd\x1b[AX\r", nil, "abX\ncd"},
+		{"down keeps the column", "ab\x1b\rcd\x1b[D\x1b[D\x1b[A\x1b[BX\r", nil, "ab\nXcd"},
+		{"up twice reaches the history", "ab\x1b\rcd\x1b[A\x1b[A\r", []string{"prev"}, "prev"},
+		{"alt-B", "hello world\x1bbX\r", nil, "hello Xworld"},
+		{"alt-F", "hello world\x01\x1bfX\r", nil, "helloX world"},
+		{"ctrl-left", "hello world\x1b[1;5DX\r", nil, "hello Xworld"},
+		{"option-left", "hello world\x1b[1;3DX\r", nil, "hello Xworld"},
+		{"option-right", "hello world\x1b[H\x1b[1;3CX\r", nil, "helloX world"},
+		{"ctrl-K mid-line", "ab\x1b\rcd\x1b[D\x1b[D\x0bX\r", nil, "ab\nX"},
+	} {
+		out.Reset()
+		line, ok := readLine(feedBytes(c.input), &out, "› ", "", c.hist, 80)
+		if !ok || line != c.want {
+			t.Errorf("%s: got (%q, %v), want (%q, true)", c.name, line, ok, c.want)
+		}
+	}
+}
+
+func TestReadLineCtrlL(t *testing.T) {
+	var out bytes.Buffer
+	line, ok := readLine(feedBytes("abc\x0c\r"), &out, "› ", "", nil, 80)
+	if !ok || line != "abc" {
+		t.Fatalf("got (%q, %v), want (abc, true)", line, ok)
+	}
+	if !strings.Contains(out.String(), "\x1b[2J") {
+		t.Errorf("Ctrl-L did not clear the screen: %q", out.String())
 	}
 }
 
