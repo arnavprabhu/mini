@@ -261,6 +261,64 @@ func TestRead(t *testing.T) {
 	}
 }
 
+func TestReadDirectory(t *testing.T) {
+	dir := t.TempDir()
+	os.Mkdir(filepath.Join(dir, "sub"), 0755)
+	os.WriteFile(filepath.Join(dir, "b.txt"), []byte("b"), 0644)
+	os.WriteFile(filepath.Join(dir, "a.txt"), []byte("a"), 0644)
+	got, err := toolRead(context.Background(), map[string]any{"path": dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "a.txt\nb.txt\nsub/\n"; got != want {
+		t.Errorf("got %q want %q", got, want)
+	}
+}
+
+func TestReadBinary(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "f.bin")
+	os.WriteFile(p, []byte("abc\x00def"), 0644)
+	got, err := toolRead(context.Background(), map[string]any{"path": p})
+	if err != nil || got != "binary file, 7 bytes" {
+		t.Errorf("got %q %v", got, err)
+	}
+	// A zero byte after the first 8000 bytes does not make the file binary.
+	p = filepath.Join(t.TempDir(), "g.txt")
+	os.WriteFile(p, []byte(strings.Repeat("a", 8100)+"\x00"), 0644)
+	if got, _ := toolRead(context.Background(), map[string]any{"path": p}); strings.HasPrefix(got, "binary file") {
+		t.Errorf("zero byte after 8000 bytes treated as binary: %q", got)
+	}
+}
+
+func TestReadLongLine(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "f.txt")
+	long := strings.Repeat("b", 2500)
+	os.WriteFile(p, []byte("short\n"+long+"\n"), 0644)
+	got, err := toolRead(context.Background(), map[string]any{"path": p})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "     1\tshort\n     2\t" + strings.Repeat("b", 2000) + "…[line cut]\n"
+	if got != want {
+		t.Errorf("got %q want %q", got, want)
+	}
+}
+
+func TestReadMissingSimilar(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "report.md"), []byte("r"), 0644)
+	os.WriteFile(filepath.Join(dir, "reply.txt"), []byte("r"), 0644)
+	os.WriteFile(filepath.Join(dir, "other.go"), []byte("o"), 0644)
+	_, err := toolRead(context.Background(), map[string]any{"path": filepath.Join(dir, "report2.md")})
+	if err == nil || !strings.Contains(err.Error(), "reply.txt, report.md") || strings.Contains(err.Error(), "other.go") {
+		t.Errorf("similar names: %v", err)
+	}
+	_, err = toolRead(context.Background(), map[string]any{"path": filepath.Join(dir, "zzz.txt")})
+	if err == nil || strings.Contains(err.Error(), "similar") {
+		t.Errorf("no similar names expected: %v", err)
+	}
+}
+
 func TestWrite(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "a", "b", "c.txt")
 	got, err := toolWrite(context.Background(), map[string]any{"path": p, "content": "hello"})

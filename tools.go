@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -93,10 +94,63 @@ func toolCode(ctx context.Context, a map[string]any) (string, error) {
 	return shell(ctx, str(a, "script"), num(a, "timeout", 120))
 }
 
+// readError adds the names of similarly named files when path's directory exists.
+func readError(path string, err error) error {
+	if !os.IsNotExist(err) {
+		return err
+	}
+	ents, derr := os.ReadDir(filepath.Dir(path))
+	if derr != nil {
+		return err
+	}
+	base := filepath.Base(path)
+	prefix := base
+	if len(prefix) > 3 {
+		prefix = prefix[:3]
+	}
+	var names []string
+	for _, e := range ents {
+		if strings.HasPrefix(e.Name(), prefix) {
+			names = append(names, e.Name())
+		}
+	}
+	if len(names) == 0 {
+		return err
+	}
+	return fmt.Errorf("%v (similar: %s)", err, strings.Join(names, ", "))
+}
+
 func toolRead(ctx context.Context, a map[string]any) (string, error) {
-	data, err := os.ReadFile(str(a, "path"))
+	path := str(a, "path")
+	fi, err := os.Stat(path)
 	if err != nil {
-		return "", err
+		return "", readError(path, err)
+	}
+	if fi.IsDir() {
+		ents, err := os.ReadDir(path)
+		if err != nil {
+			return "", err
+		}
+		var b strings.Builder
+		for _, e := range ents {
+			name := e.Name()
+			if e.IsDir() {
+				name += "/"
+			}
+			b.WriteString(name + "\n")
+		}
+		return b.String(), nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", readError(path, err)
+	}
+	head := data
+	if len(head) > 8000 {
+		head = head[:8000]
+	}
+	if bytes.IndexByte(head, 0) >= 0 {
+		return fmt.Sprintf("binary file, %d bytes", len(data)), nil
 	}
 	lines := strings.Split(string(data), "\n")
 	if n := len(lines); n > 0 && lines[n-1] == "" {
@@ -112,7 +166,11 @@ func toolRead(ctx context.Context, a map[string]any) (string, error) {
 	end := min(start-1+limit, len(lines))
 	var b strings.Builder
 	for i := start - 1; i < end; i++ {
-		fmt.Fprintf(&b, "%6d\t%s\n", i+1, lines[i])
+		line := lines[i]
+		if len(line) > 2000 {
+			line = line[:2000] + "…[line cut]"
+		}
+		fmt.Fprintf(&b, "%6d\t%s\n", i+1, line)
 	}
 	if end < len(lines) {
 		fmt.Fprintf(&b, "[%d more lines]", len(lines)-end)
