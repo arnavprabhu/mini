@@ -19,13 +19,25 @@ type config struct {
 	baseURL, model, effort, key, session string
 }
 
+// homeDir is the user's home directory: $HOME when set, else os.UserHomeDir,
+// else "." so a missing home never stops the program.
+func homeDir() string {
+	if h := os.Getenv("HOME"); h != "" {
+		return h
+	}
+	if h, err := os.UserHomeDir(); err == nil && h != "" {
+		return h
+	}
+	return "."
+}
+
 // settings is the parsed ~/.config/mini/config; nil until the file was read.
 var settings map[string]string
 
 // readSettings parses the NAME=value lines of ~/.config/mini/config.
 func readSettings() map[string]string {
 	m := map[string]string{}
-	data, err := os.ReadFile(filepath.Join(os.Getenv("HOME"), ".config", "mini", "config"))
+	data, err := os.ReadFile(filepath.Join(homeDir(), ".config", "mini", "config"))
 	if err != nil {
 		return m
 	}
@@ -114,7 +126,7 @@ func loadConfig() (config, error) {
 		session: fmt.Sprintf("%016x", rand.Int63()),
 	}
 	if cfg.key == "" {
-		if k, err := os.ReadFile(filepath.Join(os.Getenv("HOME"), ".config", "mini", "key")); err == nil {
+		if k, err := os.ReadFile(filepath.Join(homeDir(), ".config", "mini", "key")); err == nil {
 			cfg.key = strings.TrimSpace(string(k))
 		}
 	}

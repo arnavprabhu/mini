@@ -57,6 +57,14 @@ func TestHtml2text(t *testing.T) {
 	}
 }
 
+func TestHomeDir(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	if got := homeDir(); got != dir {
+		t.Errorf("homeDir() = %q, want %q", got, dir)
+	}
+}
+
 func TestSetting(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, ".config", "mini"), 0755); err != nil {

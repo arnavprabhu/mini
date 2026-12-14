@@ -120,7 +120,7 @@ func instructionFile(dir string) string {
 // user's own AGENTS.md, then one per directory from the git root down to cwd.
 func instructionPaths(cwd string) []string {
 	var paths []string
-	if p := filepath.Join(os.Getenv("HOME"), ".config", "mini", "AGENTS.md"); isFile(p) {
+	if p := filepath.Join(homeDir(), ".config", "mini", "AGENTS.md"); isFile(p) {
 		paths = append(paths, p)
 	}
 	root := gitRoot(cwd)
@@ -427,7 +427,7 @@ func run(ctx context.Context, history *[]map[string]any, cfg config) error {
 func sessionPath() string {
 	cwd, _ := os.Getwd()
 	sum := sha256.Sum256([]byte(cwd))
-	return filepath.Join(os.Getenv("HOME"), ".local", "share", "mini", fmt.Sprintf("%x", sum)[:12]+".json")
+	return filepath.Join(homeDir(), ".local", "share", "mini", fmt.Sprintf("%x", sum)[:12]+".json")
 }
 
 // saveSession writes the history as JSON for "-c" to load later.
