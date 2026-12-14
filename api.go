@@ -19,8 +19,8 @@ type call struct {
 }
 
 type usage struct {
-	prompt, completion int
-	cost               float64
+	prompt, completion, cached, last int
+	cost                             float64
 }
 
 // parseStream consumes server-sent events, calling onText/onReason as they arrive.
@@ -61,9 +61,12 @@ func parseStream(r io.Reader, onText, onReason func(string)) (string, []call, us
 				}
 			}
 			Usage *struct {
-				PromptTokens     int `json:"prompt_tokens"`
-				CompletionTokens int `json:"completion_tokens"`
-				Cost             *float64
+				PromptTokens        int `json:"prompt_tokens"`
+				CompletionTokens    int `json:"completion_tokens"`
+				PromptTokensDetails *struct {
+					CachedTokens int `json:"cached_tokens"`
+				} `json:"prompt_tokens_details"`
+				Cost *float64
 			}
 			Error *struct {
 				Message string
@@ -77,6 +80,10 @@ func parseStream(r io.Reader, onText, onReason func(string)) (string, []call, us
 		}
 		if ev.Usage != nil {
 			u.prompt, u.completion = ev.Usage.PromptTokens, ev.Usage.CompletionTokens
+			u.last = ev.Usage.PromptTokens
+			if ev.Usage.PromptTokensDetails != nil {
+				u.cached = ev.Usage.PromptTokensDetails.CachedTokens
+			}
 			if ev.Usage.Cost != nil {
 				u.cost = *ev.Usage.Cost
 			}

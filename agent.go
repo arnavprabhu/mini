@@ -107,7 +107,11 @@ func run(ctx context.Context, history *[]map[string]any, cfg config) error {
 		steps++
 		tot.prompt += u.prompt
 		tot.completion += u.completion
+		tot.cached += u.cached
 		tot.cost += u.cost
+		if u.last > 0 {
+			tot.last = u.last
+		}
 		if err != nil {
 			return err // nothing appended for a failed or cancelled stream
 		}
