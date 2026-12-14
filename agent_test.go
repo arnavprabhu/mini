@@ -1,6 +1,9 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -46,5 +49,83 @@ func TestSystemPromptCached(t *testing.T) {
 	resetSystemPrompt()
 	if got := systemPrompt(); !strings.Contains(got, "Working directory: "+other) {
 		t.Errorf("prompt was not rebuilt after the reset: %q", got)
+	}
+}
+
+func writeFile(t *testing.T, p, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestInstructionPaths(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	user := filepath.Join(home, ".config", "mini", "AGENTS.md")
+	writeFile(t, user, "user")
+
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, ".git"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	mid := filepath.Join(root, "a")
+	cwd := filepath.Join(mid, "b")
+	if err := os.MkdirAll(cwd, 0755); err != nil {
+		t.Fatal(err)
+	}
+	rootAgents := filepath.Join(root, "AGENTS.md")
+	midClaude := filepath.Join(mid, "CLAUDE.md")
+	cwdAgents := filepath.Join(cwd, "AGENTS.md")
+	writeFile(t, rootAgents, "root")
+	writeFile(t, midClaude, "mid")
+	writeFile(t, cwdAgents, "cwd")
+	// AGENTS.md wins over CLAUDE.md in the same directory.
+	writeFile(t, filepath.Join(mid, "AGENTS.md"), "mid agents")
+	writeFile(t, filepath.Join(cwd, "CLAUDE.md"), "cwd claude")
+
+	want := []string{user, rootAgents, filepath.Join(mid, "AGENTS.md"), cwdAgents}
+	if got := instructionPaths(cwd); !slices.Equal(got, want) {
+		t.Errorf("got %v want %v", got, want)
+	}
+}
+
+func TestInstructionPathsNoGit(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	dir := t.TempDir()
+	p := filepath.Join(dir, "CLAUDE.md")
+	writeFile(t, p, "here")
+	if got := instructionPaths(dir); !slices.Equal(got, []string{p}) {
+		t.Errorf("got %v, want only the working directory's file", got)
+	}
+}
+
+func TestSystemPromptInstructions(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	dir := t.TempDir()
+	t.Chdir(dir)
+	p := filepath.Join(dir, "AGENTS.md")
+	writeFile(t, p, strings.Repeat("x", 25000))
+	resetSystemPrompt()
+	defer resetSystemPrompt()
+
+	got := systemPrompt()
+	if !strings.Contains(got, "Instructions from "+p+":\n") {
+		t.Errorf("missing instruction heading: %q", got)
+	}
+	if strings.Contains(got, strings.Repeat("x", 20001)) {
+		t.Errorf("instruction file was not clipped to 20000 bytes")
+	}
+	if !strings.Contains(got, "…[5000 bytes clipped]…") {
+		t.Errorf("missing the clip marker: %q", got)
+	}
+}
+
+func TestGitBranchNoRepo(t *testing.T) {
+	if got := gitBranch(t.TempDir()); got != "" {
+		t.Errorf("branch of a non-repo = %q, want empty", got)
 	}
 }

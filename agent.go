@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -58,16 +59,117 @@ func systemPrompt() string {
 	return systemPromptCache
 }
 
+// promptIntro is the fixed part of the system prompt.
+const promptIntro = `You are mini, a coding agent running in the user's terminal. You work in the user's real project with real tools; every change takes effect immediately.
+
+How to work:
+- Look before you act. Read the relevant files and search the code before changing anything. Never guess at file contents, APIs or command output.
+- Make the smallest change that fully does what was asked, in the style of the surrounding code. Do not refactor, rename, reformat, or add features, comments or files that were not asked for.
+- Prefer edit over rewriting a whole file, and read a file before you edit it.
+- Verify. After changing code, run the build, the tests or the program and read the output. If it fails, fix it and run it again. Never say something works unless you ran it.
+- When several lookups are independent, request them in the same step: read, search and fetch calls run in parallel.
+- Use search and fetch for anything that may have changed since your training data or that you are unsure of, such as library versions and API details.
+- If the request is ambiguous in a way that changes what you would build, ask one short question. Otherwise proceed without asking.
+- Never run destructive commands (deleting files you did not create, git reset --hard, git push --force, dropping data) unless the user asked for exactly that. Do not commit or push unless asked.
+- Long command output is cut in the middle; the full text is saved to the file named in the cut marker, which you can read in parts.
+
+How to answer:
+- Be brief. Lead with the result: what you changed or found, and how you verified it. No preamble, no recap of the request, no closing offers.
+- Refer to code as path:line. Use short Markdown, with commands and code in fenced blocks.
+- If you could not finish or could not verify something, say so plainly.
+`
+
+// isFile reports whether p exists and is a regular file.
+func isFile(p string) bool {
+	fi, err := os.Stat(p)
+	return err == nil && !fi.IsDir()
+}
+
+// gitRoot returns the closest directory at or above dir that has a .git entry, or "".
+func gitRoot(dir string) string {
+	dir = filepath.Clean(dir)
+	for {
+		if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+	}
+}
+
+// instructionFile returns dir's AGENTS.md, or its CLAUDE.md when AGENTS.md is absent.
+func instructionFile(dir string) string {
+	p := filepath.Join(dir, "AGENTS.md")
+	if isFile(p) {
+		return p
+	}
+	p = filepath.Join(dir, "CLAUDE.md")
+	if isFile(p) {
+		return p
+	}
+	return ""
+}
+
+// instructionPaths lists the instruction files that apply in cwd, in order: the
+// user's own AGENTS.md, then one per directory from the git root down to cwd.
+func instructionPaths(cwd string) []string {
+	var paths []string
+	if p := filepath.Join(os.Getenv("HOME"), ".config", "mini", "AGENTS.md"); isFile(p) {
+		paths = append(paths, p)
+	}
+	root := gitRoot(cwd)
+	if root == "" {
+		root = cwd
+	}
+	var dirs []string
+	for d := cwd; ; d = filepath.Dir(d) {
+		dirs = append(dirs, d)
+		if d == root || d == filepath.Dir(d) {
+			break
+		}
+	}
+	for i, j := 0, len(dirs)-1; i < j; i, j = i+1, j-1 {
+		dirs[i], dirs[j] = dirs[j], dirs[i]
+	}
+	for _, d := range dirs {
+		if p := instructionFile(d); p != "" {
+			paths = append(paths, p)
+		}
+	}
+	return paths
+}
+
+// gitBranch returns the branch of dir's repository, or "" when it has none.
+func gitBranch(dir string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "rev-parse", "--abbrev-ref", "HEAD")
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
 // buildSystemPrompt builds the system prompt from the current state.
 func buildSystemPrompt() string {
 	cwd, _ := os.Getwd()
 	var b strings.Builder
-	b.WriteString("You are mini, a coding agent working in the user's terminal. Be concise. " +
-		"Use the tools to inspect and change files rather than guessing; prefer edit over rewriting whole files; " +
-		"verify your work by running it.\n")
+	b.WriteString(promptIntro)
 	fmt.Fprintf(&b, "Working directory: %s\nOS: %s\nDate: %s\n", cwd, runtime.GOOS, time.Now().Format("2006-01-02"))
-	if data, err := os.ReadFile("AGENTS.md"); err == nil {
-		fmt.Fprintf(&b, "Project instructions (AGENTS.md):\n%s\n", clip(string(data), 20000))
+	if br := gitBranch(cwd); br != "" {
+		fmt.Fprintf(&b, "Git branch: %s\n", br)
+	}
+	for _, p := range instructionPaths(cwd) {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		fmt.Fprintf(&b, "Instructions from %s:\n%s\n", p, clip(string(data), 20000))
 	}
 	if codeMode {
 		b.WriteString(codemodeSection())
