@@ -595,3 +595,22 @@ url=https://ignored.example/v1
 		t.Errorf("ollama = %+v", ollama)
 	}
 }
+
+func TestFlagArgError(t *testing.T) {
+	for _, c := range []struct {
+		resume bool
+		prompt string
+		piped  bool
+		want   bool
+	}{
+		{false, "hi", true, false},
+		{true, "", false, false},
+		{true, "hi", false, true},
+		{true, "", true, true},
+	} {
+		err := flagArgError(c.resume, c.prompt, c.piped)
+		if (err != nil) != c.want {
+			t.Errorf("flagArgError(%v, %q, %v) = %v, want error %v", c.resume, c.prompt, c.piped, err, c.want)
+		}
+	}
+}
