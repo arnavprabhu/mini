@@ -125,15 +125,44 @@ func sysRestore() {
 	sysSetCP(sysProcSetConsoleOutputCP, sysSavedOutCP)
 }
 
+// The output state saved by sysOutputSetup, for sysOutputRestore.
+var (
+	sysOutSaved            bool
+	sysOutCP               uint32
+	sysOutMode, sysErrMode uint32
+	sysOutOK, sysErrOK     bool
+)
+
 // sysOutputSetup turns on virtual terminal output on consoles and sets UTF-8 output.
 func sysOutputSetup() {
-	for _, f := range []*os.File{os.Stdout, os.Stderr} {
-		h := syscall.Handle(f.Fd())
-		if mode, err := sysGetConsoleMode(h); err == nil {
-			sysSetConsoleMode(h, mode|sysEnableVTProcessing)
-		}
+	sysOutCP = sysConsoleCP(sysProcGetConsoleOutputCP)
+	mode, err := sysGetConsoleMode(syscall.Handle(os.Stdout.Fd()))
+	sysOutMode, sysOutOK = mode, err == nil
+	mode, err = sysGetConsoleMode(syscall.Handle(os.Stderr.Fd()))
+	sysErrMode, sysErrOK = mode, err == nil
+	sysOutSaved = true
+	if sysOutOK {
+		sysSetConsoleMode(syscall.Handle(os.Stdout.Fd()), sysOutMode|sysEnableVTProcessing)
+	}
+	if sysErrOK {
+		sysSetConsoleMode(syscall.Handle(os.Stderr.Fd()), sysErrMode|sysEnableVTProcessing)
 	}
 	sysSetCP(sysProcSetConsoleOutputCP, sysUTF8)
+}
+
+// sysOutputRestore puts the console back the way sysOutputSetup found it.
+func sysOutputRestore() {
+	if !sysOutSaved {
+		return
+	}
+	sysOutSaved = false
+	if sysOutOK {
+		sysSetConsoleMode(syscall.Handle(os.Stdout.Fd()), sysOutMode)
+	}
+	if sysErrOK {
+		sysSetConsoleMode(syscall.Handle(os.Stderr.Fd()), sysErrMode)
+	}
+	sysSetCP(sysProcSetConsoleOutputCP, sysOutCP)
 }
 
 // sysTermWidth is the console window width in columns, 80 when unknown.

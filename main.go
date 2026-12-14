@@ -103,7 +103,7 @@ func runToolCLI(ctx context.Context, t tool, args []string) (string, error) {
 			stdinUsed = true
 		default:
 			fmt.Fprintf(os.Stderr, "usage: mini %s <param> [param]...\n", t.name)
-			os.Exit(2)
+			exitNow(2)
 		}
 		switch p.typ {
 		case "integer":
@@ -143,14 +143,22 @@ func loadConfig() (config, error) {
 	}
 	return cfg, nil
 }
+
+// exitNow restores the console before exiting: os.Exit skips deferred calls.
+func exitNow(code int) {
+	sysOutputRestore()
+	os.Exit(code)
+}
+
 func main() {
 	sysOutputSetup()
+	defer sysOutputRestore()
 	if len(os.Args) > 1 {
 		if t := findTool(os.Args[1]); t != nil {
 			res, err := runToolCLI(context.Background(), *t, os.Args[2:])
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "error: %v\n", err)
-				os.Exit(1)
+				exitNow(1)
 			}
 			if res != "" && !strings.HasSuffix(res, "\n") {
 				res += "\n"
@@ -159,13 +167,19 @@ func main() {
 			return
 		}
 	}
+	flag.CommandLine = flag.NewFlagSet(os.Args[0], flag.ContinueOnError)
 	prompt := flag.String("p", "", "one-shot prompt")
 	model := flag.String("m", "", "model id")
 	code := flag.Bool("code", false, "codemode on")
 	cont := flag.Bool("c", false, "continue the last session of this directory")
 	verbose := flag.Bool("v", false, "show the model's reasoning")
 	showVersion := flag.Bool("version", false, "print the version and exit")
-	flag.Parse()
+	if err := flag.CommandLine.Parse(os.Args[1:]); err != nil {
+		if err == flag.ErrHelp {
+			return
+		}
+		exitNow(2)
+	}
 	if *showVersion {
 		fmt.Println(versionLine(version))
 		return
@@ -181,7 +195,7 @@ func main() {
 	cfg, err := loadConfig()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
+		exitNow(1)
 	}
 	if *model != "" {
 		cfg.model = *model
@@ -193,14 +207,14 @@ func main() {
 	if *prompt == "" {
 		if err := terminalSetup(); err != nil {
 			fmt.Fprintln(os.Stderr, "error: stdin is not a terminal")
-			os.Exit(1)
+			exitNow(1)
 		}
 		sigs := make(chan os.Signal, 1)
 		signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 		go func() {
 			<-sigs
 			restore()
-			os.Exit(1)
+			exitNow(1)
 		}()
 		interactive(cfg, history)
 		restore()
@@ -211,7 +225,7 @@ func main() {
 	history = append(history, map[string]any{"role": "user", "content": *prompt})
 	if err := run(ctx, &history, cfg); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
+		exitNow(1)
 	}
 	saveSession(history)
 }
