@@ -26,7 +26,8 @@ It must stay small and fast: standard library only, one static binary, startup i
 7. The API key is in `~/.config/mini/key`. Never print it, copy it, log it, or put it in the repo, a test or a commit.
 8. Live model calls: at most 10 `./mini -p` runs per stage, each a short prompt. Unit tests never call the network.
 9. Every new pure function gets a unit test. Terminal behaviour that cannot be unit-tested is checked by the reviewer; say in your report what you could not test.
-10. Your final report lists: what you built, the output of the four checks in rule 4, the line count of every `.go` file, and anything you could not do or test.
+10. `README.md` may be up to 120 lines (this replaces the 60-line limit).
+11. Your final report lists: what you built, the output of the four checks in rule 4, the line count of every `.go` file, and anything you could not do or test.
 
 ## Provider (already verified live)
 
@@ -178,6 +179,19 @@ A line longer than 2000 bytes is cut to 2000 followed by `…[line cut]`. A miss
 
 **C7. Step limit.** New setting `MINI_STEPS`, default `200`, replaces the fixed 50.
 
+**C8. Tool arguments are checked.** Measured on version 1: in 7 of 169 tool calls the model named the parameter of `bash` `command` instead of `cmd`.
+The program silently ran an empty script and returned an empty result, and the model then wasted many steps working out why nothing was printed.
+
+- Rename the parameter of `bash` from `cmd` to `command`.
+- Before a tool runs, `runCall` checks the arguments against the tool's parameter list. An argument name that is not a parameter gives
+  `error: unknown parameter "<name>" for <tool>; parameters are: <names in order, required ones first, optional ones in [brackets]>`.
+  A missing or empty required string parameter gives `error: missing required parameter "<name>" for <tool>; parameters are: …`.
+  `content` of `write` and `new` of `edit` may be empty strings, but must be present.
+  A parameter with the wrong JSON type gives `error: parameter "<name>" of <tool> must be a <type>`; a number sent as a string of digits is accepted for an integer parameter.
+  Write the check as a function that returns the error text, and unit-test it.
+- A tool that succeeds with an empty result returns `(no output)` to the model.
+- Arguments that are not valid JSON give `error: arguments are not valid JSON: <detail>`.
+
 ### Track UX — owns `ui.go` and `ui_test.go` only
 
 All of this is display. Two facts decide the mode: whether stdout is a terminal and whether stderr is a terminal (check each once with `os.File.Stat` and `os.ModeCharDevice`).
@@ -217,7 +231,7 @@ Styles never run past the end of a line except inside a code fence: at each newl
 
 | Tool | Summary |
 |---|---|
-| `bash`, `code` | the first line of the script, then ` (+N lines)` dim when there are more |
+| `bash`, `code` | the first line of the script (argument `command` for `bash`, `script` for `code`), then ` (+N lines)` dim when there are more |
 | `read` | the path, then `:<offset>` when an offset was given |
 | `write` | the path, then ` (N lines)` dim |
 | `edit` | the path |
