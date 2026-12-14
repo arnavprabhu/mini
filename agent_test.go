@@ -414,6 +414,21 @@ func TestCompactEmpty(t *testing.T) {
 	}
 }
 
+func TestCompactedLine(t *testing.T) {
+	for _, c := range []struct {
+		n    int
+		want string
+	}{
+		{1, "compacted 1 message"},
+		{2, "compacted 2 messages"},
+		{17, "compacted 17 messages"},
+	} {
+		if got := compactedLine(c.n); got != c.want {
+			t.Errorf("compactedLine(%d) = %q, want %q", c.n, got, c.want)
+		}
+	}
+}
+
 func TestCompactCancelled(t *testing.T) {
 	release := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
