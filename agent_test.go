@@ -345,7 +345,7 @@ func TestCompact(t *testing.T) {
 			"data: [DONE]\n\n")
 	}))
 	defer srv.Close()
-	cfg := config{baseURL: srv.URL, model: "m", effort: "none", key: "k"}
+	cfg := config{baseURL: srv.URL, model: "m", effort: "low", key: "k"}
 	history := []map[string]any{
 		{"role": "user", "content": "do the thing"},
 		{"role": "assistant", "content": "done"},
@@ -354,15 +354,28 @@ func TestCompact(t *testing.T) {
 	if err := compact(context.Background(), &history, cfg); err != nil {
 		t.Fatal(err)
 	}
+	// The request is built like a normal one, so the provider cache still hits.
 	msgs, _ := req["messages"].([]any)
-	if len(msgs) != 3 {
-		t.Fatalf("request has %d messages, want history plus the question", len(msgs))
+	if len(msgs) != 4 {
+		t.Fatalf("request has %d messages, want the system prompt, the history and the question", len(msgs))
 	}
-	if last, _ := msgs[2].(map[string]any); last["content"] != summaryPrompt {
-		t.Errorf("last request message = %v", msgs[2])
+	if first, _ := msgs[0].(map[string]any); first["role"] != "system" || first["content"] == "" {
+		t.Errorf("first request message = %v", msgs[0])
 	}
-	if _, ok := req["tools"]; ok {
-		t.Errorf("compaction request must not offer tools: %v", req["tools"])
+	if msgs[1].(map[string]any)["content"] != "do the thing" || msgs[2].(map[string]any)["content"] != "done" {
+		t.Errorf("history changed in the request: %v", msgs[1:3])
+	}
+	if last, _ := msgs[3].(map[string]any); last["content"] != summaryPrompt {
+		t.Errorf("last request message = %v", msgs[3])
+	}
+	if _, ok := req["tools"]; !ok {
+		t.Errorf("compaction request must offer the same tools")
+	}
+	if req["tool_choice"] != "none" {
+		t.Errorf("tool_choice = %v, want none", req["tool_choice"])
+	}
+	if req["reasoning_effort"] != "low" {
+		t.Errorf("reasoning_effort = %v, want low", req["reasoning_effort"])
 	}
 	if len(history) != 1 || history[0]["role"] != "user" {
 		t.Fatalf("history = %v", history)

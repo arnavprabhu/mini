@@ -332,7 +332,7 @@ func compact(ctx context.Context, history *[]map[string]any, cfg config) error {
 	if len(*history) == 0 {
 		return nil
 	}
-	msgs := append(append([]map[string]any{}, *history...), map[string]any{"role": "user", "content": summaryPrompt})
+	msgs := append(messagesFor(*history), map[string]any{"role": "user", "content": summaryPrompt})
 	text, _, err := complete(ctx, cfg, msgs)
 	if err != nil {
 		return err
