@@ -884,7 +884,7 @@ func readLine(keys <-chan byte, out io.Writer, prompt string, history []string, 
 		case b == '\r' || b == '\n':
 			curRow, _, endRow, endCol := layout(buf, pos, width)
 			if endRow > curRow {
-				fmt.Fprintf(out, "\x1b[%dA", endRow-curRow)
+				fmt.Fprintf(out, "\x1b[%dB", endRow-curRow)
 			}
 			fmt.Fprint(out, "\r")
 			if endCol > 0 {
