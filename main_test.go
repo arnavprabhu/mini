@@ -9,6 +9,49 @@ import (
 	"time"
 )
 
+const sampleStream = `: OPENROUTER PROCESSING
+data: {"choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":"The"},"finish_reason":null}]}
+data: {"choices":[{"index":0,"delta":{"content":"I'll list the files"},"finish_reason":null}]}
+data: {"choices":[{"index":0,"delta":{"content":null,"tool_calls":[{"index":0,"id":"call-f98","type":"function","function":{"name":"bash","arguments":""}}]},"finish_reason":null}]}
+data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"cmd\":\""}}]},"finish_reason":null}]}
+data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"ls -la\"}"}}]},"finish_reason":null}]}
+data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call-a01","type":"function","function":{"name":"bash","arguments":"{\"cmd\":\"date\"}"}}]},"finish_reason":null}]}
+data: {"choices":[{"index":0,"delta":{"content":""},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":315,"completion_tokens":92,"cost":0.0000523}}
+data: {"choices":[],"usage":{"prompt_tokens":315,"completion_tokens":92}}
+data: [DONE]
+`
+
+func TestParseStream(t *testing.T) {
+	var text, reason string
+	_, calls, u, err := parseStream(strings.NewReader(sampleStream), func(s string) { text += s }, func(s string) { reason += s })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text != "I'll list the files" {
+		t.Errorf("text = %q", text)
+	}
+	if reason != "The" {
+		t.Errorf("reasoning = %q", reason)
+	}
+	want := []call{
+		{id: "call-f98", name: "bash", arguments: `{"cmd":"ls -la"}`},
+		{id: "call-a01", name: "bash", arguments: `{"cmd":"date"}`},
+	}
+	if len(calls) != 2 || calls[0] != want[0] || calls[1] != want[1] {
+		t.Errorf("calls = %+v", calls)
+	}
+	if u.prompt != 315 || u.completion != 92 {
+		t.Errorf("usage = %+v", u)
+	}
+}
+
+func TestParseStreamError(t *testing.T) {
+	_, _, _, err := parseStream(strings.NewReader("data: {\"error\":{\"message\":\"boom\"}}\ndata: [DONE]\n"), func(string) {}, func(string) {})
+	if err == nil || err.Error() != "boom" {
+		t.Errorf("err = %v", err)
+	}
+}
+
 func TestClip(t *testing.T) {
 	if got := clip("short", 100); got != "short" {
 		t.Errorf("short string changed: %q", got)

@@ -1,9 +1,14 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -164,6 +169,12 @@ var tools = []tool{
 	}, fn: toolEdit},
 }
 
+type call struct{ id, name, arguments string }
+type usage struct {
+	prompt, completion int
+	cost               float64
+}
+
 func findTool(name string) *tool {
 	for i := range tools {
 		if tools[i].name == name {
@@ -174,6 +185,151 @@ func findTool(name string) *tool {
 }
 
 // runToolCLI maps positional args onto params and runs one tool.
+// parseStream consumes server-sent events, calling onText/onReason as they arrive.
+func parseStream(r io.Reader, onText, onReason func(string)) (string, []call, usage, error) {
+	var text string
+	var tcs []call
+	var u usage
+	br := bufio.NewReader(r)
+	for {
+		line, rerr := br.ReadString('\n')
+		if strings.HasPrefix(line, "data:") {
+			payload := strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")[5:])
+			if payload == "[DONE]" {
+				break
+			}
+			var ev struct {
+				Choices []struct {
+					Delta struct {
+						Content          string  `json:"content"`
+						Reasoning        *string `json:"reasoning"`
+						ReasoningContent *string `json:"reasoning_content"`
+						ToolCalls        []struct {
+							Index    int    `json:"index"`
+							ID       string `json:"id"`
+							Function struct {
+								Name      string `json:"name"`
+								Arguments string `json:"arguments"`
+							} `json:"function"`
+						} `json:"tool_calls"`
+					} `json:"delta"`
+				} `json:"choices"`
+				Usage *struct {
+					PromptTokens     int      `json:"prompt_tokens"`
+					CompletionTokens int      `json:"completion_tokens"`
+					Cost             *float64 `json:"cost"`
+				} `json:"usage"`
+				Error *struct{ Message string } `json:"error"`
+			}
+			if err := json.Unmarshal([]byte(payload), &ev); err != nil {
+				return text, nil, u, err
+			}
+			if ev.Error != nil {
+				return text, nil, u, errors.New(ev.Error.Message)
+			}
+			if ev.Usage != nil {
+				u.prompt, u.completion = ev.Usage.PromptTokens, ev.Usage.CompletionTokens
+				if ev.Usage.Cost != nil {
+					u.cost = *ev.Usage.Cost
+				}
+			}
+			for _, ch := range ev.Choices {
+				if ch.Delta.Content != "" {
+					text += ch.Delta.Content
+					onText(ch.Delta.Content)
+				}
+				for _, rc := range []*string{ch.Delta.Reasoning, ch.Delta.ReasoningContent} {
+					if rc != nil && *rc != "" {
+						onReason(*rc)
+					}
+				}
+				for _, tc := range ch.Delta.ToolCalls {
+					for len(tcs) <= tc.Index {
+						tcs = append(tcs, call{})
+					}
+					c := &tcs[tc.Index]
+					if tc.ID != "" {
+						c.id = tc.ID
+					}
+					if tc.Function.Name != "" {
+						c.name = tc.Function.Name
+					}
+					c.arguments += tc.Function.Arguments
+				}
+			}
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	return text, tcs, u, nil
+}
+
+var apiClient = &http.Client{}
+
+// streamChat sends one chat completion request (with retry) and streams the response.
+func streamChat(ctx context.Context, baseURL, model, key, session string, history []map[string]any, onText, onReason func(string)) (string, []call, usage, error) {
+	var schemas []map[string]any
+	for _, t := range tools {
+		props := map[string]any{}
+		var req []string
+		for _, p := range t.params {
+			props[p.name] = map[string]any{"type": p.typ, "description": p.desc}
+			if p.req {
+				req = append(req, p.name)
+			}
+		}
+		schemas = append(schemas, map[string]any{"type": "function", "function": map[string]any{
+			"name": t.name, "description": t.desc,
+			"parameters": map[string]any{"type": "object", "properties": props, "required": req},
+		}})
+	}
+	body, err := json.Marshal(map[string]any{
+		"model": model, "messages": history, "tools": schemas,
+		"stream": true, "stream_options": map[string]any{"include_usage": true},
+	})
+	if err != nil {
+		return "", nil, usage{}, err
+	}
+	var lastErr error
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, "POST", baseURL+"/chat/completions", bytes.NewReader(body))
+		if err != nil {
+			return "", nil, usage{}, err
+		}
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", "mini/0.1")
+		req.Header.Set("X-Title", "mini")
+		req.Header.Set("x-opencode-session", session)
+		resp, err := apiClient.Do(req)
+		if err != nil {
+			lastErr = err // network error before any chunk: retry
+		} else if resp.StatusCode != 200 {
+			b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			resp.Body.Close()
+			lastErr = fmt.Errorf("HTTP %d: %s", resp.StatusCode, clip(string(b), 500))
+			if resp.StatusCode != 429 && resp.StatusCode < 500 {
+				return "", nil, usage{}, lastErr
+			}
+		} else {
+			text, calls, u, err := parseStream(resp.Body, onText, onReason)
+			resp.Body.Close()
+			return text, calls, u, err
+		}
+		if attempt >= 3 {
+			break
+		}
+		d := time.Duration(1<<uint(attempt)) * time.Second // 1s, 2s, 4s
+		select {
+		case <-ctx.Done():
+			return "", nil, usage{}, ctx.Err()
+		case <-time.After(d):
+		}
+	}
+	return "", nil, usage{}, lastErr
+}
+
 func runToolCLI(ctx context.Context, t tool, args []string) (string, error) {
 	a := map[string]any{}
 	stdinTTY := false
