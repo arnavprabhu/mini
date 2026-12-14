@@ -31,11 +31,10 @@ var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 
 // statusLine is the live "spinner label elapsed" line at the bottom of stderr.
 type statusLine struct {
-	label   string
-	start   time.Time
-	frame   int
-	stop    chan struct{}
-	stopped bool
+	label string
+	start time.Time
+	frame int
+	stop  chan struct{}
 }
 
 var (
@@ -91,7 +90,7 @@ func (s *statusLine) loop() {
 			return
 		case <-t.C:
 			uiMu.Lock()
-			if s.stopped {
+			if status != s {
 				uiMu.Unlock()
 				return
 			}
@@ -126,7 +125,6 @@ func clearStatusLocked() {
 func stopStatusLocked() {
 	clearStatusLocked()
 	if status != nil {
-		status.stopped = true
 		close(status.stop)
 		status = nil
 	}
@@ -306,18 +304,6 @@ func oneLine(s string) string {
 	return strings.ReplaceAll(strings.TrimRight(s, "\n"), "\n", " ")
 }
 
-// lineCount counts the lines of s, not counting a final newline.
-func lineCount(s string) int {
-	if s == "" {
-		return 0
-	}
-	n := strings.Count(s, "\n") + 1
-	if strings.HasSuffix(s, "\n") {
-		n--
-	}
-	return n
-}
-
 // splitLines splits s into lines, ignoring a final newline; empty text has no lines.
 func splitLines(s string) []string {
 	if s == "" {
@@ -371,7 +357,7 @@ func callHeader(c call, width int) string {
 		}
 	case c.name == "write":
 		summary = str(args, "path")
-		extra = fmt.Sprintf(" (%d lines)", lineCount(str(args, "content")))
+		extra = fmt.Sprintf(" (%d lines)", len(splitLines(str(args, "content"))))
 	case c.name == "edit":
 		summary = str(args, "path")
 	case c.name == "search":
@@ -460,7 +446,7 @@ func resultPreview(c call, res string, width int) string {
 			out = []string{dim(cutWidth(lines[0], width))}
 		}
 	case c.name == "read":
-		out = []string{dim(fmt.Sprintf("%d lines", lineCount(res)))}
+		out = []string{dim(fmt.Sprintf("%d lines", len(splitLines(res))))}
 	case c.name == "bash" || c.name == "code":
 		out = tailPreview(lines, 5, width)
 	case c.name == "search":
@@ -544,10 +530,6 @@ func (m *mdRender) run(eof bool) string {
 				for n < len(m.buf) && m.buf[n] == '#' {
 					n++
 				}
-				if n > 6 {
-					m.state = mdLine
-					continue
-				}
 				if n == len(m.buf) {
 					if !eof {
 						return b.String() // could still become a heading
@@ -555,7 +537,7 @@ func (m *mdRender) run(eof bool) string {
 					m.state = mdLine
 					continue
 				}
-				if m.buf[n] != ' ' {
+				if n > 6 || m.buf[n] != ' ' {
 					m.state = mdLine
 					continue
 				}
@@ -608,7 +590,7 @@ func (m *mdRender) run(eof bool) string {
 				}
 				if len(m.buf) >= 2 && m.buf[1] == '*' {
 					m.buf = m.buf[2:]
-					m.toggleBold(&b)
+					m.toggle(&b, &m.bold, "\x1b[1m")
 				} else {
 					b.WriteByte('*')
 					m.buf = m.buf[1:]
@@ -618,7 +600,7 @@ func (m *mdRender) run(eof bool) string {
 					return b.String()
 				}
 				m.buf = m.buf[1:]
-				m.toggleCode(&b)
+				m.toggle(&b, &m.code, "\x1b[36m")
 			default:
 				b.WriteByte(m.buf[0])
 				m.buf = m.buf[1:]
@@ -690,28 +672,13 @@ func (m *mdRender) run(eof bool) string {
 	}
 }
 
-// toggleBold flips bold and writes the escape sequence it needs.
-func (m *mdRender) toggleBold(b *strings.Builder) {
-	m.bold = !m.bold
-	if m.bold {
-		b.WriteString("\x1b[1m")
-	} else {
-		m.restyle(b)
+// toggle flips one inline style and writes the escape sequence that is needed now.
+func (m *mdRender) toggle(b *strings.Builder, on *bool, seq string) {
+	*on = !*on
+	if *on {
+		b.WriteString(seq)
+		return
 	}
-}
-
-// toggleCode flips the cyan code style and writes the escape sequence it needs.
-func (m *mdRender) toggleCode(b *strings.Builder) {
-	m.code = !m.code
-	if m.code {
-		b.WriteString("\x1b[36m")
-	} else {
-		m.restyle(b)
-	}
-}
-
-// restyle clears all styles and turns the ones that are still active back on.
-func (m *mdRender) restyle(b *strings.Builder) {
 	b.WriteString("\x1b[0m")
 	if m.bold {
 		b.WriteString("\x1b[1m")

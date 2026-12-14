@@ -43,20 +43,20 @@ func TestCutWidth(t *testing.T) {
 	}
 }
 
-func TestLineCount(t *testing.T) {
+func TestSplitLines(t *testing.T) {
 	for _, c := range []struct {
 		s    string
-		want int
+		want []string
 	}{
-		{"", 0},
-		{"a", 1},
-		{"a\n", 1},
-		{"a\nb", 2},
-		{"a\nb\n", 2},
-		{"a\n\nb\n", 3},
+		{"", nil},
+		{"a", []string{"a"}},
+		{"a\n", []string{"a"}},
+		{"a\nb", []string{"a", "b"}},
+		{"a\n\nb\n", []string{"a", "", "b"}},
 	} {
-		if got := lineCount(c.s); got != c.want {
-			t.Errorf("lineCount(%q) = %d, want %d", c.s, got, c.want)
+		got := splitLines(c.s)
+		if strings.Join(got, "|") != strings.Join(c.want, "|") {
+			t.Errorf("splitLines(%q) = %q, want %q", c.s, got, c.want)
 		}
 	}
 }
@@ -265,5 +265,23 @@ func TestMdRenderFlush(t *testing.T) {
 	}
 	if got := m.feed("plain"); got != "plain" {
 		t.Errorf("renderer not reset after flush: %q", got)
+	}
+}
+
+func TestStatusLineLifecycle(t *testing.T) {
+	old := stderrTTY
+	stderrTTY = true
+	defer func() { stderrTTY = old }()
+	uiWait("one")
+	if status == nil || status.label != "one" {
+		t.Fatal("status line did not start")
+	}
+	uiWait("two")
+	if status == nil || status.label != "two" {
+		t.Fatal("status label did not change")
+	}
+	uiWait("")
+	if status != nil {
+		t.Fatal("status line did not stop")
 	}
 }
