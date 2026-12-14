@@ -126,8 +126,8 @@ func parseStream(r io.Reader, onText, onReason func(string)) (text, reason, reas
 // apiClient is shared so connections stay alive; no timeout, cancellation comes from the context.
 var apiClient = &http.Client{}
 
-func streamChat(ctx context.Context, cfg config, history []map[string]any, onText, onReason func(string)) (string, string, string, []call, usage, error) {
-	msgs := append([]map[string]any{{"role": "system", "content": systemPrompt()}}, history...)
+// toolSchemas describes the tools offered to the model in this request.
+func toolSchemas() []map[string]any {
 	var schemas []map[string]any
 	for _, t := range offered() {
 		props := map[string]any{}
@@ -151,22 +151,50 @@ func streamChat(ctx context.Context, cfg config, history []map[string]any, onTex
 			},
 		})
 	}
+	return schemas
+}
+
+// chatBody builds the body of one chat request; no schemas means no tools.
+func chatBody(cfg config, msgs []map[string]any, schemas []map[string]any) map[string]any {
 	body := map[string]any{
 		"model":    cfg.model,
 		"messages": msgs,
-		"tools":    schemas,
 		"stream":   true,
 		"stream_options": map[string]any{
 			"include_usage": true,
 		},
 	}
+	if len(schemas) > 0 {
+		body["tools"] = schemas
+	}
 	if cfg.effort != "none" {
 		body["reasoning_effort"] = cfg.effort
 	}
-	b, err := json.Marshal(body)
+	return body
+}
+
+func streamChat(ctx context.Context, cfg config, history []map[string]any, onText, onReason func(string)) (string, string, string, []call, usage, error) {
+	msgs := append([]map[string]any{{"role": "system", "content": systemPrompt()}}, history...)
+	b, err := json.Marshal(chatBody(cfg, msgs, toolSchemas()))
 	if err != nil {
 		return "", "", "", nil, usage{}, err
 	}
+	return postStream(ctx, cfg, b, onText, onReason)
+}
+
+// complete asks one question without tools and returns the answer text.
+func complete(ctx context.Context, cfg config, msgs []map[string]any) (string, usage, error) {
+	b, err := json.Marshal(chatBody(cfg, msgs, nil))
+	if err != nil {
+		return "", usage{}, err
+	}
+	text, _, _, _, u, err := postStream(ctx, cfg, b, func(string) {}, func(string) {})
+	return text, u, err
+}
+
+// postStream sends one marshalled request and parses the streamed reply,
+// retrying network errors and retryable HTTP statuses with a growing delay.
+func postStream(ctx context.Context, cfg config, b []byte, onText, onReason func(string)) (string, string, string, []call, usage, error) {
 	var lastErr error
 	for attempt := 0; ; attempt++ {
 		r, err := http.NewRequestWithContext(ctx, "POST", cfg.baseURL+"/chat/completions", bytes.NewReader(b))

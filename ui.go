@@ -221,13 +221,29 @@ func uiResult(c call, res string) {
 	endedNL = true
 }
 
+// uiOut prints text the user asked to see, such as the output of a ! command.
+func uiOut(s string) {
+	uiMu.Lock()
+	defer uiMu.Unlock()
+	stopStatusLocked()
+	if s == "" {
+		return
+	}
+	needNLLocked()
+	fmt.Print(s)
+	if !strings.HasSuffix(s, "\n") {
+		fmt.Print("\n")
+	}
+	endedNL = true
+}
+
 // uiUsage prints the footer line of a run.
 func uiUsage(tot usage, steps int, d time.Duration) {
 	uiMu.Lock()
 	defer uiMu.Unlock()
 	stopStatusLocked()
 	needNLLocked()
-	fmt.Fprintln(os.Stderr, footerLine(tot, steps, d))
+	fmt.Fprintln(os.Stderr, footerLine(tot, steps, d, uiWidth()))
 	endedNL = true
 }
 
@@ -242,8 +258,8 @@ func fmtCount(n int) string {
 	return strconv.Itoa(n)
 }
 
-// footerLine is the dim summary printed after a run.
-func footerLine(tot usage, steps int, d time.Duration) string {
+// footerLine is the dim summary printed after a run, cut to the width.
+func footerLine(tot usage, steps int, d time.Duration, width int) string {
 	word := "steps"
 	if steps == 1 {
 		word = "step"
@@ -258,7 +274,7 @@ func footerLine(tot usage, steps int, d time.Duration) string {
 		fmt.Fprintf(&b, " · $%.4f", tot.cost)
 	}
 	fmt.Fprintf(&b, " · %.1fs]", d.Seconds())
-	return "\x1b[2m" + b.String() + "\x1b[0m"
+	return dim(cutWidth(b.String(), width))
 }
 
 // isTerminal reports whether f is a terminal (a character device).
@@ -391,8 +407,12 @@ func tailPreview(lines []string, n, width int) []string {
 		from = len(idx) - n
 	}
 	var out []string
-	if first := idx[from]; first > 0 {
-		out = append(out, dim(fmt.Sprintf("… %d lines above", first)))
+	if from > 0 {
+		word := "lines"
+		if from == 1 {
+			word = "line"
+		}
+		out = append(out, dim(fmt.Sprintf("… %d %s above", from, word)))
 	}
 	for _, i := range idx[from:] {
 		out = append(out, dim(cutWidth(lines[i], width)))
@@ -606,18 +626,29 @@ func (m *mdRender) run(eof bool) string {
 				m.buf = m.buf[1:]
 			}
 		case mdHeading:
-			i := strings.IndexByte(m.buf, '\n')
-			if i < 0 {
-				b.WriteString(m.buf)
-				m.buf = ""
+			if m.buf == "" {
 				return b.String()
 			}
-			b.WriteString(m.buf[:i])
-			b.WriteString("\x1b[0m\n")
-			m.bold = false
-			m.buf = m.buf[i+1:]
-			m.state = mdStart
-			m.indented = false
+			switch m.buf[0] {
+			case '\n':
+				if m.bold || m.code {
+					b.WriteString("\x1b[0m")
+					m.bold, m.code = false, false
+				}
+				b.WriteByte('\n')
+				m.buf = m.buf[1:]
+				m.state = mdStart
+				m.indented = false
+			case '`':
+				if len(m.buf) < 2 && !eof {
+					return b.String()
+				}
+				m.buf = m.buf[1:]
+				m.toggle(&b, &m.code, "\x1b[36m")
+			default:
+				b.WriteByte(m.buf[0])
+				m.buf = m.buf[1:]
+			}
 		case mdFenceOpen, mdFenceClose:
 			i := strings.IndexByte(m.buf, '\n')
 			if i < 0 && !eof {

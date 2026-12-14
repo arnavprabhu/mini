@@ -2,11 +2,16 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestAssistantMessage(t *testing.T) {
@@ -225,5 +230,173 @@ func TestStepLimit(t *testing.T) {
 func TestGitBranchNoRepo(t *testing.T) {
 	if got := gitBranch(t.TempDir()); got != "" {
 		t.Errorf("branch of a non-repo = %q, want empty", got)
+	}
+}
+
+func TestInterrupted(t *testing.T) {
+	if got := interrupted(""); got != "[interrupted by the user]" {
+		t.Errorf("empty: %q", got)
+	}
+	if got := interrupted("half an answer\n"); got != "half an answer\n[interrupted by the user]" {
+		t.Errorf("text: %q", got)
+	}
+}
+
+func TestRunCallInterrupted(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if got := runCall(ctx, call{name: "bash", arguments: `{"command":"echo hi"}`}); got != "[interrupted by the user]" {
+		t.Errorf("not started: %q", got)
+	}
+
+	// A tool that is running when the user interrupts keeps its output so far.
+	started := make(chan struct{})
+	fake := tool{name: "fakewait", params: []param{{name: "x", typ: "string", req: true}},
+		fn: func(ctx context.Context, a map[string]any) (string, error) {
+			close(started)
+			<-ctx.Done()
+			return "partial output", nil
+		}}
+	tools = append(tools, fake)
+	defer func() { tools = tools[:len(tools)-1] }()
+	ctx, cancel = context.WithCancel(context.Background())
+	done := make(chan string, 1)
+	go func() { done <- runCall(ctx, call{name: "fakewait", arguments: `{"x":"y"}`}) }()
+	<-started
+	cancel()
+	if got := <-done; got != "partial output\n[interrupted by the user]" {
+		t.Errorf("running tool: %q", got)
+	}
+}
+
+func TestBashInterrupted(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan string, 1)
+	go func() {
+		done <- runCall(ctx, call{name: "bash", arguments: `{"command":"echo started; sleep 5"}`})
+	}()
+	time.Sleep(200 * time.Millisecond)
+	cancel()
+	got := <-done
+	if strings.Contains(got, "[exit -1]") {
+		t.Errorf("cancelled command still reports an exit code: %q", got)
+	}
+	if !strings.HasSuffix(got, "[interrupted by the user]") {
+		t.Errorf("missing the interrupt marker: %q", got)
+	}
+}
+
+func TestToolMessages(t *testing.T) {
+	calls := []call{{id: "a"}, {id: "b"}, {id: "c"}}
+	got := toolMessages(calls, []string{"one", "", "three"})
+	if len(got) != 3 {
+		t.Fatalf("%d results for %d calls", len(got), len(calls))
+	}
+	for i, m := range got {
+		if m["role"] != "tool" || m["tool_call_id"] != calls[i].id {
+			t.Errorf("%d: %v", i, m)
+		}
+	}
+	if got[0]["content"] != "one" || got[1]["content"] != "[interrupted by the user]" || got[2]["content"] != "three" {
+		t.Errorf("contents: %v", got)
+	}
+}
+
+func TestUsageAdd(t *testing.T) {
+	var u usage
+	u.add(usage{prompt: 10, completion: 2, cached: 3, cost: 0.5, last: 100})
+	u.add(usage{prompt: 5, completion: 1})
+	if u.prompt != 15 || u.completion != 3 || u.cached != 3 || u.cost != 0.5 || u.last != 100 {
+		t.Errorf("u = %+v", u)
+	}
+	u.add(usage{last: 7})
+	if u.last != 7 {
+		t.Errorf("last = %d, want the newest context size", u.last)
+	}
+}
+
+func TestContextLimit(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	settings = nil
+	defer func() { settings = nil }()
+	t.Setenv("MINI_CONTEXT", "")
+	if got := contextLimit(); got != 200000 {
+		t.Errorf("default = %d, want 200000", got)
+	}
+	t.Setenv("MINI_CONTEXT", "1000")
+	if got := contextLimit(); got != 1000 {
+		t.Errorf("from env = %d, want 1000", got)
+	}
+	t.Setenv("MINI_CONTEXT", "nope")
+	if got := contextLimit(); got != 200000 {
+		t.Errorf("invalid = %d, want 200000", got)
+	}
+}
+
+func TestCompact(t *testing.T) {
+	var req map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		req = nil
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("request body: %v", err)
+		}
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"did X; next Y\"}}]}\n\n"+
+			"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":5}}\n\n"+
+			"data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+	cfg := config{baseURL: srv.URL, model: "m", effort: "none", key: "k"}
+	history := []map[string]any{
+		{"role": "user", "content": "do the thing"},
+		{"role": "assistant", "content": "done"},
+	}
+	sessionStats.last = 123
+	if err := compact(context.Background(), &history, cfg); err != nil {
+		t.Fatal(err)
+	}
+	msgs, _ := req["messages"].([]any)
+	if len(msgs) != 3 {
+		t.Fatalf("request has %d messages, want history plus the question", len(msgs))
+	}
+	if last, _ := msgs[2].(map[string]any); last["content"] != summaryPrompt {
+		t.Errorf("last request message = %v", msgs[2])
+	}
+	if _, ok := req["tools"]; ok {
+		t.Errorf("compaction request must not offer tools: %v", req["tools"])
+	}
+	if len(history) != 1 || history[0]["role"] != "user" {
+		t.Fatalf("history = %v", history)
+	}
+	if want := "Summary of the conversation so far:\ndid X; next Y"; history[0]["content"] != want {
+		t.Errorf("summary message = %q, want %q", history[0]["content"], want)
+	}
+	if sessionStats.last != 0 {
+		t.Errorf("context size = %d, want it reset after compaction", sessionStats.last)
+	}
+}
+
+func TestCompactFailure(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "boom", http.StatusBadRequest)
+	}))
+	defer srv.Close()
+	cfg := config{baseURL: srv.URL, model: "m", effort: "none", key: "k"}
+	history := []map[string]any{{"role": "user", "content": "hi"}}
+	if err := compact(context.Background(), &history, cfg); err == nil {
+		t.Fatal("expected an error")
+	}
+	if len(history) != 1 || history[0]["content"] != "hi" {
+		t.Errorf("history changed on failure: %v", history)
+	}
+}
+
+func TestCompactEmpty(t *testing.T) {
+	var history []map[string]any
+	// An empty history makes no request: an empty base URL would fail.
+	if err := compact(context.Background(), &history, config{}); err != nil {
+		t.Errorf("empty history: %v", err)
+	}
+	if len(history) != 0 {
+		t.Errorf("history = %v, want it still empty", history)
 	}
 }

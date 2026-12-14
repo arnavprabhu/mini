@@ -1,0 +1,117 @@
+package main
+
+import (
+	"context"
+	"slices"
+	"testing"
+)
+
+func TestStatusText(t *testing.T) {
+	oldMode, oldStats := codeMode, sessionStats
+	defer func() { codeMode, sessionStats = oldMode, oldStats }()
+	codeMode = true
+	sessionStats = usage{prompt: 12345, completion: 450, cached: 9100, cost: 0.0012, last: 54321}
+	got := statusText(config{model: "m1", effort: "low"}, []map[string]any{{"role": "user"}})
+	want := "model: m1\n" +
+		"effort: low\n" +
+		"codemode: on\n" +
+		"messages: 1\n" +
+		"context: 54.3k\n" +
+		"session: 12.3k in (9.1k cached) · 450 out · $0.0012"
+	if got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestSlashNamesComplete(t *testing.T) {
+	for _, name := range []string{"/exit", "/quit", "/clear", "/compact", "/code", "/effort", "/model", "/status", "/think", "/help"} {
+		if !slices.Contains(slashNames, name) {
+			t.Errorf("%s is missing from slashNames", name)
+		}
+	}
+}
+
+func TestSlashEffortAndThink(t *testing.T) {
+	cfg := config{effort: "high"}
+	var history []map[string]any
+	old := showReasoning
+	defer func() { showReasoning = old }()
+
+	if !slashCommand("/effort low", &cfg, &history) {
+		t.Fatal("/effort quit the session")
+	}
+	if cfg.effort != "low" {
+		t.Errorf("effort = %q, want low", cfg.effort)
+	}
+	slashCommand("/effort", &cfg, &history)
+	if cfg.effort != "low" {
+		t.Errorf("bare /effort changed the effort to %q", cfg.effort)
+	}
+	before := showReasoning
+	slashCommand("/think", &cfg, &history)
+	if showReasoning == before {
+		t.Error("/think did not toggle the reasoning display")
+	}
+}
+
+func TestBangCommand(t *testing.T) {
+	var history []map[string]any
+	bangCommand("!echo hello", &history)
+	if len(history) != 1 {
+		t.Fatalf("history = %v", history)
+	}
+	if history[0]["role"] != "user" {
+		t.Errorf("role = %v", history[0]["role"])
+	}
+	if want := "I ran `echo hello`:\nhello\n"; history[0]["content"] != want {
+		t.Errorf("content = %q, want %q", history[0]["content"], want)
+	}
+	bangCommand("!  ", &history)
+	if len(history) != 1 {
+		t.Errorf("an empty ! command appended a message")
+	}
+}
+
+func TestKeyText(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		in   string
+		want string
+		stop bool
+	}{
+		{"plain", "abc", "abc", false},
+		{"utf8", "héllo 日本", "héllo 日本", false},
+		{"arrow", "a\x1b[Db", "ab", false},
+		{"enter", "a\rb\n", "ab", false},
+		{"paste", "x\x1b[200~one\r\ntwo\x1b[201~y", "xone\ntwoy", false},
+		{"ctrl-c", "abc\x03def", "abc", true},
+		{"lone esc", "abc\x1b", "abc", true},
+		{"alt key", "a\x1bb", "a", false},
+		{"backspace", "a\x7fb", "ab", false},
+		{"incomplete csi", "a\x1b[", "a", false},
+	} {
+		got, stop := keyText([]byte(c.in))
+		if got != c.want || stop != c.stop {
+			t.Errorf("%s: got (%q, %v), want (%q, %v)", c.name, got, stop, c.want, c.stop)
+		}
+	}
+}
+
+func TestWatchCancelCollectsText(t *testing.T) {
+	keys := make(chan byte, 16)
+	for _, b := range []byte("hi\x1b[A") {
+		keys <- b
+	}
+	close(keys)
+	typed := make(chan string, 1)
+	done := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go watchCancel(keys, cancel, done, typed)
+	if got := <-typed; got != "hi" {
+		t.Errorf("typed = %q, want hi", got)
+	}
+	if ctx.Err() == nil {
+		t.Error("a closed stdin must cancel the run")
+	}
+}

@@ -1,10 +1,13 @@
 # mini
 
-The smallest terminal coding agent that is still good enough to use every day.
-A few small Go files, standard library only, one static binary: `go build -o
-mini .`, or `go build -ldflags "-s -w" -o mini .` for a smaller binary. mini
-runs shell commands and edits files in your working directory without asking
-for confirmation.
+A small terminal coding agent: a few Go files, standard library only, one static
+binary. It runs shell commands and edits files in your working directory
+**without asking for confirmation**; run it in a directory you trust.
+
+## Build
+
+    go build -o mini .
+    go build -ldflags "-s -w" -o mini .   # smaller binary
 
 ## Usage
 
@@ -12,9 +15,11 @@ for confirmation.
     mini -p "prompt"         one-shot: run the agent until it finishes, then exit
     mini <tool> [args...]    run one tool directly and print its result
 
-Flags: `-m <model>` · `-code` codemode on · `-c` continue the last session. If stdin is not a terminal and `-p` is empty, stdin is the prompt.
+Flags: `-m <model>` model id · `-code` codemode on · `-c` continue the last
+session of this directory · `-v` show the model's reasoning. If stdin is not a
+terminal and `-p` is empty, stdin is the prompt.
 
-## Configuration (all optional)
+## Configuration
 
 A setting comes from the environment first, then from `~/.config/mini/config`
 (`NAME=value` lines; blank lines and `#` comments are ignored), then the default.
@@ -26,15 +31,18 @@ A setting comes from the environment first, then from `~/.config/mini/config`
 | `MINI_API_KEY` | contents of `~/.config/mini/key`, trimmed | bearer token |
 | `MINI_EFFORT` | `high` | sent as `reasoning_effort`; `none` leaves it out |
 | `MINI_CODE` | off | `1` turns codemode on |
+| `MINI_THINK` | off | `1` shows the model's reasoning |
+| `MINI_STEPS` | `200` | maximum model responses in one run |
+| `MINI_CONTEXT` | `200000` | context size above which the history is compacted |
 
 ## Tools
 
 | tool | params (`*` required) | behaviour |
 |---|---|---|
 | `bash` | `command*`, `[timeout]` | run `bash -c command` in its own process group |
-| `read` | `path*`, `[offset]`, `[limit]` | numbered lines of a file |
+| `read` | `path*`, `[offset]`, `[limit]` | numbered lines of a file, or a directory listing |
 | `write` | `path*`, `content*` | write a file, creating parent directories |
-| `edit` | `path*`, `old*`, `new*`, `[all]` | exact string replacement |
+| `edit` | `path*`, `old*`, `new*`, `[all]` | exact string replacement, tolerant of trailing spaces |
 | `search` | `query*` | web search (DuckDuckGo) |
 | `fetch` | `url*` | fetch a URL as readable text |
 | `code` | `script*`, `[timeout]` | run a bash script (codemode) |
@@ -45,16 +53,45 @@ With `-code` (or `MINI_CODE=1`) the model is offered only `code`, which runs a
 bash script. Every mini tool is a command inside scripts (the shell PATH starts
 with the directory of the `mini` binary), so a script can chain, loop and filter.
 
+## Display
+
+Answer text is rendered as Markdown on a terminal and written unchanged when
+piped. Reasoning is hidden unless you turn it on (`-v`, `MINI_THINK=1` or
+`/think`). While the model works, a spinner status line shows what it is doing.
+Tool calls get a header with their arguments and a short preview of the result;
+the footer sums up steps, tokens, cached tokens and time.
+
 ## Keys (interactive editor)
 
 Enter submits · Alt+Enter inserts a newline · Backspace, Ctrl-W, Ctrl-U delete the
-char, word or line before the cursor · Ctrl-A / Ctrl-E jump to start / end · arrows,
-Home, End move the cursor and recall history · paste is bracketed. Ctrl-C clears the
-line and quits when empty; while a turn runs, Ctrl-C or Esc interrupts it. Ctrl-D quits.
+char, word or line before the cursor · Ctrl-K deletes to the end of the line ·
+Ctrl-A / Ctrl-E jump to start / end · Ctrl-L clears the screen · arrows, Home, End
+move the cursor and recall history (Up/Down also move between the lines of a
+multi-line buffer, reaching history only from the first and last line) ·
+Alt-B / Alt-F and Ctrl-Left / Ctrl-Right move by word · Tab completes a `/command`
+at the start of a line and file paths elsewhere, listing the candidates when
+there are several · paste is bracketed and keeps its newlines. Ctrl-C clears the
+line and quits when empty; while a turn runs, Ctrl-C or Esc interrupts it and
+text typed meanwhile starts the next prompt. Ctrl-D quits. Submitted lines are
+kept in `~/.local/share/mini/history` (the last 1000) across sessions.
 
 ## Slash commands
 
-`/exit` `/quit` quit · `/clear` empty the history (new session) · `/code`
-toggle codemode · `/model [id]` show or set the model · `/help` list commands.
+`/exit` `/quit` quit · `/clear` empty the history (new session) · `/compact`
+summarize the history now · `/code` toggle codemode · `/effort [level]` show or
+set the effort · `/model [id]` show or set the model · `/status` show the model,
+effort, codemode, message count, context size and session totals · `/think`
+toggle the reasoning display · `/help` list commands.
 
-The history is saved after every run to `~/.local/share/mini/<hash of cwd>.json`; `-c` loads it again.
+A line starting with `!` runs the rest as a shell command, shows its output and
+adds it to the conversation, without calling the model.
+
+## Sessions and instruction files
+
+The history is saved after every run to `~/.local/share/mini/<hash of cwd>.json`;
+`-c` loads it again. When the context grows past `MINI_CONTEXT`, or on
+`/compact`, the history is replaced by a summary the work can continue from.
+
+The system prompt includes `~/.config/mini/AGENTS.md` and, from the git root down
+to the working directory, each directory's `AGENTS.md` (or `CLAUDE.md` when there
+is no `AGENTS.md`).

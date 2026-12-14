@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -221,6 +222,14 @@ func saveCut(s string, max int) string {
 	return s[:half] + fmt.Sprintf("\n…[%d bytes cut; full output in %s]…\n", len(s)-max, path) + s[len(s)-half:]
 }
 
+// interrupted closes text cut short by the user with the marker on its own line.
+func interrupted(text string) string {
+	if text == "" {
+		return "[interrupted by the user]"
+	}
+	return strings.TrimRight(text, "\n") + "\n[interrupted by the user]"
+}
+
 // runCall runs one tool call and returns its clipped result.
 func runCall(ctx context.Context, c call) string {
 	t := findTool(c.name)
@@ -235,9 +244,15 @@ func runCall(ctx context.Context, c call) string {
 		return "error: " + msg
 	}
 	if ctx.Err() != nil {
-		return "interrupted"
+		return "[interrupted by the user]"
 	}
 	res, err := t.fn(ctx, args)
+	if ctx.Err() != nil {
+		if strings.HasSuffix(strings.TrimRight(res, "\n"), "[interrupted by the user]") {
+			return saveCut(res, 30000)
+		}
+		return saveCut(interrupted(res), 30000)
+	}
 	if err != nil {
 		return "error: " + err.Error()
 	}
@@ -245,6 +260,22 @@ func runCall(ctx context.Context, c call) string {
 		return "(no output)"
 	}
 	return saveCut(res, 30000)
+}
+
+// toolMessages pairs every call with exactly one result message, in order.
+func toolMessages(calls []call, results []string) []map[string]any {
+	msgs := make([]map[string]any, len(calls))
+	for i, c := range calls {
+		res := ""
+		if i < len(results) {
+			res = results[i]
+		}
+		if res == "" {
+			res = "[interrupted by the user]"
+		}
+		msgs[i] = map[string]any{"role": "tool", "tool_call_id": c.id, "content": res}
+	}
+	return msgs
 }
 
 // readOnlyBatch reports whether every call is a read-only tool, safe to run concurrently.
@@ -269,28 +300,77 @@ func stepLimit() int {
 	return n
 }
 
+// contextLimit is the context size above which the history is compacted (MINI_CONTEXT).
+func contextLimit() int {
+	n, err := strconv.Atoi(setting("MINI_CONTEXT", "200000"))
+	if err != nil || n < 1 {
+		return 200000
+	}
+	return n
+}
+
+// sessionStats accumulates the usage of every run in one interactive session;
+// its last field is the newest context size.
+var sessionStats usage
+
+// add accumulates one usage; last is the newest context size, not a sum.
+func (u *usage) add(v usage) {
+	u.prompt += v.prompt
+	u.completion += v.completion
+	u.cached += v.cached
+	u.cost += v.cost
+	if v.last > 0 {
+		u.last = v.last
+	}
+}
+
+// summaryPrompt asks the model for a summary the work can continue from.
+const summaryPrompt = `Summarize this conversation so that the work can continue from the summary alone. Include: what the user asked for and decided; what was done (files changed, commands run and their results); what is still to do; and the facts needed to continue (paths, names, errors, open questions). Be complete and compact.`
+
+// compact replaces the history with a summary of it; on failure it is unchanged.
+func compact(ctx context.Context, history *[]map[string]any, cfg config) error {
+	if len(*history) == 0 {
+		return nil
+	}
+	msgs := append(append([]map[string]any{}, *history...), map[string]any{"role": "user", "content": summaryPrompt})
+	text, _, err := complete(ctx, cfg, msgs)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(text) == "" {
+		return errors.New("the model returned an empty summary")
+	}
+	n := len(*history)
+	*history = []map[string]any{{"role": "user", "content": "Summary of the conversation so far:\n" + text}}
+	sessionStats.last = 0 // the next request measures the new context
+	fmt.Fprintf(os.Stderr, "\x1b[2mcompacted %d messages\x1b[0m\n", n)
+	return nil
+}
+
 func run(ctx context.Context, history *[]map[string]any, cfg config) error {
 	var tot usage
 	steps := 0
 	start := time.Now()
 	defer func() {
 		uiUsage(tot, steps, time.Since(start))
+		sessionStats.add(tot)
 	}()
 	limit := stepLimit()
 	for step := 0; step < limit; step++ {
+		if ctx.Err() != nil {
+			return ctx.Err() // an interrupt already ended this run
+		}
 		uiWait("thinking")
 		text, reason, reasonField, calls, u, err := streamChat(ctx, cfg, *history, uiText, uiReason)
 		uiStepEnd(len(calls) == 0)
 		steps++
-		tot.prompt += u.prompt
-		tot.completion += u.completion
-		tot.cached += u.cached
-		tot.cost += u.cost
-		if u.last > 0 {
-			tot.last = u.last
-		}
+		tot.add(u)
 		if err != nil {
-			return err // nothing appended for a failed or cancelled stream
+			if ctx.Err() != nil {
+				// keep the partial answer, so the next request has no two user messages in a row
+				*history = append(*history, assistantMessage(interrupted(text), reason, reasonField, nil))
+			}
+			return err
 		}
 		*history = append(*history, assistantMessage(text, reason, reasonField, calls))
 		if len(calls) == 0 {
@@ -322,12 +402,8 @@ func run(ctx context.Context, history *[]map[string]any, cfg config) error {
 				uiResult(c, results[i])
 			}
 		}
-		for i, c := range calls {
-			*history = append(*history, map[string]any{
-				"role":         "tool",
-				"tool_call_id": c.id,
-				"content":      results[i],
-			})
+		for _, m := range toolMessages(calls, results) {
+			*history = append(*history, m)
 		}
 	}
 	return fmt.Errorf("step limit (%d) reached", limit)
