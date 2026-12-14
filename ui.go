@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -81,9 +82,38 @@ func uiResult(c call, res string) {
 // uiUsage prints the footer line of a run.
 func uiUsage(tot usage, steps int, d time.Duration) {
 	needNL()
-	fmt.Fprintf(os.Stderr, "\x1b[2m[%d in · %d out · $%.4f · %.1fs]\x1b[0m\n",
-		tot.prompt, tot.completion, tot.cost, d.Seconds())
+	fmt.Fprintln(os.Stderr, footerLine(tot, steps, d))
 	endedNL = true
+}
+
+// fmtCount formats a count for the footer: 999, 12.3k, 1.2M.
+func fmtCount(n int) string {
+	switch {
+	case n >= 1000000:
+		return fmt.Sprintf("%.1fM", float64(n)/1000000)
+	case n >= 1000:
+		return fmt.Sprintf("%.1fk", float64(n)/1000)
+	}
+	return strconv.Itoa(n)
+}
+
+// footerLine is the dim summary printed after a run.
+func footerLine(tot usage, steps int, d time.Duration) string {
+	word := "steps"
+	if steps == 1 {
+		word = "step"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "[%d %s · %s in", steps, word, fmtCount(tot.prompt))
+	if tot.cached > 0 {
+		fmt.Fprintf(&b, " (%s cached)", fmtCount(tot.cached))
+	}
+	fmt.Fprintf(&b, " · %s out", fmtCount(tot.completion))
+	if tot.cost > 0 {
+		fmt.Fprintf(&b, " · $%.4f", tot.cost)
+	}
+	fmt.Fprintf(&b, " · %.1fs]", d.Seconds())
+	return "\x1b[2m" + b.String() + "\x1b[0m"
 }
 
 // showCallLine prints the one-line tool call header on stderr.
