@@ -224,25 +224,27 @@ func saveCut(s string, max int) string {
 // runCall runs one tool call and returns its clipped result.
 func runCall(ctx context.Context, c call) string {
 	t := findTool(c.name)
-	args := map[string]any{}
-	var aerr error
-	if t != nil {
-		aerr = json.Unmarshal([]byte(c.arguments), &args)
-	}
-	switch {
-	case t == nil:
+	if t == nil {
 		return "error: unknown tool " + c.name
-	case aerr != nil:
-		return "error: invalid arguments: " + aerr.Error()
-	case ctx.Err() != nil:
-		return "interrupted"
-	default:
-		res, err := t.fn(ctx, args)
-		if err != nil {
-			return "error: " + err.Error()
-		}
-		return saveCut(res, 30000)
 	}
+	var args map[string]any
+	if err := json.Unmarshal([]byte(c.arguments), &args); err != nil {
+		return "error: arguments are not valid JSON: " + err.Error()
+	}
+	if msg := checkArgs(*t, args); msg != "" {
+		return "error: " + msg
+	}
+	if ctx.Err() != nil {
+		return "interrupted"
+	}
+	res, err := t.fn(ctx, args)
+	if err != nil {
+		return "error: " + err.Error()
+	}
+	if res == "" {
+		return "(no output)"
+	}
+	return saveCut(res, 30000)
 }
 
 // readOnlyBatch reports whether every call is a read-only tool, safe to run concurrently.

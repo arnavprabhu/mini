@@ -31,7 +31,7 @@ A setting comes from the environment first, then from `~/.config/mini/config`
 
 | tool | params (`*` required) | behaviour |
 |---|---|---|
-| `bash` | `cmd*`, `[timeout]` | run `bash -c cmd` in its own process group |
+| `bash` | `command*`, `[timeout]` | run `bash -c command` in its own process group |
 | `read` | `path*`, `[offset]`, `[limit]` | numbered lines of a file |
 | `write` | `path*`, `content*` | write a file, creating parent directories |
 | `edit` | `path*`, `old*`, `new*`, `[all]` | exact string replacement |

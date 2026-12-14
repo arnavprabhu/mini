@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"slices"
@@ -151,6 +152,28 @@ func TestSaveCut(t *testing.T) {
 	}
 	if data, err := os.ReadFile(path); err != nil || string(data) != long {
 		t.Errorf("saved file = %q, %v", data, err)
+	}
+}
+
+func TestRunCall(t *testing.T) {
+	ctx := context.Background()
+	if got := runCall(ctx, call{name: "nope", arguments: "{}"}); got != "error: unknown tool nope" {
+		t.Errorf("unknown tool: %q", got)
+	}
+	if got := runCall(ctx, call{name: "bash", arguments: "not json"}); !strings.HasPrefix(got, "error: arguments are not valid JSON: ") {
+		t.Errorf("bad JSON: %q", got)
+	}
+	if got := runCall(ctx, call{name: "bash", arguments: `{"cmd":"echo hi"}`}); !strings.HasPrefix(got, `error: unknown parameter "cmd"`) {
+		t.Errorf("unknown parameter: %q", got)
+	}
+	if got := runCall(ctx, call{name: "bash", arguments: `{"command":"echo hi"}`}); got != "hi\n" {
+		t.Errorf("bash: %q", got)
+	}
+	if got := runCall(ctx, call{name: "bash", arguments: `{"command":"true"}`}); got != "(no output)" {
+		t.Errorf("empty result: %q", got)
+	}
+	if got := runCall(ctx, call{name: "bash", arguments: `{"command":"true","timeout":"1"}`}); got != "(no output)" {
+		t.Errorf("timeout as digits: %q", got)
 	}
 }
 

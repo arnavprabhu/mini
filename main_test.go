@@ -335,15 +335,15 @@ func TestWrite(t *testing.T) {
 
 func TestBash(t *testing.T) {
 	ctx := context.Background()
-	if got, err := toolBash(ctx, map[string]any{"cmd": "echo hi"}); err != nil || got != "hi\n" {
+	if got, err := toolBash(ctx, map[string]any{"command": "echo hi"}); err != nil || got != "hi\n" {
 		t.Errorf("echo: %q %v", got, err)
 	}
-	got, err := toolBash(ctx, map[string]any{"cmd": "exit 3"})
+	got, err := toolBash(ctx, map[string]any{"command": "exit 3"})
 	if err != nil || !strings.HasSuffix(got, "\n[exit 3]") {
 		t.Errorf("exit 3: %q %v", got, err)
 	}
 	start := time.Now()
-	got, err = toolBash(ctx, map[string]any{"cmd": "sleep 5", "timeout": float64(1)})
+	got, err = toolBash(ctx, map[string]any{"command": "sleep 5", "timeout": float64(1)})
 	if err != nil || time.Since(start) > 3*time.Second || !strings.HasSuffix(got, "[timed out after 1s]") {
 		t.Errorf("timeout: %q %v (%s)", got, err, time.Since(start))
 	}

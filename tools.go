@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -36,8 +37,13 @@ func str(a map[string]any, k string) string {
 }
 
 func num(a map[string]any, k string, def int) int {
-	if f, ok := a[k].(float64); ok {
-		return int(f)
+	switch v := a[k].(type) {
+	case float64:
+		return int(v)
+	case string: // the model sometimes sends a number as a string of digits
+		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
 	}
 	return def
 }
@@ -87,7 +93,7 @@ func shell(ctx context.Context, script string, seconds int) (string, error) {
 }
 
 func toolBash(ctx context.Context, a map[string]any) (string, error) {
-	return shell(ctx, str(a, "cmd"), num(a, "timeout", 120))
+	return shell(ctx, str(a, "command"), num(a, "timeout", 120))
 }
 
 func toolCode(ctx context.Context, a map[string]any) (string, error) {
@@ -459,7 +465,7 @@ func toolFetch(ctx context.Context, a map[string]any) (string, error) {
 
 var tools = []tool{
 	{"bash", "Run a bash command and return its output", []param{
-		{"cmd", "string", "bash script to run", true},
+		{"command", "string", "bash script to run", true},
 		{"timeout", "integer", "timeout in seconds (default 120)", false},
 	}, toolBash},
 	{"read", "Read lines of a file", []param{
@@ -510,4 +516,80 @@ func findTool(name string) *tool {
 		}
 	}
 	return nil
+}
+
+// paramByName returns the parameter called name, or nil.
+func paramByName(t tool, name string) *param {
+	for i := range t.params {
+		if t.params[i].name == name {
+			return &t.params[i]
+		}
+	}
+	return nil
+}
+
+// paramList describes a tool's parameters: required names first, optional ones in brackets.
+func paramList(t tool) string {
+	var parts []string
+	for _, p := range t.params {
+		if p.req {
+			parts = append(parts, p.name)
+		}
+	}
+	for _, p := range t.params {
+		if !p.req {
+			parts = append(parts, "["+p.name+"]")
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+// checkArgs checks args against the parameters of t and returns an error text, or "".
+// A required string may be empty only for the content of write and the new text of
+// edit. An integer may arrive as a string of digits.
+func checkArgs(t tool, args map[string]any) string {
+	for name := range args {
+		if paramByName(t, name) == nil {
+			return fmt.Sprintf("unknown parameter %q for %s; parameters are: %s", name, t.name, paramList(t))
+		}
+	}
+	for _, p := range t.params {
+		v, ok := args[p.name]
+		if p.req && !ok {
+			return fmt.Sprintf("missing required parameter %q for %s; parameters are: %s", p.name, t.name, paramList(t))
+		}
+		if !ok {
+			continue
+		}
+		switch p.typ {
+		case "string":
+			s, isStr := v.(string)
+			if !isStr {
+				return fmt.Sprintf("parameter %q of %s must be a string", p.name, t.name)
+			}
+			mayBeEmpty := (t.name == "write" && p.name == "content") || (t.name == "edit" && p.name == "new")
+			if p.req && s == "" && !mayBeEmpty {
+				return fmt.Sprintf("missing required parameter %q for %s; parameters are: %s", p.name, t.name, paramList(t))
+			}
+		case "integer":
+			bad := false
+			switch n := v.(type) {
+			case float64:
+				bad = n != math.Trunc(n)
+			case string:
+				_, err := strconv.Atoi(n)
+				bad = err != nil
+			default:
+				bad = true
+			}
+			if bad {
+				return fmt.Sprintf("parameter %q of %s must be an integer", p.name, t.name)
+			}
+		case "boolean":
+			if _, isBool := v.(bool); !isBool {
+				return fmt.Sprintf("parameter %q of %s must be a boolean", p.name, t.name)
+			}
+		}
+	}
+	return ""
 }
