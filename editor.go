@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -46,6 +48,94 @@ func nextByte(keys <-chan byte) (byte, bool) {
 	case <-time.After(50 * time.Millisecond):
 		return 0, false
 	}
+}
+
+// histMax is how many submitted lines the history file keeps.
+const histMax = 1000
+
+// histPath is the input history file.
+func histPath() string {
+	return filepath.Join(os.Getenv("HOME"), ".local", "share", "mini", "history")
+}
+
+// histEscape stores one entry on one line: backslash as \\ and newline as \n.
+func histEscape(line string) string {
+	var b strings.Builder
+	for _, r := range line {
+		switch r {
+		case '\\':
+			b.WriteString(`\\`)
+		case '\n':
+			b.WriteString(`\n`)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// histUnescape reverses histEscape.
+func histUnescape(line string) string {
+	var b strings.Builder
+	for i := 0; i < len(line); i++ {
+		if line[i] == '\\' && i+1 < len(line) {
+			switch line[i+1] {
+			case 'n':
+				b.WriteByte('\n')
+				i++
+				continue
+			case '\\':
+				b.WriteByte('\\')
+				i++
+				continue
+			}
+		}
+		b.WriteByte(line[i])
+	}
+	return b.String()
+}
+
+// histLoad reads the input history, oldest entry first.
+func histLoad() []string {
+	data, err := os.ReadFile(histPath())
+	if err != nil {
+		return nil
+	}
+	var lines []string
+	for _, line := range strings.Split(string(data), "\n") {
+		if line == "" {
+			continue
+		}
+		lines = append(lines, histUnescape(line))
+	}
+	if len(lines) > histMax {
+		lines = lines[len(lines)-histMax:]
+	}
+	return lines
+}
+
+// histAppend adds one submitted line, keeping the last histMax entries.
+// Consecutive duplicates are stored once. Errors are ignored: the history
+// is a convenience, not something that may stop the session.
+func histAppend(line string) {
+	lines := histLoad()
+	if n := len(lines); n > 0 && lines[n-1] == line {
+		return
+	}
+	lines = append(lines, line)
+	if len(lines) > histMax {
+		lines = lines[len(lines)-histMax:]
+	}
+	path := histPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return
+	}
+	var b strings.Builder
+	for _, l := range lines {
+		b.WriteString(histEscape(l))
+		b.WriteByte('\n')
+	}
+	os.WriteFile(path, []byte(b.String()), 0o644)
 }
 
 // readLine is the interactive line editor. It returns the submitted line;

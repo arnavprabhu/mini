@@ -150,7 +150,7 @@ func interactive(cfg config, history []map[string]any) {
 	}
 	keys := make(chan byte, 4096)
 	go feedKeys(keys)
-	var input []string
+	input := histLoad()
 	for {
 		line, ok := readLine(keys, os.Stdout, "› ", "", input, termWidth())
 		endedNL = true
@@ -161,6 +161,7 @@ func interactive(cfg config, history []map[string]any) {
 			continue
 		}
 		input = append(input, line)
+		histAppend(line)
 		if strings.HasPrefix(line, "/") {
 			if !slashCommand(line, &cfg, &history) {
 				return
