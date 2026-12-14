@@ -440,13 +440,17 @@ func readLine(keys <-chan byte, out io.Writer, prompt, initial string, history [
 	hidx := len(history)
 	prevRow := 0
 	menuClosed := false
+	fromHist := false
 	menuText := ""
 	var menuCands []pickItem
 	menuSel, menuTop, menuRows := 0, 0, 0
 	menuActive := func() bool {
-		return slashMenu != nil && !menuClosed && edSlashWord(buf)
+		return slashMenu != nil && !menuClosed && !fromHist && edSlashWord(buf)
 	}
 	redraw := func() {
+		if len(buf) == 0 {
+			menuClosed = false // an empty line starts over after Esc
+		}
 		var b strings.Builder
 		if prevRow > 0 {
 			fmt.Fprintf(&b, "\x1b[%dA", prevRow)
@@ -523,9 +527,11 @@ func readLine(keys <-chan byte, out io.Writer, prompt, initial string, history [
 				from := edPrev(buf, pos)
 				buf = append(buf[:from], buf[pos:]...)
 				pos = from
+				fromHist = false
 			}
 		case b == 0x15 || (b == 0x03 && len(buf) > 0): // Ctrl-U, or Ctrl-C on a non-empty line
 			buf, pos = buf[:0], 0
+			fromHist = false
 		case b == 0x03 || (b == 0x04 && len(buf) == 0): // Ctrl-C or Ctrl-D on an empty line: quit
 			clearMenu()
 			return "", false
@@ -537,8 +543,11 @@ func readLine(keys <-chan byte, out io.Writer, prompt, initial string, history [
 			for i > 0 && buf[i-1] != ' ' {
 				i--
 			}
-			buf = append(buf[:i], buf[pos:]...)
-			pos = i
+			if i != pos {
+				buf = append(buf[:i], buf[pos:]...)
+				pos = i
+				fromHist = false
+			}
 		case b == '\t': // Tab: complete the word under the cursor
 			if menuActive() && len(menuCands) > 0 {
 				buf = []rune(menuCands[menuSel].label + " ")
@@ -560,8 +569,13 @@ func readLine(keys <-chan byte, out io.Writer, prompt, initial string, history [
 					prevRow = 0
 				}
 			}
+			fromHist = false
 		case b == 0x0b: // Ctrl-K: delete to the end of the line
-			buf = edKillLine(buf, pos)
+			nb := edKillLine(buf, pos)
+			if len(nb) != len(buf) {
+				buf = nb
+				fromHist = false
+			}
 		case b == 0x0c: // Ctrl-L: clear the screen, then redraw the prompt
 			fmt.Fprint(out, "\x1b[H\x1b[2J")
 			prevRow = 0
@@ -582,6 +596,7 @@ func readLine(keys <-chan byte, out io.Writer, prompt, initial string, history [
 			case '\r', '\n': // Alt+Enter: insert a newline
 				buf = append(buf[:pos], append([]rune{'\n'}, buf[pos:]...)...)
 				pos++
+				fromHist = false
 			case 'b': // Alt-B: word left
 				pos = edWordLeft(buf, pos)
 			case 'f': // Alt-F: word right
@@ -619,6 +634,7 @@ func readLine(keys <-chan byte, out io.Writer, prompt, initial string, history [
 						hidx--
 						buf = []rune(history[hidx])
 						pos = len(buf)
+						fromHist = true
 					}
 				case "B": // down: menu selection, the next line, then the history from the last line
 					if menuActive() {
@@ -636,6 +652,7 @@ func readLine(keys <-chan byte, out io.Writer, prompt, initial string, history [
 							buf = []rune(history[hidx])
 						}
 						pos = len(buf)
+						fromHist = true
 					}
 				case "H":
 					pos = 0
@@ -645,6 +662,7 @@ func readLine(keys <-chan byte, out io.Writer, prompt, initial string, history [
 					if pos < len(buf) {
 						to := edNext(buf, pos)
 						buf = append(buf[:pos], buf[to:]...)
+						fromHist = false
 					}
 				case "200~": // bracketed paste: blocking reads, no timeout
 					var paste []byte
@@ -665,6 +683,7 @@ func readLine(keys <-chan byte, out io.Writer, prompt, initial string, history [
 					if pr := []rune(text); len(pr) > 0 {
 						buf = append(buf[:pos], append(pr, buf[pos:]...)...)
 						pos += len(pr)
+						fromHist = false
 					}
 				}
 			}
@@ -683,6 +702,7 @@ func readLine(keys <-chan byte, out io.Writer, prompt, initial string, history [
 			r, _ := utf8.DecodeRune(seq)
 			buf = append(buf[:pos], append([]rune{r}, buf[pos:]...)...)
 			pos++
+			fromHist = false
 		}
 		redraw()
 	}

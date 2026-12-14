@@ -564,6 +564,108 @@ func TestReadLineSlashMenuNil(t *testing.T) {
 	}
 }
 
+func TestReadLineHistoryWithSlashMenu(t *testing.T) {
+	edTestSetMenu(t, []pickItem{
+		{"/model", "Select a model"},
+		{"/models", "List models"},
+		{"/thinking", "Set thinking level"},
+	})
+	hist := []string{"hello", "/model", "/thinking high", "world"}
+	up := "\x1b[A"
+
+	// Walking up through the history must not stop on a recalled command.
+	var out bytes.Buffer
+	line, ok := readLine(feedBytes(strings.Repeat(up, 4)+"\r"), &out, "› ", "", hist, 80)
+	if !ok || line != "hello" {
+		t.Fatalf("four ups: got (%q, %v), want (hello, true)", line, ok)
+	}
+
+	// Up twice and down twice returns to the empty line.
+	out.Reset()
+	line, ok = readLine(feedBytes(up+up+"\x1b[B\x1b[B\r"), &out, "› ", "", hist, 80)
+	if !ok || line != "" {
+		t.Errorf("up twice, down twice: got (%q, %v), want (empty, true)", line, ok)
+	}
+
+	// Down also keeps walking the history out of a recalled command.
+	out.Reset()
+	line, ok = readLine(feedBytes(strings.Repeat(up, 3)+"\x1b[B\r"), &out, "› ", "", hist, 80)
+	if !ok || line != "/thinking high" {
+		t.Errorf("down from recalled /model: got (%q, %v), want (/thinking high, true)", line, ok)
+	}
+
+	// Enter on a recalled command returns exactly the recalled text, with no menu.
+	out.Reset()
+	line, ok = readLine(feedBytes(strings.Repeat(up, 3)+"\r"), &out, "› ", "", hist, 80)
+	if !ok || line != "/model" {
+		t.Errorf("enter on recalled /model: got (%q, %v), want (/model, true)", line, ok)
+	}
+	if strings.Contains(out.String(), "Select a model") || strings.Contains(out.String(), "List models") {
+		t.Errorf("menu opened for a recalled command: %q", out.String())
+	}
+
+	// Typing one character after a recall clears the history mark and opens the menu.
+	out.Reset()
+	line, ok = readLine(feedBytes(strings.Repeat(up, 3)+"s\r"), &out, "› ", "", hist, 80)
+	if !ok || line != "/models" {
+		t.Errorf("edit recalled /model: got (%q, %v), want (/models, true)", line, ok)
+	}
+	if !strings.Contains(out.String(), dim("List models")) {
+		t.Errorf("menu did not open after editing a recalled command: %q", out.String())
+	}
+
+	// Backspace on a recalled command clears the mark too.
+	out.Reset()
+	line, ok = readLine(feedBytes(up+"\x7f\r"), &out, "› ", "", []string{"/modelsx"}, 80)
+	if !ok || line != "/models" {
+		t.Errorf("backspace after recall: got (%q, %v), want (/models, true)", line, ok)
+	}
+	if !strings.Contains(out.String(), dim("List models")) {
+		t.Errorf("menu did not open after Backspace on a recalled command: %q", out.String())
+	}
+
+	// Tab completion also clears the history mark.
+	out.Reset()
+	line, ok = readLine(feedBytes(up+"\t\r"), &out, "› ", "", []string{"/mod"}, 80)
+	if !ok || line != "/model" {
+		t.Errorf("tab after recall: got (%q, %v), want (/model, true)", line, ok)
+	}
+	if !strings.Contains(out.String(), dim("Select a model")) {
+		t.Errorf("menu did not open after Tab completion: %q", out.String())
+	}
+
+	// Esc closes the menu; clearing to an empty line lets a fresh / open it again.
+	edTestSetMenu(t, []pickItem{
+		{"/model", "Select a model"},
+		{"/models", "List models"},
+	})
+	out.Reset()
+	line, ok = readLine(edTestDelayed("/", "\x1b", "\x15/", "\r"), &out, "› ", "", nil, 80)
+	if !ok || line != "/model" {
+		t.Fatalf("esc then new slash: got (%q, %v), want (/model, true)", line, ok)
+	}
+	if n := strings.Count(out.String(), "Select a model"); n != 2 {
+		t.Errorf("menu opened %d times, want 2 (before Esc and after Ctrl-U /): %q", n, out.String())
+	}
+}
+
+func TestReadLineSlashPasteAndUnknown(t *testing.T) {
+	edTestSetMenu(t, []pickItem{
+		{"/model", "Select a model"},
+		{"/thinking", "Set thinking level"},
+	})
+	var out bytes.Buffer
+	line, ok := readLine(feedBytes("\x1b[200~/usr/local/bin\x1b[201~\r"), &out, "› ", "", nil, 80)
+	if !ok || line != "/usr/local/bin" {
+		t.Errorf("pasted path: got (%q, %v), want (/usr/local/bin, true)", line, ok)
+	}
+	out.Reset()
+	line, ok = readLine(feedBytes("/zzz\r"), &out, "› ", "", nil, 80)
+	if !ok || line != "/zzz" {
+		t.Errorf("unknown command: got (%q, %v), want (/zzz, true)", line, ok)
+	}
+}
+
 func TestEdCompleteArgs(t *testing.T) {
 	edTestSetArgs(t, func(cmd string) []string {
 		switch cmd {

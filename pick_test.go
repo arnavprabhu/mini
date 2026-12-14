@@ -407,6 +407,63 @@ func TestReadSecretShowsBullets(t *testing.T) {
 	}
 }
 
+func TestReadSecretLongKeys(t *testing.T) {
+	secret := strings.Repeat("k", 200)
+	var out bytes.Buffer
+	got, ok := readSecret(feedBytes("\x1b[200~"+secret+"\r\n\x1b[201~"), &out, "Key: ")
+	if !ok || got != secret {
+		t.Fatalf("long paste: got len %d ok %v, want 200 true", len(got), ok)
+	}
+	s := out.String()
+	if n := strings.Count(s, "•"); n != 16 {
+		t.Errorf("long paste printed %d bullets, want 16", n)
+	}
+	if strings.Contains(s, secret) {
+		t.Error("output contains the secret")
+	}
+
+	// Typing past sixteen characters keeps storing without printing more.
+	long := strings.Repeat("abcdefghij", 2)
+	out.Reset()
+	got, ok = readSecret(feedBytes(long+"\r"), &out, "Key: ")
+	if !ok || got != long {
+		t.Fatalf("20 characters: got (%q, %v), want (20 chars, true)", got, ok)
+	}
+	if n := strings.Count(out.String(), "•"); n != 16 {
+		t.Errorf("20 characters printed %d bullets, want 16", n)
+	}
+	if strings.Contains(out.String(), long) {
+		t.Error("output contains the secret")
+	}
+
+	// Backspacing from twenty down to ten leaves ten visible bullets.
+	out.Reset()
+	got, ok = readSecret(feedBytes(long+strings.Repeat("\x7f", 10)+"\r"), &out, "Key: ")
+	if !ok || got != long[:10] {
+		t.Fatalf("backspace: got (%q, %v), want (%q, true)", got, ok, long[:10])
+	}
+	s = out.String()
+	if visible := strings.Count(s, "•") - strings.Count(s, "\b \b"); visible != 10 {
+		t.Errorf("visible bullets = %d, want 10: %q", visible, s)
+	}
+	if !strings.Contains(s, "\b \b") {
+		t.Error("backspace did not erase a bullet")
+	}
+	if strings.Contains(s, long) || strings.Contains(s, long[:10]) {
+		t.Error("output contains the secret")
+	}
+
+	// Ctrl-U after a long key clears the single bullet row.
+	out.Reset()
+	got, ok = readSecret(feedBytes(secret+"\x15ok\r"), &out, "Key: ")
+	if !ok || got != "ok" {
+		t.Errorf("ctrl-u after long key: got (%q, %v), want (ok, true)", got, ok)
+	}
+	if strings.Contains(out.String(), secret) {
+		t.Error("output contains the secret")
+	}
+}
+
 func TestReadSecretClosedInput(t *testing.T) {
 	keys := make(chan byte)
 	close(keys)

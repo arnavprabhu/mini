@@ -338,10 +338,15 @@ func pickOne(keys <-chan byte, out io.Writer, title string, items []pickItem, cu
 	}
 }
 
+// pickSecretMax is how many bullets readSecret shows at once, so a long key
+// never wraps onto a second terminal row.
+const pickSecretMax = 16
+
 // readSecret reads one line without showing it. false when the user cancelled.
 func readSecret(keys <-chan byte, out io.Writer, prompt string) (string, bool) {
 	fmt.Fprint(out, prompt)
 	var buf []rune
+	shown := 0
 	finish := func(ok bool) (string, bool) {
 		fmt.Fprint(out, "\n")
 		if !ok {
@@ -349,9 +354,19 @@ func readSecret(keys <-chan byte, out io.Writer, prompt string) (string, bool) {
 		}
 		return strings.TrimSpace(string(buf)), true
 	}
+	wantBullets := func() int {
+		if len(buf) > pickSecretMax {
+			return pickSecretMax
+		}
+		return len(buf)
+	}
 	add := func(rs []rune) {
 		buf = append(buf, rs...)
-		fmt.Fprint(out, strings.Repeat("•", len(rs)))
+		want := wantBullets()
+		if want > shown {
+			fmt.Fprint(out, strings.Repeat("•", want-shown))
+			shown = want
+		}
 	}
 	for {
 		b, ok := <-keys
@@ -363,14 +378,16 @@ func readSecret(keys <-chan byte, out io.Writer, prompt string) (string, bool) {
 			return finish(true)
 		case b == 0x7f || b == 0x08: // Backspace
 			if len(buf) > 0 {
-				from := edPrev(buf, len(buf))
-				for i := 0; i < len(buf)-from; i++ {
+				buf = buf[:edPrev(buf, len(buf))]
+				want := wantBullets()
+				for shown > want {
 					fmt.Fprint(out, "\b \b")
+					shown--
 				}
-				buf = buf[:from]
 			}
 		case b == 0x15: // Ctrl-U: clear
 			buf = buf[:0]
+			shown = 0
 			fmt.Fprint(out, "\r"+prompt+"\x1b[K")
 		case b == 0x03 || b == 0x04: // Ctrl-C, Ctrl-D: cancel
 			return finish(false)
