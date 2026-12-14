@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -843,12 +844,10 @@ func layout(buf []rune, pos, width int) (curRow, curCol, endRow, endCol int) {
 
 // nextByte waits up to 50 ms for the next byte from keys.
 func nextByte(keys <-chan byte) (byte, bool) {
-	timer := time.NewTimer(50 * time.Millisecond)
-	defer timer.Stop()
 	select {
 	case b := <-keys:
 		return b, true
-	case <-timer.C:
+	case <-time.After(50 * time.Millisecond):
 		return 0, false
 	}
 }
@@ -884,16 +883,12 @@ func readLine(keys <-chan byte, out io.Writer, prompt string, history []string, 
 		switch {
 		case b == '\r' || b == '\n':
 			curRow, _, endRow, endCol := layout(buf, pos, width)
-			if endCol == 0 && len(buf) > 0 && buf[len(buf)-1] != '\n' {
-				fmt.Fprint(out, "\n") // force the pending wrap; cursor is now at the end
-			} else {
-				if endRow > curRow {
-					fmt.Fprintf(out, "\x1b[%dA", endRow-curRow)
-				}
-				fmt.Fprint(out, "\r")
-				if endCol > 0 {
-					fmt.Fprintf(out, "\x1b[%dC", endCol)
-				}
+			if endRow > curRow {
+				fmt.Fprintf(out, "\x1b[%dA", endRow-curRow)
+			}
+			fmt.Fprint(out, "\r")
+			if endCol > 0 {
+				fmt.Fprintf(out, "\x1b[%dC", endCol)
 			}
 			fmt.Fprint(out, "\n")
 			return string(buf), true
@@ -902,8 +897,10 @@ func readLine(keys <-chan byte, out io.Writer, prompt string, history []string, 
 				buf = append(buf[:pos-1], buf[pos:]...)
 				pos--
 			}
-		case b == 0x15: // Ctrl-U: clear the line
+		case b == 0x15 || (b == 0x03 && len(buf) > 0): // Ctrl-U, or Ctrl-C on a non-empty line
 			buf, pos = buf[:0], 0
+		case b == 0x03 || (b == 0x04 && len(buf) == 0): // Ctrl-C or Ctrl-D on an empty line: quit
+			return "", false
 		case b == 0x17: // Ctrl-W: delete the word before the cursor
 			i := pos
 			for i > 0 && buf[i-1] == ' ' {
@@ -914,15 +911,6 @@ func readLine(keys <-chan byte, out io.Writer, prompt string, history []string, 
 			}
 			buf = append(buf[:i], buf[pos:]...)
 			pos = i
-		case b == 0x03: // Ctrl-C
-			if len(buf) == 0 {
-				return "", false
-			}
-			buf, pos = buf[:0], 0
-		case b == 0x04: // Ctrl-D
-			if len(buf) == 0 {
-				return "", false
-			}
 		case b == 0x1b:
 			b2, ok := nextByte(keys)
 			if !ok {
@@ -1018,6 +1006,202 @@ func readLine(keys <-chan byte, out io.Writer, prompt string, history []string, 
 	}
 }
 
+// savedStty holds the terminal state printed by "stty -g", for restore().
+var savedStty string
+
+// sttyOut runs stty with the arguments, attached to the real stdin.
+func sttyOut(args ...string) (string, error) {
+	cmd := exec.Command("stty", args...)
+	cmd.Stdin = os.Stdin
+	out, err := cmd.Output()
+	return strings.TrimSpace(string(out)), err
+}
+
+// terminalSetup saves the terminal state, switches to raw-ish input and enables bracketed paste.
+func terminalSetup() error {
+	saved, err := sttyOut("-g")
+	if err != nil {
+		return err
+	}
+	savedStty = saved
+	if _, err := sttyOut("-icanon", "-echo", "-isig"); err != nil {
+		return err
+	}
+	fmt.Print("\x1b[?2004h")
+	return nil
+}
+
+// restore puts the terminal back the way terminalSetup found it. Call before every exit.
+func restore() {
+	fmt.Print("\x1b[?2004l")
+	if savedStty != "" {
+		cmd := exec.Command("stty", savedStty)
+		cmd.Stdin = os.Stdin
+		cmd.Run()
+	}
+}
+
+// termWidth is the current terminal width in columns, 80 when unknown.
+func termWidth() int {
+	out, err := sttyOut("size")
+	if err != nil {
+		return 80
+	}
+	if f := strings.Fields(out); len(f) == 2 {
+		if w, err := strconv.Atoi(f[1]); err == nil && w > 4 {
+			return w
+		}
+	}
+	return 80
+}
+
+// feedKeys sends every stdin byte to keys until stdin fails.
+func feedKeys(keys chan<- byte) {
+	b := make([]byte, 1)
+	for {
+		n, err := os.Stdin.Read(b)
+		if n > 0 {
+			keys <- b[0]
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+// watchCancel drops keys while a run is in flight; Ctrl-C or a lone Esc cancels it.
+func watchCancel(keys <-chan byte, cancel context.CancelFunc, done <-chan struct{}) {
+	for {
+		select {
+		case <-done:
+			return
+		case b := <-keys:
+			if b == 0x03 {
+				cancel()
+				return
+			}
+			if b != 0x1b {
+				continue // drop
+			}
+			b2, ok := nextByte(keys)
+			if !ok {
+				cancel() // lone Esc
+				return
+			}
+			if b2 == '[' {
+				for {
+					c, ok := nextByte(keys)
+					if !ok || (c >= 0x40 && c <= 0x7e) {
+						break
+					}
+				}
+			}
+		}
+	}
+}
+
+// slashCommand runs one /command; it returns false when the session should quit.
+func slashCommand(line string, cfg *config, history *[]map[string]any) bool {
+	f := strings.Fields(line)
+	switch f[0] {
+	case "/exit", "/quit":
+		return false
+	case "/clear":
+		*history = nil
+		cfg.session = fmt.Sprintf("%016x", rand.Int63())
+	case "/code":
+		codeMode = !codeMode
+		state := "off"
+		if codeMode {
+			state = "on"
+		}
+		fmt.Fprintf(os.Stderr, "codemode %s\n", state)
+	case "/model":
+		if len(f) > 1 {
+			cfg.model = f[1]
+		}
+		fmt.Fprintf(os.Stderr, "model: %s\n", cfg.model)
+	case "/help":
+		fmt.Fprint(os.Stderr, "commands: /exit /quit /clear /code /model [id] /help\n")
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command %s (try /help)\n", f[0])
+	}
+	return true
+}
+
+// interactive is the terminal session loop.
+func interactive(cfg config, history []map[string]any) {
+	keys := make(chan byte, 4096)
+	go feedKeys(keys)
+	var input []string
+	for {
+		line, ok := readLine(keys, os.Stdout, "› ", input, termWidth())
+		endedNL = true
+		if !ok {
+			return
+		}
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		input = append(input, line)
+		if strings.HasPrefix(line, "/") {
+			if !slashCommand(line, &cfg, &history) {
+				return
+			}
+			continue
+		}
+		mark := len(history)
+		history = append(history, map[string]any{"role": "user", "content": line})
+		xctx, cancel := context.WithCancel(context.Background())
+		cdone := make(chan struct{})
+		go watchCancel(keys, cancel, cdone)
+		err := run(xctx, &history, cfg)
+		close(cdone)
+		cancelled := xctx.Err() != nil
+		cancel()
+		if err != nil {
+			history = history[:mark] // keep the history valid for the next request
+			needNL()
+			if cancelled {
+				fmt.Fprintln(os.Stderr, "interrupted")
+			} else {
+				fmt.Fprintf(os.Stderr, "\x1b[31merror: %v\x1b[0m\n", err)
+			}
+			continue
+		}
+		saveSession(history)
+	}
+}
+
+// sessionPath is the history file for this directory: ~/.local/share/mini/<hash>.json.
+func sessionPath() string {
+	cwd, _ := os.Getwd()
+	sum := sha256.Sum256([]byte(cwd))
+	return filepath.Join(os.Getenv("HOME"), ".local", "share", "mini", fmt.Sprintf("%x", sum)[:12]+".json")
+}
+
+// saveSession writes the history as JSON for "-c" to load later.
+func saveSession(history []map[string]any) {
+	b, err := json.Marshal(history)
+	if err != nil {
+		return
+	}
+	p := sessionPath()
+	os.MkdirAll(filepath.Dir(p), 0755)
+	os.WriteFile(p, b, 0644)
+}
+
+// loadSession reads the saved history of this directory; empty when there is none.
+func loadSession() []map[string]any {
+	var history []map[string]any
+	b, err := os.ReadFile(sessionPath())
+	if err != nil {
+		return nil
+	}
+	json.Unmarshal(b, &history)
+	return history
+}
+
 func main() {
 	if len(os.Args) > 1 {
 		if t := findTool(os.Args[1]); t != nil {
@@ -1033,8 +1217,13 @@ func main() {
 	prompt := flag.String("p", "", "one-shot prompt")
 	model := flag.String("m", "", "model id")
 	code := flag.Bool("code", false, "codemode on")
+	cont := flag.Bool("c", false, "continue the last session of this directory")
 	flag.Parse()
 	codeMode = *code || os.Getenv("MINI_CODE") == "1"
+	var history []map[string]any
+	if *cont {
+		history = loadSession()
+	}
 	cfg, err := loadConfig()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
@@ -1048,14 +1237,27 @@ func main() {
 		*prompt = string(b)
 	}
 	if *prompt == "" {
-		fmt.Fprintln(os.Stderr, "interactive mode not implemented yet")
-		os.Exit(2)
+		if err := terminalSetup(); err != nil {
+			fmt.Fprintln(os.Stderr, "error: stdin is not a terminal")
+			os.Exit(1)
+		}
+		sigs := make(chan os.Signal, 1)
+		signal.Notify(sigs, syscall.SIGTERM, syscall.SIGHUP)
+		go func() {
+			<-sigs
+			restore()
+			os.Exit(1)
+		}()
+		interactive(cfg, history)
+		restore()
+		return
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	history := []map[string]any{{"role": "user", "content": *prompt}}
+	history = append(history, map[string]any{"role": "user", "content": *prompt})
 	if err := run(ctx, &history, cfg); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
+	saveSession(history)
 }
