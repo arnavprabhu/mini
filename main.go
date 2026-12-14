@@ -8,13 +8,16 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"html"
 	"io"
 	"math/rand"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -197,6 +200,110 @@ func toolEdit(ctx context.Context, a map[string]any) (string, error) {
 	return fmt.Sprintf("edited %s (%d replacement(s))", path, n), nil
 }
 
+var (
+	htmlDropRe   = regexp.MustCompile(`(?is)<script.*?</script>|<style.*?</style>|<head.*?</head>|<noscript.*?</noscript>|<svg.*?</svg>|<!--.*?-->`)
+	htmlBlockRe  = regexp.MustCompile(`(?i)</?(?:p|div|br|li|tr|h[1-6]|pre|table|ul|ol|section|article)(?:\s[^>]*)?/?>`)
+	htmlTagRe    = regexp.MustCompile(`(?s)<[^>]+>`)
+	htmlSpaceRe  = regexp.MustCompile(`[ \t]+`)
+	htmlNLOverRe = regexp.MustCompile(`\n{3,}`)
+	searchRe     = regexp.MustCompile(`(?s)class="result__a"[^>]*href="([^"]*)"[^>]*>(.*?)</a>.*?class="result__snippet"[^>]*>(.*?)</a>`)
+)
+
+// html2text converts an HTML page to readable plain text.
+func html2text(s string) string {
+	s = htmlDropRe.ReplaceAllString(s, "")
+	s = htmlBlockRe.ReplaceAllString(s, "\n")
+	s = htmlTagRe.ReplaceAllString(s, "")
+	s = html.UnescapeString(s)
+	s = htmlSpaceRe.ReplaceAllString(s, " ")
+	lines := strings.Split(s, "\n")
+	for i := range lines {
+		lines[i] = strings.TrimSpace(lines[i])
+	}
+	s = htmlNLOverRe.ReplaceAllString(strings.Join(lines, "\n"), "\n\n")
+	return strings.TrimSpace(s)
+}
+
+// searchURL turns a duckduckgo redirect href into the real URL.
+func searchURL(href string) string {
+	u := html.UnescapeString(href)
+	if !strings.Contains(u, "uddg=") {
+		return u
+	}
+	if p, err := url.Parse("https:" + u); err == nil {
+		return p.Query().Get("uddg")
+	}
+	return u
+}
+
+func plainText(s string) string {
+	return strings.TrimSpace(html.UnescapeString(htmlTagRe.ReplaceAllString(s, "")))
+}
+
+// parseSearch formats the results of a duckduckgo HTML search page.
+func parseSearch(htmlText string) string {
+	m := searchRe.FindAllStringSubmatch(htmlText, 8)
+	var b strings.Builder
+	for i, g := range m {
+		fmt.Fprintf(&b, "%d. %s\n   %s\n   %s\n", i+1, plainText(g[2]), searchURL(g[1]), plainText(g[3]))
+	}
+	return b.String()
+}
+
+// httpGet fetches u with a timeout and a byte limit, prefixing https:// when u has no scheme.
+func httpGet(ctx context.Context, u string, timeout time.Duration, limit int64) (int, string, string, error) {
+	if !strings.Contains(u, "://") {
+		u = "https://" + u
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	r, err := http.NewRequestWithContext(ctx, "GET", u, nil)
+	if err != nil {
+		return 0, "", "", err
+	}
+	r.Header.Set("User-Agent", "mini/0.1")
+	resp, err := apiClient.Do(r)
+	if err != nil {
+		return 0, "", "", err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+	if err != nil {
+		return resp.StatusCode, "", "", err
+	}
+	return resp.StatusCode, resp.Header.Get("Content-Type"), string(b), nil
+}
+
+func toolSearch(ctx context.Context, a map[string]any) (string, error) {
+	u := "https://html.duckduckgo.com/html/?q=" + url.QueryEscape(str(a, "query"))
+	status, _, body, err := httpGet(ctx, u, 20*time.Second, 1<<20)
+	if err != nil {
+		return "", err
+	}
+	res := ""
+	if status >= 200 && status < 400 {
+		res = parseSearch(body)
+	}
+	if res == "" {
+		return fmt.Sprintf("no results (HTTP %d)", status), nil
+	}
+	return res, nil
+}
+
+func toolFetch(ctx context.Context, a map[string]any) (string, error) {
+	status, ctype, body, err := httpGet(ctx, str(a, "url"), 30*time.Second, 2<<20)
+	if err != nil {
+		return "", err
+	}
+	if status >= 400 {
+		return "", fmt.Errorf("HTTP %d", status)
+	}
+	if strings.Contains(ctype, "html") {
+		return html2text(body), nil
+	}
+	return body, nil
+}
+
 var tools = []tool{
 	{
 		name: "bash",
@@ -236,6 +343,22 @@ var tools = []tool{
 			{name: "all", typ: "boolean", desc: "replace every occurrence"},
 		},
 		fn: toolEdit,
+	},
+	{
+		name: "search",
+		desc: "Search the web",
+		params: []param{
+			{name: "query", typ: "string", desc: "search query", req: true},
+		},
+		fn: toolSearch,
+	},
+	{
+		name: "fetch",
+		desc: "Fetch a URL as readable text",
+		params: []param{
+			{name: "url", typ: "string", desc: "url to fetch", req: true},
+		},
+		fn: toolFetch,
 	},
 }
 

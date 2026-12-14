@@ -21,6 +21,32 @@ data: {"choices":[],"usage":{"prompt_tokens":315,"completion_tokens":92}}
 data: [DONE]
 `
 
+const sampleSearch = `<h2 class="result__title">
+  <a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fpkg.go.dev%2Fbufio&amp;rut=112884ca">bufio package - bufio - Go Packages</a>
+</h2>
+<div class="result__extras"> ... </div>
+<a class="result__snippet" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fpkg.go.dev%2Fbufio&amp;rut=112884ca">If <b>max</b> &lt;= cap (buf), <b>Scanner</b>.Scan will use this buffer only.</a>
+`
+
+func TestParseSearch(t *testing.T) {
+	want := "1. bufio package - bufio - Go Packages\n   https://pkg.go.dev/bufio\n   If max <= cap (buf), Scanner.Scan will use this buffer only.\n"
+	if got := parseSearch(sampleSearch); got != want {
+		t.Errorf("got %q want %q", got, want)
+	}
+	if got := parseSearch("<html>nothing here</html>"); got != "" {
+		t.Errorf("no results: %q", got)
+	}
+}
+
+const sampleHTML = `<html><head><title>T</title><style>b{}</style></head><body><script>var x=1;</script><div>Hello <b>world</b></div><p>A &amp; B<br>next</p><ul><li>one</li><li>two</li></ul><!--c--></body></html>`
+
+func TestHtml2text(t *testing.T) {
+	want := "Hello world\n\nA & B\nnext\n\none\n\ntwo"
+	if got := html2text(sampleHTML); got != want {
+		t.Errorf("got %q want %q", got, want)
+	}
+}
+
 func TestParseStream(t *testing.T) {
 	var text, reason string
 	_, calls, u, err := parseStream(strings.NewReader(sampleStream), func(s string) { text += s }, func(s string) { reason += s })
