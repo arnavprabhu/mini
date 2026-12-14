@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math/rand"
@@ -74,33 +75,104 @@ func feedKeys(keys chan byte) {
 	}
 }
 
-// watchCancel drops keys while a run is in flight; Ctrl-C or a lone Esc cancels it.
-func watchCancel(keys <-chan byte, cancel context.CancelFunc, done <-chan struct{}) {
+// keyText turns the raw key bytes typed during a run into the initial text of
+// the next prompt. Escape sequences, control bytes and Enter are dropped; a
+// bracketed paste keeps its text and newlines. cancelled reports Ctrl-C or a
+// lone Esc, which still interrupt the run.
+func keyText(raw []byte) (text string, cancelled bool) {
+	var b strings.Builder
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		switch {
+		case c == 0x03:
+			return b.String(), true
+		case c == 0x1b:
+			if i+1 == len(raw) {
+				return b.String(), true // lone Esc
+			}
+			i++
+			if raw[i] != '[' {
+				continue // Alt+key: dropped
+			}
+			j := i + 1
+			for j < len(raw) && !(raw[j] >= 0x40 && raw[j] <= 0x7e) {
+				j++
+			}
+			if j == len(raw) {
+				return b.String(), false // incomplete escape sequence: dropped
+			}
+			if raw[j] == '~' && string(raw[i+1:j]) == "200" {
+				rest := raw[j+1:]
+				end := bytes.Index(rest, []byte("\x1b[201~"))
+				if end < 0 {
+					b.WriteString(pasteText(rest))
+					return b.String(), false
+				}
+				b.WriteString(pasteText(rest[:end]))
+				i = j + 1 + end + len("\x1b[201~") - 1
+			} else {
+				i = j
+			}
+		case c == '\r' || c == '\n':
+			// Enter is dropped
+		case c < 0x20 || c == 0x7f:
+			// other control bytes are dropped
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String(), false
+}
+
+// pasteText normalizes the line ends of pasted text.
+func pasteText(p []byte) string {
+	s := strings.ReplaceAll(string(p), "\r\n", "\n")
+	return strings.ReplaceAll(s, "\r", "\n")
+}
+
+// watchCancel collects the keys typed while a run is in flight; Ctrl-C or a
+// lone Esc cancels it. The collected text is sent on typed when it ends.
+func watchCancel(keys <-chan byte, cancel context.CancelFunc, done <-chan struct{}, typed chan<- string) {
+	var raw []byte
+	finish := func() {
+		text, _ := keyText(raw)
+		typed <- text
+	}
 	for {
 		select {
 		case <-done:
+			finish()
 			return
 		case b, ok := <-keys:
 			if !ok {
 				cancel() // stdin closed
+				finish()
 				return
 			}
+			raw = append(raw, b)
 			if b == 0x03 {
 				cancel()
+				finish()
 				return
 			}
 			if b != 0x1b {
-				continue // drop
+				continue
 			}
 			b2, ok := nextByte(keys)
 			if !ok {
 				cancel() // lone Esc
+				finish()
 				return
 			}
+			raw = append(raw, b2)
 			if b2 == '[' {
 				for {
 					c, ok := nextByte(keys)
-					if !ok || (c >= 0x40 && c <= 0x7e) {
+					if !ok {
+						break
+					}
+					raw = append(raw, c)
+					if c >= 0x40 && c <= 0x7e {
 						break
 					}
 				}
@@ -211,8 +283,10 @@ func interactive(cfg config, history []map[string]any) {
 	keys := make(chan byte, 4096)
 	go feedKeys(keys)
 	var input []string
+	initial := ""
 	for {
-		line, ok := readLine(keys, os.Stdout, "› ", "", input, termWidth())
+		line, ok := readLine(keys, os.Stdout, "› ", initial, input, termWidth())
+		initial = ""
 		endedNL = true
 		if !ok {
 			return
@@ -239,11 +313,13 @@ func interactive(cfg config, history []map[string]any) {
 		history = append(history, map[string]any{"role": "user", "content": line})
 		xctx, cancel := context.WithCancel(context.Background())
 		cdone := make(chan struct{})
-		go watchCancel(keys, cancel, cdone)
+		typed := make(chan string, 1)
+		go watchCancel(keys, cancel, cdone, typed)
 		err := run(xctx, &history, cfg)
 		close(cdone)
 		cancelled := xctx.Err() != nil
 		cancel()
+		initial = <-typed // text typed during the run starts the next prompt
 		needNL()
 		if cancelled {
 			fmt.Fprintln(os.Stderr, "interrupted")

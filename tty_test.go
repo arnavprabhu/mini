@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"slices"
 	"testing"
 )
@@ -68,5 +69,49 @@ func TestBangCommand(t *testing.T) {
 	bangCommand("!  ", &history)
 	if len(history) != 1 {
 		t.Errorf("an empty ! command appended a message")
+	}
+}
+
+func TestKeyText(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		in   string
+		want string
+		stop bool
+	}{
+		{"plain", "abc", "abc", false},
+		{"utf8", "héllo 日本", "héllo 日本", false},
+		{"arrow", "a\x1b[Db", "ab", false},
+		{"enter", "a\rb\n", "ab", false},
+		{"paste", "x\x1b[200~one\r\ntwo\x1b[201~y", "xone\ntwoy", false},
+		{"ctrl-c", "abc\x03def", "abc", true},
+		{"lone esc", "abc\x1b", "abc", true},
+		{"alt key", "a\x1bb", "a", false},
+		{"backspace", "a\x7fb", "ab", false},
+		{"incomplete csi", "a\x1b[", "a", false},
+	} {
+		got, stop := keyText([]byte(c.in))
+		if got != c.want || stop != c.stop {
+			t.Errorf("%s: got (%q, %v), want (%q, %v)", c.name, got, stop, c.want, c.stop)
+		}
+	}
+}
+
+func TestWatchCancelCollectsText(t *testing.T) {
+	keys := make(chan byte, 16)
+	for _, b := range []byte("hi\x1b[A") {
+		keys <- b
+	}
+	close(keys)
+	typed := make(chan string, 1)
+	done := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go watchCancel(keys, cancel, done, typed)
+	if got := <-typed; got != "hi" {
+		t.Errorf("typed = %q, want hi", got)
+	}
+	if ctx.Err() == nil {
+		t.Error("a closed stdin must cancel the run")
 	}
 }
