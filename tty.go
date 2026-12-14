@@ -181,6 +181,21 @@ func watchCancel(keys <-chan byte, cancel context.CancelFunc, done <-chan struct
 	}
 }
 
+// underKeys runs f while the key watcher is active: Ctrl-C or a lone Esc
+// cancels its context. It returns whether f was cancelled and the text typed
+// meanwhile, which becomes the initial text of the next prompt.
+func underKeys(keys <-chan byte, f func(ctx context.Context)) (cancelled bool, typed string) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	typedCh := make(chan string, 1)
+	go watchCancel(keys, cancel, done, typedCh)
+	f(ctx)
+	cancelled = ctx.Err() != nil
+	close(done)
+	cancel()
+	return cancelled, <-typedCh
+}
+
 // slashNames lists the slash commands.
 var slashNames = []string{"/exit", "/quit", "/clear", "/compact", "/code", "/effort", "/model", "/status", "/think", "/help"}
 
@@ -209,12 +224,14 @@ func statusText(cfg config, history []map[string]any) string {
 
 // bangCommand runs a ! line as a shell command, shows its output and records
 // it in the history as a user message. The model is not called.
-func bangCommand(line string, history *[]map[string]any) {
+func bangCommand(ctx context.Context, line string, history *[]map[string]any) {
 	cmd := strings.TrimSpace(line[1:])
 	if cmd == "" {
 		return
 	}
-	out, err := shell(context.Background(), cmd, 120)
+	uiWait("!")
+	out, err := shell(ctx, cmd, 120)
+	uiWait("")
 	if err != nil {
 		out = "error: " + err.Error()
 	}
@@ -302,7 +319,13 @@ func interactive(cfg config, history []map[string]any) {
 			continue
 		}
 		if strings.HasPrefix(line, "!") {
-			bangCommand(line, &history)
+			cancelled, typed := underKeys(keys, func(ctx context.Context) {
+				bangCommand(ctx, line, &history)
+			})
+			initial = typed
+			if cancelled {
+				fmt.Fprintln(os.Stderr, "interrupted")
+			}
 			continue
 		}
 		if sessionStats.last > contextLimit() {
@@ -311,15 +334,11 @@ func interactive(cfg config, history []map[string]any) {
 			}
 		}
 		history = append(history, map[string]any{"role": "user", "content": line})
-		xctx, cancel := context.WithCancel(context.Background())
-		cdone := make(chan struct{})
-		typed := make(chan string, 1)
-		go watchCancel(keys, cancel, cdone, typed)
-		err := run(xctx, &history, cfg)
-		close(cdone)
-		cancelled := xctx.Err() != nil
-		cancel()
-		initial = <-typed // text typed during the run starts the next prompt
+		var err error
+		cancelled, typed := underKeys(keys, func(ctx context.Context) {
+			err = run(ctx, &history, cfg)
+		})
+		initial = typed // text typed during the run starts the next prompt
 		needNL()
 		if cancelled {
 			fmt.Fprintln(os.Stderr, "interrupted")
