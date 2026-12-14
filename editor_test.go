@@ -155,6 +155,102 @@ func TestReadLineCtrlL(t *testing.T) {
 	}
 }
 
+func TestEdLCP(t *testing.T) {
+	if got := edLCP(nil); got != "" {
+		t.Errorf("empty: %q", got)
+	}
+	if got := edLCP([]string{"main.go", "main_test.go"}); got != "main" {
+		t.Errorf("got %q, want main", got)
+	}
+	if got := edLCP([]string{"éa", "èb"}); got != "" {
+		t.Errorf("different non-ASCII runes: %q, want empty", got)
+	}
+	if got := edLCP([]string{"héllo", "hélio"}); got != "hél" {
+		t.Errorf("got %q, want hél", got)
+	}
+}
+
+func TestEdCompleteCommands(t *testing.T) {
+	buf := []rune("/he")
+	nb, pos, cands := edComplete(buf, len(buf), nil)
+	if string(nb) != "/help" || pos != len(nb) || cands != nil {
+		t.Errorf("/he: got (%q, %d, %q), want (/help, 5, none)", nb, pos, cands)
+	}
+	// Ambiguous: nothing can be added, the candidates are listed.
+	nb, pos, cands = edComplete([]rune("/c"), 2, nil)
+	if string(nb) != "/c" || pos != 2 || len(cands) < 2 {
+		t.Errorf("/c: got (%q, %d, %q), want an unchanged buffer and candidates", nb, pos, cands)
+	}
+	// Not at the start of the line: a file name, not a command.
+	nb, _, _ = edComplete([]rune("x /he"), 5, func(string) []string { return nil })
+	if string(nb) != "x /he" {
+		t.Errorf("after a space: %q, want unchanged", nb)
+	}
+}
+
+func TestEdCompleteFiles(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"main.go", "main_test.go"} {
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(dir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "sub", "thing.go"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	list := func(d string) []string { return edListDir(filepath.Join(dir, d)) }
+
+	// The longest common prefix is added.
+	buf := []rune("read ma")
+	if nb, _, cands := edComplete(buf, len(buf), list); string(nb) != "read main" || cands != nil {
+		t.Errorf("read ma: got (%q, %q), want (read main, none)", nb, cands)
+	}
+	// Several candidates and nothing more to add: they are listed.
+	buf = []rune("read main")
+	nb, _, cands := edComplete(buf, len(buf), list)
+	if string(nb) != "read main" || len(cands) != 2 {
+		t.Errorf("read main: got (%q, %q), want an unchanged buffer and 2 candidates", nb, cands)
+	}
+	// A unique directory gets a trailing slash.
+	buf = []rune("read su")
+	if nb, _, _ := edComplete(buf, len(buf), list); string(nb) != "read sub/" {
+		t.Errorf("read su: got %q, want read sub/", nb)
+	}
+	// Completion inside a directory keeps its part.
+	buf = []rune("read sub/th")
+	if nb, _, _ := edComplete(buf, len(buf), list); string(nb) != "read sub/thing.go" {
+		t.Errorf("read sub/th: got %q", nb)
+	}
+	// No candidate: unchanged.
+	buf = []rune("read zz")
+	if nb, pos, cands := edComplete(buf, len(buf), list); string(nb) != "read zz" || pos != 7 || cands != nil {
+		t.Errorf("read zz: got (%q, %d, %q)", nb, pos, cands)
+	}
+}
+
+func TestReadLineTab(t *testing.T) {
+	var out bytes.Buffer
+	// A unique command is completed before Enter.
+	line, ok := readLine(feedBytes("/he\t\r"), &out, "› ", "", nil, 80)
+	if !ok || line != "/help" {
+		t.Fatalf("unique: got (%q, %v), want (/help, true)", line, ok)
+	}
+	// Several candidates: the line is unchanged and they are listed dim.
+	out.Reset()
+	line, ok = readLine(feedBytes("/c\t\r"), &out, "› ", "", nil, 80)
+	if !ok || line != "/c" {
+		t.Fatalf("ambiguous: got (%q, %v), want (/c, true)", line, ok)
+	}
+	for _, want := range []string{"/clear", "/code"} {
+		if !strings.Contains(out.String(), "\x1b[2m"+want+"\x1b[0m") {
+			t.Errorf("candidate %s not listed dim in %q", want, out.String())
+		}
+	}
+}
+
 func TestHistAppendLoad(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	if got := histLoad(); got != nil {

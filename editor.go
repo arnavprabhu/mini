@@ -265,6 +265,102 @@ func edKillLine(buf []rune, pos int) []rune {
 	return append(out, buf[end:]...)
 }
 
+// edListDir lists the entries of dir, directories with a trailing slash.
+func edListDir(dir string) []string {
+	if dir == "" {
+		dir = "."
+	}
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	names := make([]string, 0, len(ents))
+	for _, e := range ents {
+		name := e.Name()
+		if e.IsDir() {
+			name += "/"
+		}
+		names = append(names, name)
+	}
+	return names
+}
+
+// edWordBounds is the start and end of the run of non-space runes around pos.
+func edWordBounds(buf []rune, pos int) (start, end int) {
+	start, end = pos, pos
+	for start > 0 && !unicode.IsSpace(buf[start-1]) {
+		start--
+	}
+	for end < len(buf) && !unicode.IsSpace(buf[end]) {
+		end++
+	}
+	return start, end
+}
+
+// edLCP is the longest common prefix of the strings, rune by rune.
+func edLCP(ss []string) string {
+	if len(ss) == 0 {
+		return ""
+	}
+	prefix := []rune(ss[0])
+	for _, s := range ss[1:] {
+		r := []rune(s)
+		n := len(prefix)
+		if len(r) < n {
+			n = len(r)
+		}
+		i := 0
+		for i < n && prefix[i] == r[i] {
+			i++
+		}
+		prefix = prefix[:i]
+		if len(prefix) == 0 {
+			return ""
+		}
+	}
+	return string(prefix)
+}
+
+// edComplete completes the word at pos: a slash command when the word starts
+// a line with /, a file path otherwise. listDir lists a directory, with a
+// trailing slash on directories. It returns the new buffer and cursor, and the
+// candidates to show when several exist and nothing more could be added.
+func edComplete(buf []rune, pos int, listDir func(string) []string) ([]rune, int, []string) {
+	start, end := edWordBounds(buf, pos)
+	prefix := string(buf[start:pos])
+	var cands []string
+	if edLineStart(buf, pos) == start && strings.HasPrefix(prefix, "/") {
+		for _, name := range slashNames {
+			if strings.HasPrefix(name, prefix) {
+				cands = append(cands, name)
+			}
+		}
+	} else {
+		dir, base := filepath.Split(prefix)
+		for _, name := range listDir(dir) {
+			if strings.HasPrefix(name, base) {
+				cands = append(cands, dir+name)
+			}
+		}
+	}
+	if len(cands) == 0 {
+		return buf, pos, nil
+	}
+	lcp := edLCP(cands)
+	if lcp == prefix {
+		if len(cands) > 1 {
+			return buf, pos, cands
+		}
+		return buf, pos, nil
+	}
+	repl := []rune(lcp)
+	out := make([]rune, 0, len(buf)-(end-start)+len(repl))
+	out = append(out, buf[:start]...)
+	out = append(out, repl...)
+	out = append(out, buf[end:]...)
+	return out, start + len(repl), nil
+}
+
 // readLine is the interactive line editor. It returns the submitted line;
 // ok is false when the user quit (Ctrl-D or Ctrl-C on an empty line).
 // initial is text already in the buffer when editing starts, cursor at its end.
@@ -330,6 +426,22 @@ func readLine(keys <-chan byte, out io.Writer, prompt, initial string, history [
 			}
 			buf = append(buf[:i], buf[pos:]...)
 			pos = i
+		case b == '\t': // Tab: complete the word under the cursor
+			var cands []string
+			buf, pos, cands = edComplete(buf, pos, edListDir)
+			if len(cands) > 0 {
+				// List the candidates above the prompt line.
+				var l strings.Builder
+				if prevRow > 0 {
+					fmt.Fprintf(&l, "\x1b[%dA", prevRow)
+				}
+				l.WriteString("\r\x1b[J")
+				for _, c := range cands {
+					l.WriteString("\x1b[2m" + c + "\x1b[0m\n")
+				}
+				out.Write([]byte(l.String()))
+				prevRow = 0
+			}
 		case b == 0x0b: // Ctrl-K: delete to the end of the line
 			buf = edKillLine(buf, pos)
 		case b == 0x0c: // Ctrl-L: clear the screen, then redraw the prompt
