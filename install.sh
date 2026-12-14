@@ -64,10 +64,14 @@ fi
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/mini-install.XXXXXX")
 new=
+path_tmp=
 cleanup() {
 	rm -rf "$tmp"
 	if [ -n "$new" ]; then
 		rm -f "$new"
+	fi
+	if [ -n "$path_tmp" ]; then
+		rm -f "$path_tmp"
 	fi
 }
 trap cleanup EXIT
@@ -155,19 +159,50 @@ fish_escape() {
 }
 
 changed=
-# add_line appends line to file unless a line ending with the "# mini" marker
-# is already there.
+already=
+# add_line makes the given line the one line of file that ends with the
+# "# mini" marker: it appends it when there is none, replaces a different one
+# and does nothing when it is already exactly there.
 add_line() {
 	file=$1
 	line=$2
-	if [ -f "$file" ] && grep -q '# mini$' "$file"; then
-		return 0
-	fi
 	mkdir -p "$(dirname "$file")"
-	if [ -s "$file" ] && [ -n "$(tail -c 1 "$file")" ]; then
-		printf '\n' >>"$file"
+	if [ -f "$file" ] && grep -q '# mini$' "$file"; then
+		if grep -qxF -e "$line" "$file"; then
+			message="PATH is already set in $file; open a new terminal for it to take effect"
+			if [ -n "$already" ]; then
+				already="$already
+$message"
+			else
+				already=$message
+			fi
+			return 0
+		fi
+		# Rewrite through a temporary file in the same directory, so the file
+		# keeps its mode. A symbolic link is written through, not replaced.
+		path_tmp=$file.mini.$$
+		rm -f "$path_tmp"
+		cp -p "$file" "$path_tmp"
+		MINI_LINE=$line awk '
+			/# mini$/ {
+				if (!done) { print ENVIRON["MINI_LINE"]; done = 1 }
+				next
+			}
+			{ print }
+		' "$file" >"$path_tmp"
+		if [ -L "$file" ]; then
+			cat "$path_tmp" >"$file"
+			rm -f "$path_tmp"
+		else
+			mv -f "$path_tmp" "$file"
+		fi
+		path_tmp=
+	else
+		if [ -s "$file" ] && [ -n "$(tail -c 1 "$file")" ]; then
+			printf '\n' >>"$file"
+		fi
+		printf '%s\n' "$line" >>"$file"
 	fi
-	printf '%s\n' "$line" >>"$file"
 	changed="$changed
   $file"
 }
@@ -196,10 +231,10 @@ note "installed to $install_dir/mini"
 if [ -n "$changed" ]; then
 	printf 'updated PATH in:%s\n' "$changed"
 	note "open a new terminal for PATH to take effect"
-elif ! path_has_dir "$install_dir"; then
-	if [ "$no_modify_path" = 1 ]; then
-		note "PATH was not modified (MINI_NO_MODIFY_PATH=1); add $install_dir to PATH yourself"
-	else
-		note "add $install_dir to PATH to run mini from any directory"
-	fi
+fi
+if [ -n "$already" ]; then
+	printf '%s\n' "$already"
+fi
+if [ "$no_modify_path" = 1 ] && ! path_has_dir "$install_dir"; then
+	note "PATH was not modified (MINI_NO_MODIFY_PATH=1); add $install_dir to PATH yourself"
 fi
