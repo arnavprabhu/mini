@@ -15,6 +15,9 @@ var endedNL = true
 // reasoning is true while dim reasoning text is being printed.
 var reasoning bool
 
+// showReasoning is on with MINI_THINK=1; otherwise reasoning is hidden.
+var showReasoning = setting("MINI_THINK", "") == "1"
+
 // answerSeen and answerNL describe the answer text of the current step: whether any
 // arrived, and whether the last chunk ended with a newline.
 var answerSeen, answerNL = false, true
@@ -44,8 +47,11 @@ func uiText(s string) {
 	answerSeen, answerNL = true, endedNL
 }
 
-// uiReason prints a chunk of reasoning, dim, on stderr.
+// uiReason prints a chunk of reasoning, dim, on stderr, unless reasoning is hidden.
 func uiReason(s string) {
+	if !showReasoning {
+		return
+	}
 	if !reasoning {
 		needNL()
 		fmt.Fprint(os.Stderr, "\x1b[2m")
