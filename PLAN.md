@@ -10,7 +10,7 @@ If something here is impossible or wrong, stop and say so in your final report i
 
 1. Language: Go (installed: go1.27). **Standard library only.** `go.mod` must contain no `require` line.
 2. All program code lives in **one file: `main.go`**. Tests live in `main_test.go`.
-   Final size budget for `main.go`: **at most 900 lines** after `gofmt`. Stay small by not writing code that is not needed: no dead code, no unused helpers, no speculative features.
+   Final size budget for `main.go`: **at most 1100 lines** after `gofmt`. Stay small by not writing code that is not needed: no dead code, no unused helpers, no speculative features.
    **Never** pack several statements onto one line, shorten names, or fight `gofmt` to save lines. Readable, `gofmt`-clean code is required.
 3. Files allowed in the repo: `go.mod`, `main.go`, `main_test.go`, `.gitignore`, `README.md`, `PLAN.md`. Nothing else.
 4. Every stage must end with all of these passing, run from the repo root:
@@ -271,6 +271,7 @@ Status ≥ 400: error `HTTP <status>`. If `Content-Type` contains `html`: return
 
 `html2text(s string) string`, using `regexp` (Go regexps have no backreferences, so list each tag explicitly):
 
+0. Before anything else, capture the page title: the text inside the first `<title>…</title>` (case-insensitive), tags stripped, unescaped, trimmed. If it is non-empty, the final result is `<title text>\n\n<body text>`.
 1. Remove, with contents: `script`, `style`, `head`, `noscript`, `svg` elements and HTML comments (`(?is)<script.*?</script>|<style.*?</style>|…|<!--.*?-->`).
 2. Replace block-level tags (opening or closing `p`, `div`, `br`, `li`, `tr`, `h1`–`h6`, `pre`, `table`, `ul`, `ol`, `section`, `article`) with `\n`.
 3. Remove all remaining tags.
@@ -334,7 +335,7 @@ State: `buf []rune`, `pos int` (cursor index into `buf`), `hidx int` (history po
 |---|---|
 | `\r` or `\n` | submit the line |
 | `ESC` `\r` (Alt+Enter) | insert a newline into `buf` |
-| `ESC [ 200 ~` … `ESC [ 201 ~` | bracketed paste: insert everything between the markers verbatim; convert `\r` to `\n` |
+| `ESC [ 200 ~` … `ESC [ 201 ~` | bracketed paste: insert everything between the markers verbatim; convert `\r\n` and `\r` to `\n` |
 | `0x7f` or `0x08` | delete the rune before the cursor |
 | `ESC [ 3 ~` | delete the rune under the cursor |
 | `ESC [ D` / `ESC [ C` | cursor left / right |
@@ -346,6 +347,12 @@ State: `buf []rune`, `pos int` (cursor index into `buf`), `hidx int` (history po
 | `0x04` (Ctrl-D) | if `buf` is empty: quit |
 | any other byte ≥ 0x20 | part of a UTF-8 rune: collect bytes until `utf8.FullRune`, then insert the rune at the cursor |
 | other escape sequences and control bytes | ignore |
+
+Reading escape sequences (write one small helper for this and use it in the editor):
+
+- After an `ESC` byte, wait up to 50 ms for the next byte (`select` on the channel and `time.After`). No byte: it was a lone Esc key; the editor ignores it.
+- Next byte `\r`: Alt+Enter. Next byte `[`: a CSI sequence; keep reading bytes until one in the range `0x40`–`0x7E` arrives (the final byte). The sequence is the bytes after `[` including the final byte: `D`, `C`, `A`, `B`, `H`, `F`, `3~`, `200~`, `201~`. Any other next byte or any other sequence: ignore.
+- After `200~`, read bytes into a buffer until the buffer ends with `ESC [ 201 ~`; remove that marker; the rest is the pasted text.
 
 Redraw after every change (this algorithm handles wrapped and multi-line input):
 
@@ -379,7 +386,7 @@ loop:
     if line starts with "/": handle the command, continue
     append the user message
     ctx, cancel = context.WithCancel(...)
-    start a goroutine that reads `keys` until the run is done: byte 0x03 (Ctrl-C) or a lone 0x1b (Esc) → cancel(); other bytes are dropped
+    start a goroutine that reads `keys` until the run is done: byte 0x03 (Ctrl-C) → cancel(); 0x1b → use the same 50 ms rule: a lone Esc → cancel(), an escape sequence is read to its end and dropped; other bytes are dropped
     err = run(ctx, history); stop that goroutine
     if err: print it in red on stderr. If the run was cancelled print `interrupted` instead.
     print the status line; save the session
