@@ -124,6 +124,7 @@ func loadConfig() (config, error) {
 	return cfg, nil
 }
 func main() {
+	sysOutputSetup()
 	if len(os.Args) > 1 {
 		if t := findTool(os.Args[1]); t != nil {
 			res, err := runToolCLI(context.Background(), *t, os.Args[2:])

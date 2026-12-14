@@ -6,31 +6,13 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
-	"os/exec"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 )
 
-// savedStty holds the terminal state printed by "stty -g", for restore().
-var savedStty string
-
-// sttyOut runs stty with the arguments, attached to the real stdin.
-func sttyOut(args ...string) (string, error) {
-	cmd := exec.Command("stty", args...)
-	cmd.Stdin = os.Stdin
-	out, err := cmd.Output()
-	return strings.TrimSpace(string(out)), err
-}
-
 // terminalSetup saves the terminal state, switches to raw-ish input and enables bracketed paste.
 func terminalSetup() error {
-	saved, err := sttyOut("-g")
-	if err != nil {
-		return err
-	}
-	savedStty = saved
-	if _, err := sttyOut("-icanon", "-echo", "-isig", "-icrnl"); err != nil {
+	if err := sysTerminalSetup(); err != nil {
 		return err
 	}
 	fmt.Print("\x1b[?2004h")
@@ -40,25 +22,12 @@ func terminalSetup() error {
 // restore puts the terminal back the way terminalSetup found it. Call before every exit.
 func restore() {
 	fmt.Print("\x1b[?2004l")
-	if savedStty != "" {
-		cmd := exec.Command("stty", savedStty)
-		cmd.Stdin = os.Stdin
-		cmd.Run()
-	}
+	sysRestore()
 }
 
 // termWidth is the current terminal width in columns, 80 when unknown.
 func termWidth() int {
-	out, err := sttyOut("size")
-	if err != nil {
-		return 80
-	}
-	if f := strings.Fields(out); len(f) == 2 {
-		if w, err := strconv.Atoi(f[1]); err == nil && w > 4 {
-			return w
-		}
-	}
-	return 80
+	return sysTermWidth()
 }
 
 // feedKeys sends every stdin byte to keys, and closes keys when stdin fails or ends.
