@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -148,12 +149,12 @@ func TestResultPreview(t *testing.T) {
 		{
 			tool: "edit", args: `{"path":"f","old":"one\ntwo\nthree","new":"one\n2\nthree"}`,
 			res:  "edited f: line 2",
-			want: "\x1b[31m- two\x1b[0m\n\x1b[32m+ 2\x1b[0m",
+			want: "\x1b[2m  one\x1b[0m\n\x1b[31m- two\x1b[0m\n\x1b[32m+ 2\x1b[0m\n\x1b[2m  three\x1b[0m",
 		},
 		{
 			tool: "edit", args: `{"path":"f","old":"a\nb","new":"a\nb\nc"}`,
 			res:  "edited f: lines 3-3",
-			want: "\x1b[32m+ c\x1b[0m",
+			want: "\x1b[2m…\x1b[0m\n\x1b[2m  b\x1b[0m\n\x1b[32m+ c\x1b[0m",
 		},
 		{
 			tool: "write", res: "wrote 5 bytes to x",
@@ -189,6 +190,73 @@ func TestResultPreview(t *testing.T) {
 		if got != c.want {
 			t.Errorf("%s %q:\n got %q\nwant %q", c.tool, c.res, got, c.want)
 		}
+	}
+}
+
+func TestLineDiff(t *testing.T) {
+	for _, c := range []struct {
+		name, old, new string
+		want           []string
+	}{
+		{
+			name: "change in the middle",
+			old:  "a\nb\nc\nd\ne",
+			new:  "a\nb\nX\nd\ne",
+			want: []string{"…", " b", "-c", "+X", " d", "…"},
+		},
+		{
+			name: "two changes far apart",
+			old:  "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10",
+			new:  "l1\nx2\nl3\nl4\nl5\nl6\nl7\nl8\nx9\nl10",
+			want: []string{" l1", "-l2", "+x2", " l3", "…", " l8", "-l9", "+x9", " l10"},
+		},
+		{
+			name: "insertion",
+			old:  "a\nb",
+			new:  "a\nx\nb",
+			want: []string{" a", "+x", " b"},
+		},
+		{
+			name: "deletion",
+			old:  "a\nx\nb",
+			new:  "a\nb",
+			want: []string{" a", "-x", " b"},
+		},
+		{
+			name: "identical",
+			old:  "same\ntext",
+			new:  "same\ntext",
+			want: nil,
+		},
+	} {
+		var got []string
+		for _, l := range lineDiff(c.old, c.new) {
+			if l.kind == "…" {
+				got = append(got, "…")
+			} else {
+				got = append(got, l.kind+l.text)
+			}
+		}
+		if strings.Join(got, "\n") != strings.Join(c.want, "\n") {
+			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+func TestLineDiffFallback(t *testing.T) {
+	var old, new strings.Builder
+	for i := 1; i <= diffMaxLines+1; i++ {
+		fmt.Fprintf(&old, "line %d\n", i)
+		if i == 200 {
+			new.WriteString("changed\n")
+		} else {
+			fmt.Fprintf(&new, "line %d\n", i)
+		}
+	}
+	got := lineDiff(old.String(), new.String())
+	want := []diffLine{{"-", "line 200"}, {"+", "changed"}}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Errorf("fallback diff = %q, want %q", got, want)
 	}
 }
 

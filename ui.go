@@ -471,24 +471,144 @@ func tailPreview(lines []string, n, width int) []string {
 	return out
 }
 
-// diffPreview shows an edit as red "-" lines of old and green "+" lines of new,
-// leaving out the lines that are equal at the start and at the end of both.
-func diffPreview(old, new string, width int) []string {
-	ol, nl := textLines(old), textLines(new)
+// diffLine is one display line of an edit diff: kind is " " (unchanged),
+// "-" (removed), "+" (added) or "…" (a run of unchanged lines left out).
+type diffLine struct {
+	kind string
+	text string
+}
+
+// diffMaxLines caps each side of a diff; above it the simple method is used.
+const diffMaxLines = 400
+
+// lcsTable is the longest common subsequence lengths of the line slices a and b.
+func lcsTable(a, b []string) [][]int {
+	dp := make([][]int, len(a)+1)
+	for i := range dp {
+		dp[i] = make([]int, len(b)+1)
+	}
+	for i := 1; i <= len(a); i++ {
+		for j := 1; j <= len(b); j++ {
+			switch {
+			case a[i-1] == b[j-1]:
+				dp[i][j] = dp[i-1][j-1] + 1
+			case dp[i-1][j] >= dp[i][j-1]:
+				dp[i][j] = dp[i-1][j]
+			default:
+				dp[i][j] = dp[i][j-1]
+			}
+		}
+	}
+	return dp
+}
+
+// simpleDiff is the old method: the equal lines at the start and at the end
+// are left out and everything between them is removed and added.
+func simpleDiff(a, b []string) []diffLine {
 	p := 0
-	for p < len(ol) && p < len(nl) && ol[p] == nl[p] {
+	for p < len(a) && p < len(b) && a[p] == b[p] {
 		p++
 	}
 	s := 0
-	for s < len(ol)-p && s < len(nl)-p && ol[len(ol)-1-s] == nl[len(nl)-1-s] {
+	for s < len(a)-p && s < len(b)-p && a[len(a)-1-s] == b[len(b)-1-s] {
 		s++
 	}
-	var out []string
-	for _, l := range ol[p : len(ol)-s] {
-		out = append(out, red("- "+cutWidth(l, width-2)))
+	var out []diffLine
+	for _, l := range a[p : len(a)-s] {
+		out = append(out, diffLine{"-", l})
 	}
-	for _, l := range nl[p : len(nl)-s] {
-		out = append(out, green("+ "+cutWidth(l, width-2)))
+	for _, l := range b[p : len(b)-s] {
+		out = append(out, diffLine{"+", l})
+	}
+	return out
+}
+
+// contextDiff keeps at most one unchanged line on each side of a change and
+// turns a longer unchanged run into one '…' line.
+func contextDiff(ops []diffLine) []diffLine {
+	var out []diffLine
+	for i := 0; i < len(ops); {
+		if ops[i].kind != " " {
+			out = append(out, ops[i])
+			i++
+			continue
+		}
+		j := i
+		for j < len(ops) && ops[j].kind == " " {
+			j++
+		}
+		n := j - i
+		before, after := i > 0, j < len(ops)
+		switch {
+		case !before && !after: // nothing but unchanged lines
+		case before && after:
+			if n <= 2 {
+				out = append(out, ops[i:j]...)
+			} else {
+				out = append(out, ops[i], diffLine{"…", ""}, ops[j-1])
+			}
+		case after: // the start of the text
+			if n > 1 {
+				out = append(out, diffLine{"…", ""})
+			}
+			out = append(out, ops[j-1])
+		case before: // the end of the text
+			out = append(out, ops[i])
+			if n > 1 {
+				out = append(out, diffLine{"…", ""})
+			}
+		}
+		i = j
+	}
+	return out
+}
+
+// lineDiff is the diff between two texts as display lines, before colouring:
+// a line diff by longest common subsequence, with one unchanged line kept on
+// each side of a change. Above diffMaxLines lines per side it falls back to the
+// simple method.
+func lineDiff(old, new string) []diffLine {
+	a, b := textLines(old), textLines(new)
+	if len(a) > diffMaxLines || len(b) > diffMaxLines {
+		return simpleDiff(a, b)
+	}
+	dp := lcsTable(a, b)
+	var ops []diffLine
+	for i, j := len(a), len(b); i > 0 || j > 0; {
+		switch {
+		case i > 0 && j > 0 && a[i-1] == b[j-1]:
+			ops = append(ops, diffLine{" ", a[i-1]})
+			i--
+			j--
+		case j > 0 && (i == 0 || dp[i][j-1] >= dp[i-1][j]):
+			ops = append(ops, diffLine{"+", b[j-1]})
+			j--
+		default:
+			ops = append(ops, diffLine{"-", a[i-1]})
+			i--
+		}
+	}
+	for l, r := 0, len(ops)-1; l < r; l, r = l+1, r-1 {
+		ops[l], ops[r] = ops[r], ops[l]
+	}
+	return contextDiff(ops)
+}
+
+// diffPreview shows an edit as coloured display lines, cut to the width:
+// removed lines red, added lines green, unchanged lines dim.
+func diffPreview(old, new string, width int) []string {
+	var out []string
+	for _, l := range lineDiff(old, new) {
+		switch l.kind {
+		case "-":
+			out = append(out, red("- "+cutWidth(l.text, width-2)))
+		case "+":
+			out = append(out, green("+ "+cutWidth(l.text, width-2)))
+		case "…":
+			out = append(out, dim("…"))
+		default:
+			out = append(out, dim("  "+cutWidth(l.text, width-2)))
+		}
 	}
 	if len(out) > 16 {
 		n := len(out) - 16
