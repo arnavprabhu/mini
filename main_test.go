@@ -41,9 +41,15 @@ func TestParseSearch(t *testing.T) {
 const sampleHTML = `<html><head><title>T</title><style>b{}</style></head><body><script>var x=1;</script><div>Hello <b>world</b></div><p>A &amp; B<br>next</p><ul><li>one</li><li>two</li></ul><!--c--></body></html>`
 
 func TestHtml2text(t *testing.T) {
-	want := "Hello world\n\nA & B\nnext\n\none\n\ntwo"
+	want := "T\n\nHello world\n\nA & B\nnext\n\none\n\ntwo"
 	if got := html2text(sampleHTML); got != want {
 		t.Errorf("got %q want %q", got, want)
+	}
+	if got := html2text("<html><body>plain</body></html>"); got != "plain" {
+		t.Errorf("no title: got %q", got)
+	}
+	if got := html2text("<title></title><body>x</body>"); got != "x" {
+		t.Errorf("empty title: got %q", got)
 	}
 }
 

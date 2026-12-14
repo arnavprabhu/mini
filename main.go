@@ -212,10 +212,15 @@ var (
 	htmlSpaceRe  = regexp.MustCompile(`[ \t]+`)
 	htmlNLOverRe = regexp.MustCompile(`\n{3,}`)
 	searchRe     = regexp.MustCompile(`(?s)class="result__a"[^>]*href="([^"]*)"[^>]*>(.*?)</a>.*?class="result__snippet"[^>]*>(.*?)</a>`)
+	htmlTitleRe  = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
 )
 
-// html2text converts an HTML page to readable plain text.
+// html2text converts an HTML page to readable plain text, keeping the page title first.
 func html2text(s string) string {
+	title := ""
+	if m := htmlTitleRe.FindStringSubmatch(s); m != nil {
+		title = plainText(m[1])
+	}
 	s = htmlDropRe.ReplaceAllString(s, "")
 	s = htmlBlockRe.ReplaceAllString(s, "\n")
 	s = htmlTagRe.ReplaceAllString(s, "")
@@ -226,7 +231,11 @@ func html2text(s string) string {
 		lines[i] = strings.TrimSpace(lines[i])
 	}
 	s = htmlNLOverRe.ReplaceAllString(strings.Join(lines, "\n"), "\n\n")
-	return strings.TrimSpace(s)
+	s = strings.TrimSpace(s)
+	if title != "" {
+		s = title + "\n\n" + s
+	}
+	return s
 }
 
 // searchURL turns a duckduckgo redirect href into the real URL.
@@ -310,70 +319,35 @@ func toolFetch(ctx context.Context, a map[string]any) (string, error) {
 }
 
 var tools = []tool{
-	{
-		name: "bash",
-		desc: "Run a bash command and return its output",
-		params: []param{
-			{name: "cmd", typ: "string", desc: "bash script to run", req: true},
-			{name: "timeout", typ: "integer", desc: "timeout in seconds (default 120)"},
-		},
-		fn: toolBash,
-	},
-	{
-		name: "read",
-		desc: "Read lines of a file",
-		params: []param{
-			{name: "path", typ: "string", desc: "file to read", req: true},
-			{name: "offset", typ: "integer", desc: "first line, 1-based (default 1)"},
-			{name: "limit", typ: "integer", desc: "max lines (default 2000)"},
-		},
-		fn: toolRead,
-	},
-	{
-		name: "write",
-		desc: "Write content to a file, creating parent directories",
-		params: []param{
-			{name: "path", typ: "string", desc: "file to write", req: true},
-			{name: "content", typ: "string", desc: "file content", req: true},
-		},
-		fn: toolWrite,
-	},
-	{
-		name: "edit",
-		desc: "Exact string replacement in a file",
-		params: []param{
-			{name: "path", typ: "string", desc: "file to edit", req: true},
-			{name: "old", typ: "string", desc: "text to find", req: true},
-			{name: "new", typ: "string", desc: "replacement text", req: true},
-			{name: "all", typ: "boolean", desc: "replace every occurrence"},
-		},
-		fn: toolEdit,
-	},
-	{
-		name: "search",
-		desc: "Search the web",
-		params: []param{
-			{name: "query", typ: "string", desc: "search query", req: true},
-		},
-		fn: toolSearch,
-	},
-	{
-		name: "fetch",
-		desc: "Fetch a URL as readable text",
-		params: []param{
-			{name: "url", typ: "string", desc: "url to fetch", req: true},
-		},
-		fn: toolFetch,
-	},
-	{
-		name: "code",
-		desc: "Run a bash script; every mini tool is available as a command",
-		params: []param{
-			{name: "script", typ: "string", desc: "bash script to run", req: true},
-			{name: "timeout", typ: "integer", desc: "timeout in seconds (default 120)"},
-		},
-		fn: toolCode,
-	},
+	{"bash", "Run a bash command and return its output", []param{
+		{"cmd", "string", "bash script to run", true},
+		{"timeout", "integer", "timeout in seconds (default 120)", false},
+	}, toolBash},
+	{"read", "Read lines of a file", []param{
+		{"path", "string", "file to read", true},
+		{"offset", "integer", "first line, 1-based (default 1)", false},
+		{"limit", "integer", "max lines (default 2000)", false},
+	}, toolRead},
+	{"write", "Write content to a file, creating parent directories", []param{
+		{"path", "string", "file to write", true},
+		{"content", "string", "file content", true},
+	}, toolWrite},
+	{"edit", "Exact string replacement in a file", []param{
+		{"path", "string", "file to edit", true},
+		{"old", "string", "text to find", true},
+		{"new", "string", "replacement text", true},
+		{"all", "boolean", "replace every occurrence", false},
+	}, toolEdit},
+	{"search", "Search the web", []param{
+		{"query", "string", "search query", true},
+	}, toolSearch},
+	{"fetch", "Fetch a URL as readable text", []param{
+		{"url", "string", "url to fetch", true},
+	}, toolFetch},
+	{"code", "Run a bash script; every mini tool is available as a command", []param{
+		{"script", "string", "bash script to run", true},
+		{"timeout", "integer", "timeout in seconds (default 120)", false},
+	}, toolCode},
 }
 
 // codeMode is on with -code or MINI_CODE=1; the model is then offered only the code tool.
@@ -633,9 +607,6 @@ func codemodeSection() string {
 	var b strings.Builder
 	b.WriteString("Codemode: you have one tool, `code`, which runs a bash script. Do as much as possible per script:\n" +
 		"chain steps, loop, filter output, and print only what you need. These commands are available inside scripts:\n")
-	type entry struct{ usage, desc string }
-	var es []entry
-	width := 0
 	for _, t := range tools {
 		if t.name == "bash" || t.name == "code" {
 			continue
@@ -648,18 +619,11 @@ func codemodeSection() string {
 				parts = append(parts, "["+p.name+"]")
 			}
 		}
-		u := "mini " + t.name + " " + strings.Join(parts, " ")
-		if len(u) > width {
-			width = len(u)
-		}
-		es = append(es, entry{u, t.desc})
-	}
-	for _, e := range es {
 		note := ""
-		if strings.HasPrefix(e.usage, "mini write ") {
+		if t.name == "write" {
 			note = "   (content can come from stdin: cat <<'EOF' | mini write <path>)"
 		}
-		fmt.Fprintf(&b, "  %-*s — %s%s\n", width+2, e.usage, e.desc, note)
+		fmt.Fprintf(&b, "  mini %s %s — %s%s\n", t.name, strings.Join(parts, " "), t.desc, note)
 	}
 	b.WriteString("plus every normal Unix command.\n")
 	return b.String()
