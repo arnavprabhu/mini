@@ -133,6 +133,10 @@ func toolBash(ctx context.Context, a map[string]any) (string, error) {
 	return shell(ctx, str(a, "cmd"), num(a, "timeout", 120))
 }
 
+func toolCode(ctx context.Context, a map[string]any) (string, error) {
+	return shell(ctx, str(a, "script"), num(a, "timeout", 120))
+}
+
 func toolRead(ctx context.Context, a map[string]any) (string, error) {
 	data, err := os.ReadFile(str(a, "path"))
 	if err != nil {
@@ -360,6 +364,29 @@ var tools = []tool{
 		},
 		fn: toolFetch,
 	},
+	{
+		name: "code",
+		desc: "Run a bash script; every mini tool is available as a command",
+		params: []param{
+			{name: "script", typ: "string", desc: "bash script to run", req: true},
+			{name: "timeout", typ: "integer", desc: "timeout in seconds (default 120)"},
+		},
+		fn: toolCode,
+	},
+}
+
+// codeMode is on with -code or MINI_CODE=1; the model is then offered only the code tool.
+var codeMode bool
+
+// offered returns the tools offered to the model in the current mode.
+func offered() []tool {
+	var out []tool
+	for _, t := range tools {
+		if (t.name == "code") == codeMode {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 func findTool(name string) *tool {
@@ -463,7 +490,7 @@ var apiClient = &http.Client{}
 func streamChat(ctx context.Context, cfg config, history []map[string]any, onText, onReason func(string)) (string, []call, usage, error) {
 	msgs := append([]map[string]any{{"role": "system", "content": systemPrompt()}}, history...)
 	var schemas []map[string]any
-	for _, t := range tools {
+	for _, t := range offered() {
 		props := map[string]any{}
 		var req []string
 		for _, p := range t.params {
@@ -600,6 +627,43 @@ func loadConfig() (config, error) {
 	return cfg, nil
 }
 
+// codemodeSection lists the tools available inside code scripts, generated from the tool table.
+func codemodeSection() string {
+	var b strings.Builder
+	b.WriteString("Codemode: you have one tool, `code`, which runs a bash script. Do as much as possible per script:\n" +
+		"chain steps, loop, filter output, and print only what you need. These commands are available inside scripts:\n")
+	type entry struct{ usage, desc string }
+	var es []entry
+	width := 0
+	for _, t := range tools {
+		if t.name == "bash" || t.name == "code" {
+			continue
+		}
+		var parts []string
+		for _, p := range t.params {
+			if p.req {
+				parts = append(parts, "<"+p.name+">")
+			} else {
+				parts = append(parts, "["+p.name+"]")
+			}
+		}
+		u := "mini " + t.name + " " + strings.Join(parts, " ")
+		if len(u) > width {
+			width = len(u)
+		}
+		es = append(es, entry{u, t.desc})
+	}
+	for _, e := range es {
+		note := ""
+		if strings.HasPrefix(e.usage, "mini write ") {
+			note = "   (content can come from stdin: cat <<'EOF' | mini write <path>)"
+		}
+		fmt.Fprintf(&b, "  %-*s — %s%s\n", width+2, e.usage, e.desc, note)
+	}
+	b.WriteString("plus every normal Unix command.\n")
+	return b.String()
+}
+
 func systemPrompt() string {
 	cwd, _ := os.Getwd()
 	var b strings.Builder
@@ -609,6 +673,9 @@ func systemPrompt() string {
 	fmt.Fprintf(&b, "Working directory: %s\nOS: %s\nDate: %s\n", cwd, runtime.GOOS, time.Now().Format("2006-01-02"))
 	if data, err := os.ReadFile("AGENTS.md"); err == nil {
 		fmt.Fprintf(&b, "Project instructions (AGENTS.md):\n%s\n", clip(string(data), 20000))
+	}
+	if codeMode {
+		b.WriteString(codemodeSection())
 	}
 	return b.String()
 }
@@ -752,7 +819,9 @@ func main() {
 	}
 	prompt := flag.String("p", "", "one-shot prompt")
 	model := flag.String("m", "", "model id")
+	code := flag.Bool("code", false, "codemode on")
 	flag.Parse()
+	codeMode = *code || os.Getenv("MINI_CODE") == "1"
 	cfg, err := loadConfig()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)

@@ -47,6 +47,24 @@ func TestHtml2text(t *testing.T) {
 	}
 }
 
+func TestOffered(t *testing.T) {
+	codeMode = false
+	defer func() { codeMode = false }()
+	for _, tl := range offered() {
+		if tl.name == "code" {
+			t.Error("codemode off must not offer code")
+		}
+	}
+	if n := len(offered()); n != len(tools)-1 {
+		t.Errorf("codemode off: offered %d of %d tools", n, len(tools)-1)
+	}
+	codeMode = true
+	sel := offered()
+	if len(sel) != 1 || sel[0].name != "code" {
+		t.Errorf("codemode on: offered %+v", sel)
+	}
+}
+
 func TestParseStream(t *testing.T) {
 	var text, reason string
 	_, calls, u, err := parseStream(strings.NewReader(sampleStream), func(s string) { text += s }, func(s string) { reason += s })
