@@ -81,6 +81,9 @@ func shell(ctx context.Context, script string, seconds int) (string, error) {
 	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
+		if ctx.Err() == context.Canceled {
+			return interrupted(string(out)), nil // the user interrupted it
+		}
 		if ctx.Err() == context.DeadlineExceeded {
 			return string(out) + fmt.Sprintf("\n[timed out after %ds]", seconds), nil
 		}

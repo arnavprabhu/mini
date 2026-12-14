@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestAssistantMessage(t *testing.T) {
@@ -225,5 +226,74 @@ func TestStepLimit(t *testing.T) {
 func TestGitBranchNoRepo(t *testing.T) {
 	if got := gitBranch(t.TempDir()); got != "" {
 		t.Errorf("branch of a non-repo = %q, want empty", got)
+	}
+}
+
+func TestInterrupted(t *testing.T) {
+	if got := interrupted(""); got != "[interrupted by the user]" {
+		t.Errorf("empty: %q", got)
+	}
+	if got := interrupted("half an answer\n"); got != "half an answer\n[interrupted by the user]" {
+		t.Errorf("text: %q", got)
+	}
+}
+
+func TestRunCallInterrupted(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if got := runCall(ctx, call{name: "bash", arguments: `{"command":"echo hi"}`}); got != "[interrupted by the user]" {
+		t.Errorf("not started: %q", got)
+	}
+
+	// A tool that is running when the user interrupts keeps its output so far.
+	started := make(chan struct{})
+	fake := tool{name: "fakewait", params: []param{{name: "x", typ: "string", req: true}},
+		fn: func(ctx context.Context, a map[string]any) (string, error) {
+			close(started)
+			<-ctx.Done()
+			return "partial output", nil
+		}}
+	tools = append(tools, fake)
+	defer func() { tools = tools[:len(tools)-1] }()
+	ctx, cancel = context.WithCancel(context.Background())
+	done := make(chan string, 1)
+	go func() { done <- runCall(ctx, call{name: "fakewait", arguments: `{"x":"y"}`}) }()
+	<-started
+	cancel()
+	if got := <-done; got != "partial output\n[interrupted by the user]" {
+		t.Errorf("running tool: %q", got)
+	}
+}
+
+func TestBashInterrupted(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan string, 1)
+	go func() {
+		done <- runCall(ctx, call{name: "bash", arguments: `{"command":"echo started; sleep 5"}`})
+	}()
+	time.Sleep(200 * time.Millisecond)
+	cancel()
+	got := <-done
+	if strings.Contains(got, "[exit -1]") {
+		t.Errorf("cancelled command still reports an exit code: %q", got)
+	}
+	if !strings.HasSuffix(got, "[interrupted by the user]") {
+		t.Errorf("missing the interrupt marker: %q", got)
+	}
+}
+
+func TestToolMessages(t *testing.T) {
+	calls := []call{{id: "a"}, {id: "b"}, {id: "c"}}
+	got := toolMessages(calls, []string{"one", "", "three"})
+	if len(got) != 3 {
+		t.Fatalf("%d results for %d calls", len(got), len(calls))
+	}
+	for i, m := range got {
+		if m["role"] != "tool" || m["tool_call_id"] != calls[i].id {
+			t.Errorf("%d: %v", i, m)
+		}
+	}
+	if got[0]["content"] != "one" || got[1]["content"] != "[interrupted by the user]" || got[2]["content"] != "three" {
+		t.Errorf("contents: %v", got)
 	}
 }

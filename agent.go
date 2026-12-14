@@ -221,6 +221,14 @@ func saveCut(s string, max int) string {
 	return s[:half] + fmt.Sprintf("\n…[%d bytes cut; full output in %s]…\n", len(s)-max, path) + s[len(s)-half:]
 }
 
+// interrupted closes text cut short by the user with the marker on its own line.
+func interrupted(text string) string {
+	if text == "" {
+		return "[interrupted by the user]"
+	}
+	return strings.TrimRight(text, "\n") + "\n[interrupted by the user]"
+}
+
 // runCall runs one tool call and returns its clipped result.
 func runCall(ctx context.Context, c call) string {
 	t := findTool(c.name)
@@ -235,9 +243,15 @@ func runCall(ctx context.Context, c call) string {
 		return "error: " + msg
 	}
 	if ctx.Err() != nil {
-		return "interrupted"
+		return "[interrupted by the user]"
 	}
 	res, err := t.fn(ctx, args)
+	if ctx.Err() != nil {
+		if strings.HasSuffix(strings.TrimRight(res, "\n"), "[interrupted by the user]") {
+			return saveCut(res, 30000)
+		}
+		return saveCut(interrupted(res), 30000)
+	}
 	if err != nil {
 		return "error: " + err.Error()
 	}
@@ -245,6 +259,22 @@ func runCall(ctx context.Context, c call) string {
 		return "(no output)"
 	}
 	return saveCut(res, 30000)
+}
+
+// toolMessages pairs every call with exactly one result message, in order.
+func toolMessages(calls []call, results []string) []map[string]any {
+	msgs := make([]map[string]any, len(calls))
+	for i, c := range calls {
+		res := ""
+		if i < len(results) {
+			res = results[i]
+		}
+		if res == "" {
+			res = "[interrupted by the user]"
+		}
+		msgs[i] = map[string]any{"role": "tool", "tool_call_id": c.id, "content": res}
+	}
+	return msgs
 }
 
 // readOnlyBatch reports whether every call is a read-only tool, safe to run concurrently.
@@ -278,6 +308,9 @@ func run(ctx context.Context, history *[]map[string]any, cfg config) error {
 	}()
 	limit := stepLimit()
 	for step := 0; step < limit; step++ {
+		if ctx.Err() != nil {
+			return ctx.Err() // an interrupt already ended this run
+		}
 		uiWait("thinking")
 		text, reason, reasonField, calls, u, err := streamChat(ctx, cfg, *history, uiText, uiReason)
 		uiStepEnd(len(calls) == 0)
@@ -290,7 +323,11 @@ func run(ctx context.Context, history *[]map[string]any, cfg config) error {
 			tot.last = u.last
 		}
 		if err != nil {
-			return err // nothing appended for a failed or cancelled stream
+			if ctx.Err() != nil {
+				// keep the partial answer, so the next request has no two user messages in a row
+				*history = append(*history, assistantMessage(interrupted(text), reason, reasonField, nil))
+			}
+			return err
 		}
 		*history = append(*history, assistantMessage(text, reason, reasonField, calls))
 		if len(calls) == 0 {
@@ -322,12 +359,8 @@ func run(ctx context.Context, history *[]map[string]any, cfg config) error {
 				uiResult(c, results[i])
 			}
 		}
-		for i, c := range calls {
-			*history = append(*history, map[string]any{
-				"role":         "tool",
-				"tool_call_id": c.id,
-				"content":      results[i],
-			})
+		for _, m := range toolMessages(calls, results) {
+			*history = append(*history, m)
 		}
 	}
 	return fmt.Errorf("step limit (%d) reached", limit)
