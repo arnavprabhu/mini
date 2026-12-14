@@ -80,6 +80,7 @@ func TestCallHeader(t *testing.T) {
 		{"read", `{"path":"a.go"}`, "\x1b[36m● read\x1b[0m a.go"},
 		{"read", `{"path":"a.go","offset":2}`, "\x1b[36m● read\x1b[0m a.go:2"},
 		{"write", `{"path":"x","content":"a\nb\n"}`, "\x1b[36m● write\x1b[0m x\x1b[2m (2 lines)\x1b[0m"},
+		{"write", `{"path":"x","content":"a\n"}`, "\x1b[36m● write\x1b[0m x\x1b[2m (1 line)\x1b[0m"},
 		{"edit", `{"path":"x","old":"a","new":"b"}`, "\x1b[36m● edit\x1b[0m x"},
 		{"search", `{"query":"go fmt"}`, "\x1b[36m● search\x1b[0m go fmt"},
 		{"fetch", `{"url":"https://example.com"}`, "\x1b[36m● fetch\x1b[0m https://example.com"},
@@ -170,7 +171,7 @@ func TestResultPreview(t *testing.T) {
 		{
 			tool: "edit", args: `{"path":"f","old":"a\nb","new":"a\nb\nc"}`,
 			res:  "edited f: lines 3-3",
-			want: "\x1b[2m…\x1b[0m\n\x1b[2m  b\x1b[0m\n\x1b[32m+ c\x1b[0m",
+			want: "\x1b[2m  b\x1b[0m\n\x1b[32m+ c\x1b[0m",
 		},
 		{
 			tool: "write", res: "wrote 5 bytes to x",
@@ -218,7 +219,13 @@ func TestLineDiff(t *testing.T) {
 			name: "change in the middle",
 			old:  "a\nb\nc\nd\ne",
 			new:  "a\nb\nX\nd\ne",
-			want: []string{"…", " b", "-c", "+X", " d", "…"},
+			want: []string{" b", "-c", "+X", " d"},
+		},
+		{
+			name: "change followed by unchanged lines",
+			old:  "a\nb\nc\nd",
+			new:  "a\nX\nc\nd",
+			want: []string{" a", "-b", "+X", " c"},
 		},
 		{
 			name: "two changes far apart",

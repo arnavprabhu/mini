@@ -458,7 +458,12 @@ func callHeader(c call, width int) string {
 		}
 	case c.name == "write":
 		summary = shortPath(str(args, "path"), cwd, home)
-		extra = fmt.Sprintf(" (%d lines)", len(textLines(str(args, "content"))))
+		n := len(textLines(str(args, "content")))
+		word := "lines"
+		if n == 1 {
+			word = "line"
+		}
+		extra = fmt.Sprintf(" (%d %s)", n, word)
 	case c.name == "edit":
 		summary = shortPath(str(args, "path"), cwd, home)
 	case c.name == "search":
@@ -597,6 +602,18 @@ func contextDiff(ops []diffLine) []diffLine {
 	return out
 }
 
+// trimContext drops a leading or trailing '…' line: at the very start or end
+// of a diff it only says that unchanged text continues, which is already clear.
+func trimContext(ops []diffLine) []diffLine {
+	if len(ops) > 0 && ops[0].kind == "…" {
+		ops = ops[1:]
+	}
+	if len(ops) > 0 && ops[len(ops)-1].kind == "…" {
+		ops = ops[:len(ops)-1]
+	}
+	return ops
+}
+
 // lineDiff is the diff between two texts as display lines, before colouring:
 // a line diff by longest common subsequence, with one unchanged line kept on
 // each side of a change. Above diffMaxLines lines per side it falls back to the
@@ -625,7 +642,7 @@ func lineDiff(old, new string) []diffLine {
 	for l, r := 0, len(ops)-1; l < r; l, r = l+1, r-1 {
 		ops[l], ops[r] = ops[r], ops[l]
 	}
-	return contextDiff(ops)
+	return trimContext(contextDiff(ops))
 }
 
 // diffPreview shows an edit as coloured display lines, cut to the width:
