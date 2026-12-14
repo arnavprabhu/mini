@@ -1,6 +1,8 @@
 package main
 
 import (
+	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -95,6 +97,63 @@ func TestCallHeader(t *testing.T) {
 	}
 }
 
+func TestShortPath(t *testing.T) {
+	cwd, home := "/work/mini", "/home/me"
+	for _, c := range []struct{ path, want string }{
+		{"/work/mini/lib/tags.py", "lib/tags.py"},
+		{"/work/mini", "."},
+		{"/work/mini/", "."},
+		{"/home/me/notes.txt", "~/notes.txt"},
+		{"/home/me", "~"},
+		{"/home/me/other/a.go", "~/other/a.go"},
+		{"/etc/hosts", "/etc/hosts"},
+		{"lib/tags.py", "lib/tags.py"},
+		{"", ""},
+	} {
+		if got := shortPath(c.path, cwd, home); got != c.want {
+			t.Errorf("shortPath(%q) = %q, want %q", c.path, got, c.want)
+		}
+	}
+	// A shared prefix string does not make a path inside the directory.
+	if got := shortPath("/a/bc/file", "/a/b", home); got != "/a/bc/file" {
+		t.Errorf("shortPath(%q) = %q, want it unchanged", "/a/bc/file", got)
+	}
+	// A working directory under home is still shown relative to itself.
+	if got := shortPath("/home/me/work/mini/a.go", "/home/me/work/mini", home); got != "a.go" {
+		t.Errorf("shortPath under home = %q, want %q", got, "a.go")
+	}
+}
+
+func TestCallHeaderShowsDisplayPath(t *testing.T) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := callHeader(call{name: "read", arguments: `{"path":"` + cwd + `/lib/x.go"}`}, 100)
+	if want := "\x1b[36m● read\x1b[0m lib/x.go"; got != want {
+		t.Errorf("read header = %q, want %q", got, want)
+	}
+	got = callHeader(call{name: "bash", arguments: `{"command":"cd ` + cwd + ` && ls"}`}, 100)
+	if want := "\x1b[36m● bash\x1b[0m ls"; got != want {
+		t.Errorf("bash header = %q, want %q", got, want)
+	}
+}
+
+func TestStripCD(t *testing.T) {
+	for _, c := range []struct{ script, cwd, want string }{
+		{"cd /work && ls", "/work", "ls"},
+		{"cd /work && echo hi\nls", "/work", "echo hi\nls"},
+		{"cd /work; ls", "/work", "cd /work; ls"},
+		{"cd /other && ls", "/work", "cd /other && ls"},
+		{"ls", "/work", "ls"},
+		{"cd /work && ls", "", "cd /work && ls"},
+	} {
+		if got := stripCD(c.script, c.cwd); got != c.want {
+			t.Errorf("stripCD(%q, %q) = %q, want %q", c.script, c.cwd, got, c.want)
+		}
+	}
+}
+
 func TestResultPreview(t *testing.T) {
 	for _, c := range []struct {
 		tool, args, res, want string
@@ -106,12 +165,12 @@ func TestResultPreview(t *testing.T) {
 		{
 			tool: "edit", args: `{"path":"f","old":"one\ntwo\nthree","new":"one\n2\nthree"}`,
 			res:  "edited f: line 2",
-			want: "\x1b[31m- two\x1b[0m\n\x1b[32m+ 2\x1b[0m",
+			want: "\x1b[2m  one\x1b[0m\n\x1b[31m- two\x1b[0m\n\x1b[32m+ 2\x1b[0m\n\x1b[2m  three\x1b[0m",
 		},
 		{
 			tool: "edit", args: `{"path":"f","old":"a\nb","new":"a\nb\nc"}`,
 			res:  "edited f: lines 3-3",
-			want: "\x1b[32m+ c\x1b[0m",
+			want: "\x1b[2m…\x1b[0m\n\x1b[2m  b\x1b[0m\n\x1b[32m+ c\x1b[0m",
 		},
 		{
 			tool: "write", res: "wrote 5 bytes to x",
@@ -147,6 +206,73 @@ func TestResultPreview(t *testing.T) {
 		if got != c.want {
 			t.Errorf("%s %q:\n got %q\nwant %q", c.tool, c.res, got, c.want)
 		}
+	}
+}
+
+func TestLineDiff(t *testing.T) {
+	for _, c := range []struct {
+		name, old, new string
+		want           []string
+	}{
+		{
+			name: "change in the middle",
+			old:  "a\nb\nc\nd\ne",
+			new:  "a\nb\nX\nd\ne",
+			want: []string{"…", " b", "-c", "+X", " d", "…"},
+		},
+		{
+			name: "two changes far apart",
+			old:  "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10",
+			new:  "l1\nx2\nl3\nl4\nl5\nl6\nl7\nl8\nx9\nl10",
+			want: []string{" l1", "-l2", "+x2", " l3", "…", " l8", "-l9", "+x9", " l10"},
+		},
+		{
+			name: "insertion",
+			old:  "a\nb",
+			new:  "a\nx\nb",
+			want: []string{" a", "+x", " b"},
+		},
+		{
+			name: "deletion",
+			old:  "a\nx\nb",
+			new:  "a\nb",
+			want: []string{" a", "-x", " b"},
+		},
+		{
+			name: "identical",
+			old:  "same\ntext",
+			new:  "same\ntext",
+			want: nil,
+		},
+	} {
+		var got []string
+		for _, l := range lineDiff(c.old, c.new) {
+			if l.kind == "…" {
+				got = append(got, "…")
+			} else {
+				got = append(got, l.kind+l.text)
+			}
+		}
+		if strings.Join(got, "\n") != strings.Join(c.want, "\n") {
+			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+func TestLineDiffFallback(t *testing.T) {
+	var old, new strings.Builder
+	for i := 1; i <= diffMaxLines+1; i++ {
+		fmt.Fprintf(&old, "line %d\n", i)
+		if i == 200 {
+			new.WriteString("changed\n")
+		} else {
+			fmt.Fprintf(&new, "line %d\n", i)
+		}
+	}
+	got := lineDiff(old.String(), new.String())
+	want := []diffLine{{"-", "line 200"}, {"+", "changed"}}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Errorf("fallback diff = %q, want %q", got, want)
 	}
 }
 
@@ -212,77 +338,6 @@ func TestTailPreviewCount(t *testing.T) {
 	want = []string{dim("… 1 line above"), dim("b")}
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Errorf("single line: got %q, want %q", got, want)
-	}
-}
-
-// mdCases are Markdown samples and their rendered output.
-var mdCases = []struct{ in, want string }{
-	{"plain text, no markdown\n", "plain text, no markdown\n"},
-	{"plain text without a newline", "plain text without a newline"},
-	{"# Title\n", "\x1b[1mTitle\x1b[0m\n"},
-	{"# a `b` c\n", "\x1b[1ma \x1b[36mb\x1b[0m\x1b[1m c\x1b[0m\n"},
-	{"###### Six hashes\n", "\x1b[1mSix hashes\x1b[0m\n"},
-	{"####### Seven is not a heading\n", "####### Seven is not a heading\n"},
-	{"#no space\n", "#no space\n"},
-	{"- one\n* two\n  - indented\n", "• one\n• two\n  • indented\n"},
-	{"a **bold** word\n", "a \x1b[1mbold\x1b[0m word\n"},
-	{"a `code` word\n", "a \x1b[36mcode\x1b[0m word\n"},
-	{"`one` and **two**\n", "\x1b[36mone\x1b[0m and \x1b[1mtwo\x1b[0m\n"},
-	{"a * b\n", "a * b\n"},
-	{"**unclosed at the end\n", "\x1b[1munclosed at the end\x1b[0m\n"},
-	{
-		"```\n**not bold**\n# not a heading\n```\n",
-		"\x1b[2m```\x1b[0m\n\x1b[36m**not bold**\x1b[0m\n\x1b[36m# not a heading\x1b[0m\n\x1b[2m```\x1b[0m\n",
-	},
-	{
-		"```go\nfmt.Println(1)\n```\n",
-		"\x1b[2m```go\x1b[0m\n\x1b[36mfmt.Println(1)\x1b[0m\n\x1b[2m```\x1b[0m\n",
-	},
-	{"after a fence\n", "after a fence\n"},
-}
-
-// renderAll feeds s in one piece.
-func renderAll(s string) string {
-	var m mdRender
-	return m.feed(s) + m.flush()
-}
-
-// renderBytes feeds s one byte at a time.
-func renderBytes(s string) string {
-	var m mdRender
-	var b strings.Builder
-	for i := 0; i < len(s); i++ {
-		b.WriteString(m.feed(s[i : i+1]))
-	}
-	b.WriteString(m.flush())
-	return b.String()
-}
-
-func TestMdRender(t *testing.T) {
-	for _, c := range mdCases {
-		if got := renderAll(c.in); got != c.want {
-			t.Errorf("render %q:\n got %q\nwant %q", c.in, got, c.want)
-		}
-	}
-}
-
-func TestMdRenderChunking(t *testing.T) {
-	for _, c := range mdCases {
-		all, each := renderAll(c.in), renderBytes(c.in)
-		if all != each {
-			t.Errorf("chunking changed %q:\n all at once %q\n one byte    %q", c.in, all, each)
-		}
-	}
-}
-
-func TestMdRenderFlush(t *testing.T) {
-	var m mdRender
-	got := m.feed("**open") + m.flush()
-	if want := "\x1b[1mopen\x1b[0m"; got != want {
-		t.Errorf("flush: got %q, want %q", got, want)
-	}
-	if got := m.feed("plain"); got != "plain" {
-		t.Errorf("renderer not reset after flush: %q", got)
 	}
 }
 

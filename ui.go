@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -143,6 +144,9 @@ func uiText(s string) {
 	}
 	out := s
 	if stdoutTTY {
+		if md.width == 0 {
+			md.width = uiWidth() // set once, when the answer starts
+		}
 		out = md.feed(s)
 	}
 	if s != "" {
@@ -345,9 +349,43 @@ func numberText(v any) string {
 	return fmt.Sprint(v)
 }
 
+// shortPath shows an absolute path relative to the working directory, or from
+// the home directory; any other path, and a relative one, is unchanged.
+func shortPath(path, cwd, home string) string {
+	if path == "" || !filepath.IsAbs(path) {
+		return path
+	}
+	path = filepath.Clean(path)
+	if cwd != "" {
+		if rel, err := filepath.Rel(filepath.Clean(cwd), path); err == nil && rel != ".." && !strings.HasPrefix(rel, "../") {
+			return rel
+		}
+	}
+	if home != "" {
+		if rel, err := filepath.Rel(filepath.Clean(home), path); err == nil && rel != ".." && !strings.HasPrefix(rel, "../") {
+			return filepath.Join("~", rel)
+		}
+	}
+	return path
+}
+
+// stripCD hides a leading "cd <working directory> && " from a script.
+func stripCD(script, cwd string) string {
+	if cwd == "" {
+		return script
+	}
+	prefix := "cd " + cwd + " && "
+	if strings.HasPrefix(script, prefix) {
+		return script[len(prefix):]
+	}
+	return script
+}
+
 // callHeader is the header of a tool call: a cyan dot and the name, then a summary.
 func callHeader(c call, width int) string {
 	args, ok := argMap(c)
+	cwd, _ := os.Getwd()
+	home := os.Getenv("HOME")
 	summary, extra := "", ""
 	switch {
 	case !ok:
@@ -361,21 +399,22 @@ func callHeader(c call, width int) string {
 				script = str(args, "cmd") // older name of the parameter
 			}
 		}
+		script = stripCD(script, cwd)
 		lines := strings.Split(script, "\n")
 		summary = lines[0]
 		if n := len(lines) - 1; n > 0 {
 			extra = fmt.Sprintf(" (+%d lines)", n)
 		}
 	case c.name == "read":
-		summary = str(args, "path")
+		summary = shortPath(str(args, "path"), cwd, home)
 		if v, found := args["offset"]; found {
 			summary += ":" + numberText(v)
 		}
 	case c.name == "write":
-		summary = str(args, "path")
+		summary = shortPath(str(args, "path"), cwd, home)
 		extra = fmt.Sprintf(" (%d lines)", len(textLines(str(args, "content"))))
 	case c.name == "edit":
-		summary = str(args, "path")
+		summary = shortPath(str(args, "path"), cwd, home)
 	case c.name == "search":
 		summary = str(args, "query")
 	case c.name == "fetch":
@@ -420,24 +459,144 @@ func tailPreview(lines []string, n, width int) []string {
 	return out
 }
 
-// diffPreview shows an edit as red "-" lines of old and green "+" lines of new,
-// leaving out the lines that are equal at the start and at the end of both.
-func diffPreview(old, new string, width int) []string {
-	ol, nl := textLines(old), textLines(new)
+// diffLine is one display line of an edit diff: kind is " " (unchanged),
+// "-" (removed), "+" (added) or "…" (a run of unchanged lines left out).
+type diffLine struct {
+	kind string
+	text string
+}
+
+// diffMaxLines caps each side of a diff; above it the simple method is used.
+const diffMaxLines = 400
+
+// lcsTable is the longest common subsequence lengths of the line slices a and b.
+func lcsTable(a, b []string) [][]int {
+	dp := make([][]int, len(a)+1)
+	for i := range dp {
+		dp[i] = make([]int, len(b)+1)
+	}
+	for i := 1; i <= len(a); i++ {
+		for j := 1; j <= len(b); j++ {
+			switch {
+			case a[i-1] == b[j-1]:
+				dp[i][j] = dp[i-1][j-1] + 1
+			case dp[i-1][j] >= dp[i][j-1]:
+				dp[i][j] = dp[i-1][j]
+			default:
+				dp[i][j] = dp[i][j-1]
+			}
+		}
+	}
+	return dp
+}
+
+// simpleDiff is the old method: the equal lines at the start and at the end
+// are left out and everything between them is removed and added.
+func simpleDiff(a, b []string) []diffLine {
 	p := 0
-	for p < len(ol) && p < len(nl) && ol[p] == nl[p] {
+	for p < len(a) && p < len(b) && a[p] == b[p] {
 		p++
 	}
 	s := 0
-	for s < len(ol)-p && s < len(nl)-p && ol[len(ol)-1-s] == nl[len(nl)-1-s] {
+	for s < len(a)-p && s < len(b)-p && a[len(a)-1-s] == b[len(b)-1-s] {
 		s++
 	}
-	var out []string
-	for _, l := range ol[p : len(ol)-s] {
-		out = append(out, red("- "+cutWidth(l, width-2)))
+	var out []diffLine
+	for _, l := range a[p : len(a)-s] {
+		out = append(out, diffLine{"-", l})
 	}
-	for _, l := range nl[p : len(nl)-s] {
-		out = append(out, green("+ "+cutWidth(l, width-2)))
+	for _, l := range b[p : len(b)-s] {
+		out = append(out, diffLine{"+", l})
+	}
+	return out
+}
+
+// contextDiff keeps at most one unchanged line on each side of a change and
+// turns a longer unchanged run into one '…' line.
+func contextDiff(ops []diffLine) []diffLine {
+	var out []diffLine
+	for i := 0; i < len(ops); {
+		if ops[i].kind != " " {
+			out = append(out, ops[i])
+			i++
+			continue
+		}
+		j := i
+		for j < len(ops) && ops[j].kind == " " {
+			j++
+		}
+		n := j - i
+		before, after := i > 0, j < len(ops)
+		switch {
+		case !before && !after: // nothing but unchanged lines
+		case before && after:
+			if n <= 2 {
+				out = append(out, ops[i:j]...)
+			} else {
+				out = append(out, ops[i], diffLine{"…", ""}, ops[j-1])
+			}
+		case after: // the start of the text
+			if n > 1 {
+				out = append(out, diffLine{"…", ""})
+			}
+			out = append(out, ops[j-1])
+		case before: // the end of the text
+			out = append(out, ops[i])
+			if n > 1 {
+				out = append(out, diffLine{"…", ""})
+			}
+		}
+		i = j
+	}
+	return out
+}
+
+// lineDiff is the diff between two texts as display lines, before colouring:
+// a line diff by longest common subsequence, with one unchanged line kept on
+// each side of a change. Above diffMaxLines lines per side it falls back to the
+// simple method.
+func lineDiff(old, new string) []diffLine {
+	a, b := textLines(old), textLines(new)
+	if len(a) > diffMaxLines || len(b) > diffMaxLines {
+		return simpleDiff(a, b)
+	}
+	dp := lcsTable(a, b)
+	var ops []diffLine
+	for i, j := len(a), len(b); i > 0 || j > 0; {
+		switch {
+		case i > 0 && j > 0 && a[i-1] == b[j-1]:
+			ops = append(ops, diffLine{" ", a[i-1]})
+			i--
+			j--
+		case j > 0 && (i == 0 || dp[i][j-1] >= dp[i-1][j]):
+			ops = append(ops, diffLine{"+", b[j-1]})
+			j--
+		default:
+			ops = append(ops, diffLine{"-", a[i-1]})
+			i--
+		}
+	}
+	for l, r := 0, len(ops)-1; l < r; l, r = l+1, r-1 {
+		ops[l], ops[r] = ops[r], ops[l]
+	}
+	return contextDiff(ops)
+}
+
+// diffPreview shows an edit as coloured display lines, cut to the width:
+// removed lines red, added lines green, unchanged lines dim.
+func diffPreview(old, new string, width int) []string {
+	var out []string
+	for _, l := range lineDiff(old, new) {
+		switch l.kind {
+		case "-":
+			out = append(out, red("- "+cutWidth(l.text, width-2)))
+		case "+":
+			out = append(out, green("+ "+cutWidth(l.text, width-2)))
+		case "…":
+			out = append(out, dim("…"))
+		default:
+			out = append(out, dim("  "+cutWidth(l.text, width-2)))
+		}
 	}
 	if len(out) > 16 {
 		n := len(out) - 16
@@ -487,234 +646,4 @@ func resultPreview(c call, res string, width int) string {
 		}
 	}
 	return strings.Join(out, "\n")
-}
-
-// Markdown states of mdRender.
-const (
-	mdStart      = iota // outside a fence, at the start of a line
-	mdLine              // outside a fence, in a line
-	mdHeading           // in a heading line
-	mdFenceOpen         // a fence line, printed dim
-	mdFenceStart        // inside a fence, at the start of a line
-	mdFenceBody         // inside a fence, in a content line
-	mdFenceClose        // the closing fence line
-)
-
-// mdRender is a streaming Markdown renderer for answer text on a terminal.
-type mdRender struct {
-	buf       string
-	state     int
-	indented  bool // the current line started with indentation
-	bold      bool
-	code      bool
-	fenceCyan bool // the cyan style of fence content is open
-}
-
-// md renders the answer text while it streams, when stdout is a terminal.
-var md mdRender
-
-// feed adds a chunk and returns the text that can be printed now.
-func (m *mdRender) feed(chunk string) string {
-	m.buf += chunk
-	return m.run(false)
-}
-
-// flush ends the answer: it returns what is still held back and resets all styles.
-func (m *mdRender) flush() string {
-	out := m.run(true)
-	if m.bold || m.code || m.fenceCyan {
-		out += "\x1b[0m"
-	}
-	*m = mdRender{}
-	return out
-}
-
-// run renders as much of the buffer as is unambiguous; eof means the input ends.
-func (m *mdRender) run(eof bool) string {
-	var b strings.Builder
-	for {
-		switch m.state {
-		case mdStart:
-			for len(m.buf) > 0 && (m.buf[0] == ' ' || m.buf[0] == '\t') {
-				b.WriteByte(m.buf[0])
-				m.buf = m.buf[1:]
-				m.indented = true
-			}
-			if m.buf == "" {
-				return b.String()
-			}
-			c := m.buf[0]
-			switch {
-			case c == '#' && !m.indented:
-				n := 0
-				for n < len(m.buf) && m.buf[n] == '#' {
-					n++
-				}
-				if n == len(m.buf) {
-					if !eof {
-						return b.String() // could still become a heading
-					}
-					m.state = mdLine
-					continue
-				}
-				if n > 6 || m.buf[n] != ' ' {
-					m.state = mdLine
-					continue
-				}
-				m.bold = true
-				b.WriteString("\x1b[1m")
-				m.buf = m.buf[n+1:]
-				m.state = mdHeading
-			case c == '-' || c == '*':
-				if len(m.buf) < 2 && !eof {
-					return b.String()
-				}
-				if len(m.buf) >= 2 && m.buf[1] == ' ' {
-					b.WriteString("• ")
-					m.buf = m.buf[2:]
-				}
-				m.state = mdLine
-			case c == '`' && !m.indented:
-				n := 0
-				for n < len(m.buf) && m.buf[n] == '`' {
-					n++
-				}
-				switch {
-				case n >= 3:
-					m.state = mdFenceOpen
-				case n == len(m.buf) && !eof:
-					return b.String()
-				default:
-					m.state = mdLine
-				}
-			default:
-				m.state = mdLine
-			}
-		case mdLine:
-			if m.buf == "" {
-				return b.String()
-			}
-			switch m.buf[0] {
-			case '\n':
-				if m.bold || m.code {
-					b.WriteString("\x1b[0m")
-					m.bold, m.code = false, false
-				}
-				b.WriteByte('\n')
-				m.buf = m.buf[1:]
-				m.state = mdStart
-				m.indented = false
-			case '*':
-				if len(m.buf) < 2 && !eof {
-					return b.String()
-				}
-				if len(m.buf) >= 2 && m.buf[1] == '*' {
-					m.buf = m.buf[2:]
-					m.toggle(&b, &m.bold, "\x1b[1m")
-				} else {
-					b.WriteByte('*')
-					m.buf = m.buf[1:]
-				}
-			case '`':
-				if len(m.buf) < 2 && !eof {
-					return b.String()
-				}
-				m.buf = m.buf[1:]
-				m.toggle(&b, &m.code, "\x1b[36m")
-			default:
-				b.WriteByte(m.buf[0])
-				m.buf = m.buf[1:]
-			}
-		case mdHeading:
-			if m.buf == "" {
-				return b.String()
-			}
-			switch m.buf[0] {
-			case '\n':
-				if m.bold || m.code {
-					b.WriteString("\x1b[0m")
-					m.bold, m.code = false, false
-				}
-				b.WriteByte('\n')
-				m.buf = m.buf[1:]
-				m.state = mdStart
-				m.indented = false
-			case '`':
-				if len(m.buf) < 2 && !eof {
-					return b.String()
-				}
-				m.buf = m.buf[1:]
-				m.toggle(&b, &m.code, "\x1b[36m")
-			default:
-				b.WriteByte(m.buf[0])
-				m.buf = m.buf[1:]
-			}
-		case mdFenceOpen, mdFenceClose:
-			i := strings.IndexByte(m.buf, '\n')
-			if i < 0 && !eof {
-				return b.String()
-			}
-			line := m.buf
-			if i >= 0 {
-				line = m.buf[:i]
-				m.buf = m.buf[i+1:]
-			} else {
-				m.buf = ""
-			}
-			b.WriteString("\x1b[2m" + line + "\x1b[0m")
-			if i >= 0 {
-				b.WriteByte('\n')
-			}
-			if m.state == mdFenceOpen {
-				m.state = mdFenceStart
-			} else {
-				m.state = mdStart
-				m.indented = false
-			}
-		case mdFenceStart:
-			if m.buf == "" {
-				return b.String()
-			}
-			if len(m.buf) < 3 && strings.HasPrefix("```", m.buf) && !eof {
-				return b.String()
-			}
-			if strings.HasPrefix(m.buf, "```") {
-				m.state = mdFenceClose
-			} else {
-				m.state = mdFenceBody
-			}
-		case mdFenceBody:
-			if !m.fenceCyan {
-				b.WriteString("\x1b[36m")
-				m.fenceCyan = true
-			}
-			i := strings.IndexByte(m.buf, '\n')
-			if i < 0 {
-				b.WriteString(m.buf)
-				m.buf = ""
-				return b.String()
-			}
-			b.WriteString(m.buf[:i])
-			b.WriteString("\x1b[0m\n")
-			m.fenceCyan = false
-			m.buf = m.buf[i+1:]
-			m.state = mdFenceStart
-		}
-	}
-}
-
-// toggle flips one inline style and writes the escape sequence that is needed now.
-func (m *mdRender) toggle(b *strings.Builder, on *bool, seq string) {
-	*on = !*on
-	if *on {
-		b.WriteString(seq)
-		return
-	}
-	b.WriteString("\x1b[0m")
-	if m.bold {
-		b.WriteString("\x1b[1m")
-	}
-	if m.code {
-		b.WriteString("\x1b[36m")
-	}
 }
