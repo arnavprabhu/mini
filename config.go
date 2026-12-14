@@ -1,19 +1,14 @@
 package main
 
 import (
-	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math/rand"
-	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
-	"time"
 )
 
 type config struct {
@@ -254,7 +249,7 @@ func providers() []provider {
 	sort.Strings(names)
 	for _, name := range names {
 		s := d.sections[name]
-		out = append(out, provider{name: name, url: s.url, key: s.key, model: s.model, needsKey: true})
+		out = append(out, provider{name: name, url: s.url, key: s.key, model: s.model})
 	}
 	return out
 }
@@ -269,8 +264,20 @@ func findProvider(name string) (provider, bool) {
 	return provider{}, false
 }
 
-// providerKey returns a provider's stored key, its environment variable, or the legacy key file.
+// providerKey resolves a provider's key from its environment, section or key file.
 func providerKey(p provider) string {
+	if p.name == "opencode" || p.name == "custom" {
+		if v := os.Getenv("MINI_API_KEY"); v != "" {
+			return v
+		}
+		if p.key != "" {
+			return p.key
+		}
+		if v := cfgReadFile().settings["MINI_API_KEY"]; v != "" {
+			return v
+		}
+		return cfgKeyFile()
+	}
 	if p.key != "" {
 		return p.key
 	}
@@ -278,9 +285,6 @@ func providerKey(p provider) string {
 		if v := os.Getenv(p.keyEnv); v != "" {
 			return v
 		}
-	}
-	if p.name == "opencode" {
-		return cfgKeyFile()
 	}
 	return ""
 }
@@ -458,7 +462,7 @@ var errNoKey = errors.New("no API key")
 func cfgKeyError(cfg config) error {
 	p, ok := findProvider(cfg.provider)
 	if !ok {
-		p = provider{name: cfg.provider, needsKey: true}
+		return nil // custom providers do not need a key
 	}
 	if p.needsKey && cfg.key == "" {
 		return provNoKeyErr(p)
@@ -494,7 +498,7 @@ func loadConfig() (config, error) {
 		if base == "" {
 			return cfg, fmt.Errorf("unknown provider %q", provName)
 		}
-		p = provider{name: provName, url: base, needsKey: true}
+		p = provider{name: provName, url: base}
 	}
 	cfg.baseURL = p.url
 	if base != "" {
@@ -511,14 +515,7 @@ func loadConfig() (config, error) {
 		}
 	}
 	cfg.model = model
-	key := get("MINI_API_KEY", "")
-	if key == "" {
-		key = providerKey(p)
-	}
-	if key == "" && legacy {
-		key = cfgKeyFile()
-	}
-	cfg.key = key
+	cfg.key = providerKey(p)
 	if p.needsKey && cfg.key == "" {
 		return cfg, provNoKeyErr(p)
 	}
@@ -555,86 +552,43 @@ func modelDefault(provName string) string {
 	return ""
 }
 
-// modelInfo is one entry of a provider's model list.
-type modelInfo struct {
-	id, name string
-	levels   []string
-}
-
-// modelCache keeps the last successful model list per base URL.
-var modelCache = map[string][]modelInfo{}
-var modelCacheMu sync.Mutex
-
-// modelListPayload is the OpenAI /models response, including OpenCode's extra fields.
-type modelListPayload struct {
-	Data []struct {
-		ID           string `json:"id"`
-		Name         string `json:"name"`
-		Capabilities *struct {
-			Reasoning *struct {
-				Effort []string `json:"effort"`
-			} `json:"reasoning"`
-		} `json:"capabilities"`
-	} `json:"data"`
-}
-
-// listModels fetches GET <baseURL>/models and caches the successful result per base URL.
-func listModels(ctx context.Context, cfg config) ([]modelInfo, error) {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, "GET", cfg.baseURL+"/models", nil)
-	if err != nil {
-		return nil, err
+// thinkClamp moves effort to the nearest cached model level when it is not allowed.
+func thinkClamp(cfg *config) bool {
+	if thinkNormalize(cfg.effort) == "off" {
+		return false
 	}
-	if cfg.key != "" {
-		req.Header.Set("Authorization", "Bearer "+cfg.key)
+	levels, ok := modelCachedLevels(*cfg)
+	if !ok {
+		return false
 	}
-	req.Header.Set("User-Agent", "mini/"+version)
-	resp, err := apiClient.Do(req)
-	if err != nil {
-		return nil, err
+	allowed := map[string]bool{}
+	for _, l := range levels {
+		allowed[thinkNormalize(l)] = true
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 200))
-		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(b))
+	want := thinkNormalize(cfg.effort)
+	if allowed[want] {
+		return false
 	}
-	var payload modelListPayload
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return nil, err
-	}
-	models := make([]modelInfo, 0, len(payload.Data))
-	for _, m := range payload.Data {
-		if m.ID == "" {
-			continue
-		}
-		info := modelInfo{id: m.ID, name: m.Name}
-		if m.Capabilities != nil && m.Capabilities.Reasoning != nil {
-			for _, l := range m.Capabilities.Reasoning.Effort {
-				if l = strings.TrimSpace(l); l != "" {
-					info.levels = append(info.levels, l)
-				}
-			}
-		}
-		models = append(models, info)
-	}
-	modelCacheMu.Lock()
-	modelCache[cfg.baseURL] = models
-	modelCacheMu.Unlock()
-	return models, nil
-}
-
-// modelLevels returns the cached levels for the current model, else thinkLevels.
-func modelLevels(cfg config) []string {
-	modelCacheMu.Lock()
-	models := modelCache[cfg.baseURL]
-	modelCacheMu.Unlock()
-	for _, m := range models {
-		if m.id == cfg.model && len(m.levels) > 0 {
-			return append([]string(nil), m.levels...)
+	cur := -1
+	for i, l := range thinkLevels {
+		if l == want {
+			cur = i
+			break
 		}
 	}
-	return thinkLevels
+	for i := cur - 1; i >= 1; i-- {
+		if allowed[thinkLevels[i]] {
+			cfg.effort = thinkLevels[i]
+			return true
+		}
+	}
+	for i := cur + 1; i < len(thinkLevels); i++ {
+		if i > 0 && allowed[thinkLevels[i]] {
+			cfg.effort = thinkLevels[i]
+			return true
+		}
+	}
+	return false
 }
 
 // setThinking sets the thinking level, saving MINI_EFFORT when asked.
@@ -655,12 +609,13 @@ func setThinking(cfg *config, level string, save bool) error {
 	return nil
 }
 
-// selectModel applies a model or provider/model[:level] reference, saving when asked.
+// selectModel applies a model or provider/model[:level] reference atomically, saving when asked.
 func selectModel(cfg *config, ref string, save bool) error {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
 		return errors.New("model is empty")
 	}
+	next := *cfg
 	var p provider
 	hasProv := false
 	rest := ref
@@ -678,7 +633,7 @@ func selectModel(cfg *config, ref string, save bool) error {
 	}
 	providerOnly := hasProv && rest == ""
 	if hasProv {
-		cfg.provider, cfg.baseURL, cfg.key = p.name, p.url, providerKey(p)
+		next.provider, next.baseURL, next.key = p.name, p.url, providerKey(p)
 	}
 	if providerOnly {
 		picked := p.model
@@ -688,36 +643,41 @@ func selectModel(cfg *config, ref string, save bool) error {
 		if picked == "" {
 			return fmt.Errorf("provider %s has no default model: pick a model as %s/<model>", p.name, p.name)
 		}
-		cfg.model = picked
+		next.model = picked
 	} else {
-		cfg.model = rest
+		next.model = rest
 	}
+	saveEffort := false
 	if level != "" {
-		if err := setThinking(cfg, level, false); err != nil {
+		if err := setThinking(&next, level, false); err != nil {
 			return err
 		}
+		saveEffort = true
+	} else if thinkClamp(&next) {
+		saveEffort = true
 	}
 	if save {
-		for _, kv := range [][2]string{{"MINI_PROVIDER", cfg.provider}, {"MINI_MODEL", cfg.model}} {
+		for _, kv := range [][2]string{{"MINI_PROVIDER", next.provider}, {"MINI_MODEL", next.model}} {
 			if err := saveSetting(kv[0], kv[1]); err != nil {
 				return err
 			}
 		}
-		if level != "" {
-			if err := saveSetting("MINI_EFFORT", cfg.effort); err != nil {
+		if saveEffort {
+			if err := saveSetting("MINI_EFFORT", next.effort); err != nil {
 				return err
 			}
 		}
-		sp, ok := findProvider(cfg.provider)
+		sp, ok := findProvider(next.provider)
 		if !ok {
-			sp = provider{name: cfg.provider, url: cfg.baseURL, needsKey: true}
+			sp = provider{name: next.provider, url: next.baseURL}
 		}
-		sp.model = cfg.model
+		sp.model = next.model
 		if err := saveProvider(sp); err != nil {
 			return err
 		}
 	}
-	if hasProv && p.needsKey && cfg.key == "" {
+	*cfg = next
+	if hasProv && p.needsKey && next.key == "" {
 		return provNoKeyErr(p)
 	}
 	return nil

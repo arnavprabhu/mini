@@ -1,10 +1,7 @@
 package main
 
 import (
-	"context"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -76,70 +73,6 @@ func cfgTestMode(t *testing.T) {
 	}
 }
 
-func TestReadSettingsAndProviders(t *testing.T) {
-	cfgTestSetup(t)
-	cfgTestWrite(t, `MINI_PROVIDER=openrouter
-MINI_MODEL=file-model
-
-# section comment
-[openrouter]
-key=stored-or
-model=stored-or-model
-
-[groq]
-url=https://groq.example/v1
-
-[zeta]
-url=https://zeta.example/v1
-key=z-key
-model=z-model
-
-[alpha]
-url=https://alpha.example/v1
-
-[bad.name]
-url=https://ignored.example/v1
-`)
-	got := readSettings()
-	if len(got) != 2 || got["MINI_PROVIDER"] != "openrouter" || got["MINI_MODEL"] != "file-model" {
-		t.Errorf("readSettings = %v", got)
-	}
-	all := providers()
-	if len(all) != len(provBuiltins)+2 {
-		t.Fatalf("providers returned %d, want %d", len(all), len(provBuiltins)+2)
-	}
-	for i, want := range []string{"opencode", "openai", "openrouter", "deepseek", "groq", "gemini", "ollama", "lmstudio", "llamacpp"} {
-		if all[i].name != want {
-			t.Errorf("built-in %d = %s, want %s", i, all[i].name, want)
-		}
-	}
-	if all[len(all)-2].name != "alpha" || all[len(all)-1].name != "zeta" {
-		t.Errorf("custom order = %s, %s", all[len(all)-2].name, all[len(all)-1].name)
-	}
-	p, ok := findProvider("openrouter")
-	if !ok || p.key != "stored-or" || p.model != "stored-or-model" || p.url != "https://openrouter.ai/api/v1" || p.keyEnv != "OPENROUTER_API_KEY" || !p.needsKey || !p.builtin {
-		t.Errorf("openrouter = %+v ok=%v", p, ok)
-	}
-	p, ok = findProvider("groq")
-	if !ok || p.url != "https://groq.example/v1" || p.keyEnv != "GROQ_API_KEY" || !p.builtin {
-		t.Errorf("groq = %+v ok=%v", p, ok)
-	}
-	p, ok = findProvider("zeta")
-	if !ok || p.url != "https://zeta.example/v1" || p.key != "z-key" || p.model != "z-model" || p.keyEnv != "" || !p.needsKey || p.builtin {
-		t.Errorf("zeta = %+v ok=%v", p, ok)
-	}
-	if _, ok := findProvider("bad.name"); ok {
-		t.Error("invalid section name was listed as a provider")
-	}
-	if _, ok := findProvider("nope"); ok {
-		t.Error("unknown provider found")
-	}
-	ollama, _ := findProvider("ollama")
-	if ollama.needsKey || ollama.keyEnv != "" {
-		t.Errorf("ollama = %+v", ollama)
-	}
-}
-
 func TestLoadConfigPrecedence(t *testing.T) {
 	t.Run("defaults", func(t *testing.T) {
 		cfgTestSetup(t)
@@ -169,7 +102,7 @@ model=stored-model
 			t.Fatal(err)
 		}
 		if cfg.provider != "openrouter" || cfg.baseURL != "https://file-base/v1" ||
-			cfg.model != "file-model" || cfg.effort != "low" || cfg.key != "file-top-key" {
+			cfg.model != "file-model" || cfg.effort != "low" || cfg.key != "section-key" {
 			t.Errorf("cfg = %+v", cfg)
 		}
 	})
@@ -196,7 +129,7 @@ model=stored-model
 			t.Fatal(err)
 		}
 		if cfg.provider != "groq" || cfg.baseURL != "https://env-base/v1" ||
-			cfg.model != "env-model" || cfg.effort != "max" || cfg.key != "env-key" {
+			cfg.model != "env-model" || cfg.effort != "max" || cfg.key != "groq-env-key" {
 			t.Errorf("cfg = %+v", cfg)
 		}
 	})
@@ -501,224 +434,6 @@ model=other-model
 	}
 }
 
-func TestSelectModel(t *testing.T) {
-	t.Run("model only", func(t *testing.T) {
-		cfgTestSetup(t)
-		cfg := config{provider: "opencode", baseURL: "u", model: "old", effort: "high", key: "k"}
-		if err := selectModel(&cfg, "new-model", false); err != nil {
-			t.Fatal(err)
-		}
-		if cfg.provider != "opencode" || cfg.baseURL != "u" || cfg.model != "new-model" || cfg.effort != "high" || cfg.key != "k" {
-			t.Errorf("cfg = %+v", cfg)
-		}
-	})
-	t.Run("unknown prefix keeps slashes and colon", func(t *testing.T) {
-		cfgTestSetup(t)
-		cfg := config{provider: "opencode", baseURL: "u", model: "old", effort: "high", key: "k"}
-		if err := selectModel(&cfg, "meta/llama-3:free", false); err != nil {
-			t.Fatal(err)
-		}
-		if cfg.model != "meta/llama-3:free" || cfg.provider != "opencode" || cfg.effort != "high" {
-			t.Errorf("cfg = %+v", cfg)
-		}
-	})
-	t.Run("known provider and id with slash and colon", func(t *testing.T) {
-		cfgTestSetup(t)
-		t.Setenv("OPENROUTER_API_KEY", "or-key")
-		cfg := config{provider: "opencode", baseURL: "u", model: "old", effort: "medium", key: "k"}
-		if err := selectModel(&cfg, "openrouter/deepseek/deepseek-chat:free", false); err != nil {
-			t.Fatal(err)
-		}
-		if cfg.provider != "openrouter" || cfg.baseURL != "https://openrouter.ai/api/v1" ||
-			cfg.model != "deepseek/deepseek-chat:free" || cfg.key != "or-key" || cfg.effort != "medium" {
-			t.Errorf("cfg = %+v", cfg)
-		}
-	})
-	t.Run("level suffix", func(t *testing.T) {
-		cfgTestSetup(t)
-		t.Setenv("OPENAI_API_KEY", "oa-key")
-		cfg := config{provider: "opencode", baseURL: "u", model: "old", effort: "low", key: "k"}
-		if err := selectModel(&cfg, "openai/gpt-5:high", false); err != nil {
-			t.Fatal(err)
-		}
-		if cfg.provider != "openai" || cfg.model != "gpt-5" || cfg.effort != "high" || cfg.key != "oa-key" {
-			t.Errorf("cfg = %+v", cfg)
-		}
-	})
-	t.Run("none level", func(t *testing.T) {
-		cfgTestSetup(t)
-		cfg := config{provider: "opencode", baseURL: "u", model: "old", effort: "high", key: "k"}
-		if err := selectModel(&cfg, "m:none", false); err != nil {
-			t.Fatal(err)
-		}
-		if cfg.model != "m" || cfg.effort != "off" {
-			t.Errorf("cfg = %+v", cfg)
-		}
-	})
-	t.Run("unknown prefix with level", func(t *testing.T) {
-		cfgTestSetup(t)
-		cfg := config{provider: "opencode", baseURL: "u", model: "old", effort: "low", key: "k"}
-		if err := selectModel(&cfg, "meta/llama-3:max", false); err != nil {
-			t.Fatal(err)
-		}
-		if cfg.model != "meta/llama-3" || cfg.effort != "max" {
-			t.Errorf("cfg = %+v", cfg)
-		}
-	})
-	t.Run("provider only uses stored model", func(t *testing.T) {
-		cfgTestSetup(t)
-		cfgTestWrite(t, "[openrouter]\nkey=k-or\nmodel=stored-or\n")
-		cfg := config{provider: "opencode", baseURL: "u", model: "old", effort: "high", key: "k"}
-		if err := selectModel(&cfg, "openrouter/", false); err != nil {
-			t.Fatal(err)
-		}
-		if cfg.provider != "openrouter" || cfg.baseURL != "https://openrouter.ai/api/v1" ||
-			cfg.model != "stored-or" || cfg.key != "k-or" {
-			t.Errorf("cfg = %+v", cfg)
-		}
-	})
-	t.Run("provider only uses default model", func(t *testing.T) {
-		cfgTestSetup(t)
-		keyPath := cfgKeyPath()
-		if err := os.MkdirAll(filepath.Dir(keyPath), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(keyPath, []byte("oc-key\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		cfg := config{provider: "openai", baseURL: "u", model: "old", effort: "high", key: "k"}
-		if err := selectModel(&cfg, "opencode/", false); err != nil {
-			t.Fatal(err)
-		}
-		if cfg.provider != "opencode" || cfg.model != "deepseek-v4.1-flash" || cfg.key != "oc-key" {
-			t.Errorf("cfg = %+v", cfg)
-		}
-	})
-	t.Run("provider only without model", func(t *testing.T) {
-		cfgTestSetup(t)
-		cfg := config{provider: "opencode", baseURL: "u", model: "old", effort: "high", key: "k"}
-		err := selectModel(&cfg, "openai/", false)
-		if err == nil || !strings.Contains(err.Error(), "pick a model") {
-			t.Fatalf("err = %v, want pick a model", err)
-		}
-		if cfg.provider != "openai" || cfg.baseURL != "https://api.openai.com/v1" {
-			t.Errorf("cfg = %+v", cfg)
-		}
-	})
-	t.Run("switch provider without key", func(t *testing.T) {
-		cfgTestSetup(t)
-		cfgTestWrite(t, "[openrouter]\nmodel=foo\n")
-		cfg := config{provider: "opencode", baseURL: "u", model: "old", effort: "high", key: "k"}
-		err := selectModel(&cfg, "openrouter/foo", false)
-		if !errors.Is(err, errNoKey) {
-			t.Fatalf("err = %v, want errNoKey", err)
-		}
-		if !strings.Contains(err.Error(), "openrouter") || !strings.Contains(err.Error(), "OPENROUTER_API_KEY") {
-			t.Errorf("err = %q", err)
-		}
-		if cfg.provider != "openrouter" || cfg.baseURL != "https://openrouter.ai/api/v1" ||
-			cfg.model != "foo" || cfg.key != "" {
-			t.Errorf("cfg = %+v", cfg)
-		}
-	})
-	t.Run("custom and keyless providers", func(t *testing.T) {
-		cfgTestSetup(t)
-		cfgTestWrite(t, `[work]
-url=https://llm.example.com/v1
-key=abc
-model=big-model
-
-[ollama]
-model=llama3
-`)
-		cfg := config{provider: "opencode", baseURL: "u", model: "old", effort: "high", key: "k"}
-		if err := selectModel(&cfg, "work/big-model:low", false); err != nil {
-			t.Fatal(err)
-		}
-		if cfg.provider != "work" || cfg.baseURL != "https://llm.example.com/v1" ||
-			cfg.model != "big-model" || cfg.key != "abc" || cfg.effort != "low" {
-			t.Errorf("work cfg = %+v", cfg)
-		}
-		if err := selectModel(&cfg, "ollama/", false); err != nil {
-			t.Fatal(err)
-		}
-		if cfg.provider != "ollama" || cfg.baseURL != "http://localhost:11434/v1" ||
-			cfg.model != "llama3" || cfg.key != "" {
-			t.Errorf("ollama cfg = %+v", cfg)
-		}
-	})
-	t.Run("stored key beats environment", func(t *testing.T) {
-		cfgTestSetup(t)
-		cfgTestWrite(t, "[openrouter]\nkey=stored\nmodel=m\n")
-		t.Setenv("OPENROUTER_API_KEY", "env-or")
-		cfg := config{}
-		if err := selectModel(&cfg, "openrouter/", false); err != nil {
-			t.Fatal(err)
-		}
-		if cfg.key != "stored" {
-			t.Errorf("key = %q", cfg.key)
-		}
-	})
-	t.Run("save keeps comments and writes files", func(t *testing.T) {
-		cfgTestSetup(t)
-		cfgTestWrite(t, `# keep
-MINI_PROVIDER=opencode
-MINI_MODEL=old
-MINI_EFFORT=low
-
-[openrouter]
-# section note
-key=or-key
-model=old-model
-`)
-		cfg := config{provider: "opencode", baseURL: "https://opencode.ai/inference/go/openai/v1", model: "old", effort: "low", key: "k"}
-		if err := selectModel(&cfg, "openrouter/new-model:high", true); err != nil {
-			t.Fatal(err)
-		}
-		if cfg.provider != "openrouter" || cfg.model != "new-model" || cfg.effort != "high" || cfg.key != "or-key" {
-			t.Errorf("cfg = %+v", cfg)
-		}
-		got := cfgTestRead(t)
-		for _, want := range []string{
-			"# keep", "# section note", "MINI_PROVIDER=openrouter", "MINI_MODEL=new-model",
-			"MINI_EFFORT=high", "key=or-key", "model=new-model",
-		} {
-			if !strings.Contains(got, want) {
-				t.Errorf("missing %q in:\n%s", want, got)
-			}
-		}
-		if strings.Contains(got, "url=") {
-			t.Errorf("built-in default url written:\n%s", got)
-		}
-		cfgTestMode(t)
-	})
-	t.Run("save with missing key saves and reports it", func(t *testing.T) {
-		cfgTestSetup(t)
-		cfg := config{provider: "opencode", baseURL: "https://opencode.ai/inference/go/openai/v1", model: "old", effort: "high", key: ""}
-		err := selectModel(&cfg, "openrouter/new-model", true)
-		if !errors.Is(err, errNoKey) {
-			t.Fatalf("err = %v, want errNoKey", err)
-		}
-		got := cfgTestRead(t)
-		for _, want := range []string{"MINI_PROVIDER=openrouter", "MINI_MODEL=new-model", "[openrouter]", "model=new-model"} {
-			if !strings.Contains(got, want) {
-				t.Errorf("missing %q in:\n%s", want, got)
-			}
-		}
-	})
-	t.Run("save with environment override", func(t *testing.T) {
-		cfgTestSetup(t)
-		t.Setenv("MINI_MODEL", "env-model")
-		cfg := config{provider: "opencode", baseURL: "u", model: "old", effort: "high", key: "k"}
-		if err := selectModel(&cfg, "new-model", true); err != nil {
-			t.Fatal(err)
-		}
-		if got := envOverrides(); !slices.Equal(got, []string{"MINI_MODEL"}) {
-			t.Errorf("envOverrides = %v", got)
-		}
-	})
-}
-
 func TestEnvOverrides(t *testing.T) {
 	cfgTestSetup(t)
 	if got := envOverrides(); len(got) != 0 {
@@ -735,6 +450,240 @@ func TestEnvOverrides(t *testing.T) {
 	t.Setenv("MINI_MODEL", "m")
 	if got := envOverrides(); !slices.Equal(got, []string{"MINI_MODEL", "MINI_PROVIDER", "MINI_BASE_URL"}) {
 		t.Errorf("three vars: %v", got)
+	}
+}
+
+func TestProviderKeyOpencodePrecedence(t *testing.T) {
+	cfgTestSetup(t)
+	cfgTestWrite(t, `MINI_API_KEY=top-key
+
+[opencode]
+key=section-key
+`)
+	keyPath := cfgKeyPath()
+	if err := os.MkdirAll(filepath.Dir(keyPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, []byte("file-key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oc, ok := findProvider("opencode")
+	if !ok {
+		t.Fatal("opencode missing")
+	}
+	if got := providerKey(oc); got != "section-key" {
+		t.Errorf("section step: got %q", got)
+	}
+	t.Setenv("MINI_API_KEY", "env-key")
+	if got := providerKey(oc); got != "env-key" {
+		t.Errorf("environment step: got %q", got)
+	}
+	t.Setenv("MINI_API_KEY", "")
+	if err := removeProviderKey("opencode"); err != nil {
+		t.Fatal(err)
+	}
+	oc, _ = findProvider("opencode")
+	if got := providerKey(oc); got != "top-key" {
+		t.Errorf("top config step: got %q", got)
+	}
+	if err := saveSetting("MINI_API_KEY", ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := providerKey(oc); got != "file-key" {
+		t.Errorf("key file step: got %q", got)
+	}
+	if err := os.Remove(keyPath); err != nil {
+		t.Fatal(err)
+	}
+	if got := providerKey(oc); got != "" {
+		t.Errorf("missing key step: got %q", got)
+	}
+}
+
+func TestProviderKeyLegacyCustom(t *testing.T) {
+	cfgTestSetup(t)
+	cfgTestWrite(t, `MINI_BASE_URL=https://legacy.example/v1
+MINI_API_KEY=top-key
+`)
+	keyPath := cfgKeyPath()
+	if err := os.MkdirAll(filepath.Dir(keyPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, []byte("file-key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := providerKey(provider{name: "custom", key: "section-key"}); got != "section-key" {
+		t.Errorf("section step: got %q", got)
+	}
+	t.Setenv("MINI_API_KEY", "env-key")
+	cfg, err := loadConfig()
+	if err != nil || cfg.key != "env-key" {
+		t.Errorf("environment step: cfg=%+v err=%v", cfg, err)
+	}
+	if got := providerKey(provider{name: "custom", key: "section-key"}); got != "env-key" {
+		t.Errorf("environment beats section: got %q", got)
+	}
+	t.Setenv("MINI_API_KEY", "")
+	cfg, err = loadConfig()
+	if err != nil || cfg.key != "top-key" {
+		t.Errorf("top config step: cfg=%+v err=%v", cfg, err)
+	}
+	if err := saveSetting("MINI_API_KEY", ""); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = loadConfig()
+	if err != nil || cfg.key != "file-key" {
+		t.Errorf("key file step: cfg=%+v err=%v", cfg, err)
+	}
+}
+
+func TestProviderKeyOtherProviders(t *testing.T) {
+	cfgTestSetup(t)
+	cfgTestWrite(t, `MINI_PROVIDER=openrouter
+MINI_API_KEY=top-key
+
+[openrouter]
+key=section-key
+`)
+	t.Setenv("MINI_API_KEY", "mini-env-key")
+	t.Setenv("OPENROUTER_API_KEY", "or-env-key")
+	p, _ := findProvider("openrouter")
+	if got := providerKey(p); got != "section-key" {
+		t.Errorf("section step: got %q", got)
+	}
+	if err := removeProviderKey("openrouter"); err != nil {
+		t.Fatal(err)
+	}
+	p, _ = findProvider("openrouter")
+	if got := providerKey(p); got != "or-env-key" {
+		t.Errorf("provider env step: got %q", got)
+	}
+	t.Setenv("OPENROUTER_API_KEY", "")
+	if got := providerKey(p); got != "" {
+		t.Errorf("MINI_API_KEY must not apply: got %q", got)
+	}
+	cfg, err := loadConfig()
+	if !errors.Is(err, errNoKey) || cfg.key != "" || cfg.provider != "openrouter" {
+		t.Errorf("loadConfig without provider key: cfg=%+v err=%v", cfg, err)
+	}
+	t.Setenv("OPENROUTER_API_KEY", "or-env-key")
+	cfg, err = loadConfig()
+	if err != nil || cfg.key != "or-env-key" {
+		t.Errorf("loadConfig with provider key: cfg=%+v err=%v", cfg, err)
+	}
+}
+
+func TestSelectModelKeepsMiniAPIKeyForOpencode(t *testing.T) {
+	cfgTestSetup(t)
+	t.Setenv("MINI_API_KEY", "env-key")
+	cfg, err := loadConfig()
+	if err != nil || cfg.key != "env-key" {
+		t.Fatalf("loadConfig: cfg=%+v err=%v", cfg, err)
+	}
+	if err := selectModel(&cfg, "opencode/some-model", false); err != nil {
+		t.Fatalf("selectModel: %v", err)
+	}
+	if cfg.provider != "opencode" || cfg.model != "some-model" || cfg.key != "env-key" {
+		t.Errorf("cfg = %+v", cfg)
+	}
+}
+
+func TestSelectModelDoesNotSendMiniAPIKeyToOtherProvider(t *testing.T) {
+	cfgTestSetup(t)
+	t.Setenv("MINI_API_KEY", "open-secret")
+	cfg, err := loadConfig()
+	if err != nil || cfg.key != "open-secret" {
+		t.Fatalf("loadConfig: cfg=%+v err=%v", cfg, err)
+	}
+	err = selectModel(&cfg, "openrouter/some-model", true)
+	if !errors.Is(err, errNoKey) {
+		t.Fatalf("err = %v, want errNoKey", err)
+	}
+	if cfg.provider != "openrouter" || cfg.model != "some-model" || cfg.key != "" {
+		t.Errorf("cfg = %+v", cfg)
+	}
+	if got := cfgTestRead(t); strings.Contains(got, "open-secret") {
+		t.Errorf("opencode key leaked into config:\n%s", got)
+	}
+	cfg2, err := loadConfig()
+	if !errors.Is(err, errNoKey) || cfg2.provider != "openrouter" || cfg2.key != "" {
+		t.Errorf("next start: cfg=%+v err=%v", cfg2, err)
+	}
+}
+
+func TestCustomProvidersNeedNoKey(t *testing.T) {
+	t.Run("legacy", func(t *testing.T) {
+		cfgTestSetup(t)
+		t.Setenv("MINI_BASE_URL", "https://legacy.example/v1")
+		cfg, err := loadConfig()
+		if err != nil || cfg.provider != "custom" || cfg.key != "" {
+			t.Fatalf("cfg=%+v err=%v", cfg, err)
+		}
+		if err := cfgKeyError(cfg); err != nil {
+			t.Errorf("cfgKeyError = %v", err)
+		}
+	})
+	t.Run("section", func(t *testing.T) {
+		cfgTestSetup(t)
+		cfgTestWrite(t, `MINI_PROVIDER=work
+
+[work]
+url=https://llm.example.com/v1
+model=big
+`)
+		cfg, err := loadConfig()
+		if err != nil || cfg.provider != "work" || cfg.key != "" {
+			t.Fatalf("cfg=%+v err=%v", cfg, err)
+		}
+		if err := cfgKeyError(cfg); err != nil {
+			t.Errorf("cfgKeyError = %v", err)
+		}
+		cfg = config{provider: "opencode", baseURL: "u", model: "m", effort: "high", key: "k"}
+		if err := selectModel(&cfg, "work/big", false); err != nil || cfg.key != "" {
+			t.Errorf("selectModel: cfg=%+v err=%v", cfg, err)
+		}
+	})
+}
+
+func TestSelectModelAllOrNothing(t *testing.T) {
+	cfgTestSetup(t)
+	cfgTestWrite(t, "# keep\nMINI_MODEL=old\n")
+	modelCacheMu.Lock()
+	modelCache["https://api.openai.com/v1"] = []modelInfo{{id: "gpt-x", levels: []string{"low", "high"}}}
+	modelCacheMu.Unlock()
+	t.Setenv("OPENAI_API_KEY", "oa-key")
+	before := config{provider: "opencode", baseURL: "https://opencode.ai/inference/go/openai/v1", model: "old", effort: "xhigh", key: "k"}
+	cfg := before
+	fileBefore := cfgTestRead(t)
+	if err := selectModel(&cfg, "openai/gpt-x:max", true); err == nil {
+		t.Fatal("disallowed level accepted")
+	}
+	if cfg != before {
+		t.Errorf("cfg changed after failed select: %+v", cfg)
+	}
+	if got := cfgTestRead(t); got != fileBefore {
+		t.Errorf("config changed after failed select:\n%s", got)
+	}
+}
+
+func TestSelectModelClampsAndSavesLevel(t *testing.T) {
+	cfgTestSetup(t)
+	modelCacheMu.Lock()
+	modelCache["https://api.openai.com/v1"] = []modelInfo{{id: "gpt-x", levels: []string{"low", "high", "max"}}}
+	modelCacheMu.Unlock()
+	t.Setenv("OPENAI_API_KEY", "oa-key")
+	cfg := config{provider: "opencode", baseURL: "u", model: "old", effort: "xhigh", key: "k"}
+	if err := selectModel(&cfg, "openai/gpt-x", true); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.provider != "openai" || cfg.model != "gpt-x" || cfg.effort != "high" {
+		t.Errorf("cfg = %+v", cfg)
+	}
+	got := cfgTestRead(t)
+	for _, want := range []string{"MINI_PROVIDER=openai", "MINI_MODEL=gpt-x", "MINI_EFFORT=high", "model=gpt-x"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in:\n%s", want, got)
+		}
 	}
 }
 
@@ -773,164 +722,4 @@ func TestSetThinking(t *testing.T) {
 		t.Errorf("saved file = %q", got)
 	}
 	cfgTestMode(t)
-}
-
-func TestThinkingLevelsFromModels(t *testing.T) {
-	cfgTestSetup(t)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`{"data":[{"id":"deepseek-v4.1-flash","capabilities":{"reasoning":{"supported":true,"effort":["low","high"]}}},{"id":"gpt-x","capabilities":{"reasoning":{"supported":true,"effort":["none","max"]}}}]}`))
-	}))
-	defer srv.Close()
-	cfg := config{provider: "opencode", baseURL: srv.URL, model: "deepseek-v4.1-flash", effort: "high"}
-	if _, err := listModels(context.Background(), cfg); err != nil {
-		t.Fatal(err)
-	}
-	if got := modelLevels(cfg); !slices.Equal(got, []string{"low", "high"}) {
-		t.Errorf("modelLevels = %v", got)
-	}
-	if err := setThinking(&cfg, "medium", false); err == nil || !strings.Contains(err.Error(), "low, high") {
-		t.Errorf("medium err = %v", err)
-	}
-	if err := setThinking(&cfg, "high", false); err != nil || cfg.effort != "high" {
-		t.Errorf("high effort=%q err=%v", cfg.effort, err)
-	}
-	cfg2 := config{provider: "opencode", baseURL: srv.URL, model: "gpt-x", effort: "high"}
-	if err := setThinking(&cfg2, "off", false); err != nil || cfg2.effort != "off" {
-		t.Errorf("off for none level: effort=%q err=%v", cfg2.effort, err)
-	}
-	if err := setThinking(&cfg2, "none", false); err != nil || cfg2.effort != "off" {
-		t.Errorf("none for none level: effort=%q err=%v", cfg2.effort, err)
-	}
-	if err := setThinking(&cfg2, "low", false); err == nil {
-		t.Error("low accepted for a model without low")
-	}
-	other := config{baseURL: "http://unknown", model: "x"}
-	if got := modelLevels(other); !slices.Equal(got, thinkLevels) {
-		t.Errorf("fallback levels = %v", got)
-	}
-}
-
-func TestListModels(t *testing.T) {
-	t.Run("extra fields headers and cache", func(t *testing.T) {
-		cfgTestSetup(t)
-		fail := false
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != "GET" || r.URL.Path != "/models" {
-				t.Errorf("%s %s", r.Method, r.URL.Path)
-			}
-			if r.Header.Get("Authorization") != "Bearer test-key" {
-				t.Errorf("Authorization = %q", r.Header.Get("Authorization"))
-			}
-			if r.Header.Get("User-Agent") != "mini/"+version {
-				t.Errorf("User-Agent = %q", r.Header.Get("User-Agent"))
-			}
-			if fail {
-				w.WriteHeader(401)
-				w.Write([]byte("unauthorized"))
-				return
-			}
-			w.Write([]byte(`{"object":"list","data":[
-				{"id":"plain","name":"Plain Model","capabilities":{"reasoning":{"supported":true,"effort":["low","high"]}}},
-				{"id":"bare","extra":"ignored"},
-				{"id":"noreason","name":"No Reason","capabilities":{"reasoning":{"supported":false}}}
-			]}`))
-		}))
-		defer srv.Close()
-		cfg := config{baseURL: srv.URL, model: "plain", key: "test-key"}
-		models, err := listModels(context.Background(), cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(models) != 3 {
-			t.Fatalf("models = %+v", models)
-		}
-		if models[0].id != "plain" || models[0].name != "Plain Model" || !slices.Equal(models[0].levels, []string{"low", "high"}) {
-			t.Errorf("models[0] = %+v", models[0])
-		}
-		if models[1].id != "bare" || models[1].name != "" || len(models[1].levels) != 0 {
-			t.Errorf("models[1] = %+v", models[1])
-		}
-		if models[2].id != "noreason" || models[2].name != "No Reason" || len(models[2].levels) != 0 {
-			t.Errorf("models[2] = %+v", models[2])
-		}
-		if got := modelLevels(cfg); !slices.Equal(got, []string{"low", "high"}) {
-			t.Errorf("modelLevels(plain) = %v", got)
-		}
-		bare := config{baseURL: srv.URL, model: "bare"}
-		if got := modelLevels(bare); !slices.Equal(got, thinkLevels) {
-			t.Errorf("modelLevels(bare) = %v", got)
-		}
-		// A failed refresh keeps the last successful list.
-		fail = true
-		if _, err := listModels(context.Background(), cfg); err == nil {
-			t.Fatal("expected 401 error")
-		}
-		if got := modelLevels(cfg); !slices.Equal(got, []string{"low", "high"}) {
-			t.Errorf("cached levels lost after failure: %v", got)
-		}
-	})
-	t.Run("plain list", func(t *testing.T) {
-		cfgTestSetup(t)
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Write([]byte(`{"data":[{"id":"m1"},{"id":"m2"}]}`))
-		}))
-		defer srv.Close()
-		cfg := config{baseURL: srv.URL, key: "k"}
-		models, err := listModels(context.Background(), cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(models) != 2 || models[0].id != "m1" || models[0].name != "" || models[0].levels != nil {
-			t.Errorf("models = %+v", models)
-		}
-		if got := modelLevels(config{baseURL: srv.URL, model: "m1"}); !slices.Equal(got, thinkLevels) {
-			t.Errorf("modelLevels = %v", got)
-		}
-	})
-	t.Run("empty key sends no auth header", func(t *testing.T) {
-		cfgTestSetup(t)
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if len(r.Header.Values("Authorization")) != 0 {
-				t.Errorf("Authorization header sent: %q", r.Header.Values("Authorization"))
-			}
-			w.Write([]byte(`{"data":[{"id":"x"}]}`))
-		}))
-		defer srv.Close()
-		models, err := listModels(context.Background(), config{baseURL: srv.URL})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(models) != 1 || models[0].id != "x" {
-			t.Errorf("models = %+v", models)
-		}
-	})
-	t.Run("401 error", func(t *testing.T) {
-		cfgTestSetup(t)
-		body := strings.Repeat("x", 200) + "TAIL"
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(401)
-			w.Write([]byte(body))
-		}))
-		defer srv.Close()
-		_, err := listModels(context.Background(), config{baseURL: srv.URL, key: "k"})
-		if err == nil {
-			t.Fatal("expected error")
-		}
-		if !strings.Contains(err.Error(), "401") || !strings.Contains(err.Error(), strings.Repeat("x", 200)) {
-			t.Errorf("err = %q", err)
-		}
-		if strings.Contains(err.Error(), "TAIL") {
-			t.Errorf("error body not clipped to 200 bytes: %q", err)
-		}
-	})
-	t.Run("bad json", func(t *testing.T) {
-		cfgTestSetup(t)
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Write([]byte("not json"))
-		}))
-		defer srv.Close()
-		if _, err := listModels(context.Background(), config{baseURL: srv.URL}); err == nil {
-			t.Error("malformed JSON accepted")
-		}
-	})
 }

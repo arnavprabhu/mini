@@ -89,6 +89,18 @@ func exitNow(code int) {
 	os.Exit(code)
 }
 
+// modelLine formats one model list entry for -list-models.
+func modelLine(m modelInfo) string {
+	parts := []string{m.id}
+	if m.name != "" {
+		parts = append(parts, m.name)
+	}
+	if len(m.levels) > 0 {
+		parts = append(parts, "["+strings.Join(m.levels, " ")+"]")
+	}
+	return strings.Join(parts, "  ")
+}
+
 func main() {
 	sysOutputSetup()
 	defer sysOutputRestore()
@@ -180,11 +192,7 @@ func main() {
 				!strings.Contains(strings.ToLower(m.name), filter) {
 				continue
 			}
-			if m.name != "" {
-				fmt.Printf("%s  %s\n", m.id, m.name)
-			} else {
-				fmt.Printf("%s\n", m.id)
-			}
+			fmt.Println(modelLine(m))
 		}
 		return
 	}

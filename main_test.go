@@ -58,6 +58,26 @@ func TestHtml2text(t *testing.T) {
 	}
 }
 
+func TestModelLine(t *testing.T) {
+	for _, c := range []struct {
+		m    modelInfo
+		want string
+	}{
+		{modelInfo{id: "m"}, "m"},
+		{modelInfo{id: "m", name: "Model"}, "m  Model"},
+		{modelInfo{id: "m", levels: []string{"low", "high"}}, "m  [low high]"},
+		{modelInfo{id: "m", name: "Model", levels: []string{"low"}}, "m  Model  [low]"},
+		{
+			modelInfo{id: "deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash 1214", levels: []string{"low", "high", "max"}},
+			"deepseek-v4.1-flash  DeepSeek V4.1 Flash 1214  [low high max]",
+		},
+	} {
+		if got := modelLine(c.m); got != c.want {
+			t.Errorf("modelLine(%+v) = %q, want %q", c.m, got, c.want)
+		}
+	}
+}
+
 func TestVersionLine(t *testing.T) {
 	want := "mini v0.3.0 " + runtime.GOOS + "/" + runtime.GOARCH
 	if got := versionLine("v0.3.0"); got != want {
@@ -509,5 +529,69 @@ func TestParseStreamReadError(t *testing.T) {
 	// Plain EOF without [DONE] still ends the stream normally.
 	if _, _, _, _, _, err := parseStream(strings.NewReader(chunk), func(string) {}, func(string) {}); err != nil {
 		t.Errorf("plain EOF: %v", err)
+	}
+}
+
+func TestReadSettingsAndProviders(t *testing.T) {
+	cfgTestSetup(t)
+	cfgTestWrite(t, `MINI_PROVIDER=openrouter
+MINI_MODEL=file-model
+
+# section comment
+[openrouter]
+key=stored-or
+model=stored-or-model
+
+[groq]
+url=https://groq.example/v1
+
+[zeta]
+url=https://zeta.example/v1
+key=z-key
+model=z-model
+
+[alpha]
+url=https://alpha.example/v1
+
+[bad.name]
+url=https://ignored.example/v1
+`)
+	got := readSettings()
+	if len(got) != 2 || got["MINI_PROVIDER"] != "openrouter" || got["MINI_MODEL"] != "file-model" {
+		t.Errorf("readSettings = %v", got)
+	}
+	all := providers()
+	if len(all) != len(provBuiltins)+2 {
+		t.Fatalf("providers returned %d, want %d", len(all), len(provBuiltins)+2)
+	}
+	for i, want := range []string{"opencode", "openai", "openrouter", "deepseek", "groq", "gemini", "ollama", "lmstudio", "llamacpp"} {
+		if all[i].name != want {
+			t.Errorf("built-in %d = %s, want %s", i, all[i].name, want)
+		}
+	}
+	if all[len(all)-2].name != "alpha" || all[len(all)-1].name != "zeta" {
+		t.Errorf("custom order = %s, %s", all[len(all)-2].name, all[len(all)-1].name)
+	}
+	p, ok := findProvider("openrouter")
+	if !ok || p.key != "stored-or" || p.model != "stored-or-model" || p.url != "https://openrouter.ai/api/v1" || p.keyEnv != "OPENROUTER_API_KEY" || !p.needsKey || !p.builtin {
+		t.Errorf("openrouter = %+v ok=%v", p, ok)
+	}
+	p, ok = findProvider("groq")
+	if !ok || p.url != "https://groq.example/v1" || p.keyEnv != "GROQ_API_KEY" || !p.builtin {
+		t.Errorf("groq = %+v ok=%v", p, ok)
+	}
+	p, ok = findProvider("zeta")
+	if !ok || p.url != "https://zeta.example/v1" || p.key != "z-key" || p.model != "z-model" || p.keyEnv != "" || p.needsKey || p.builtin {
+		t.Errorf("zeta = %+v ok=%v", p, ok)
+	}
+	if _, ok := findProvider("bad.name"); ok {
+		t.Error("invalid section name was listed as a provider")
+	}
+	if _, ok := findProvider("nope"); ok {
+		t.Error("unknown provider found")
+	}
+	ollama, _ := findProvider("ollama")
+	if ollama.needsKey || ollama.keyEnv != "" {
+		t.Errorf("ollama = %+v", ollama)
 	}
 }
