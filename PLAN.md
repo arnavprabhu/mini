@@ -10,7 +10,8 @@ If something here is impossible or wrong, stop and say so in your final report i
 
 1. Language: Go (installed: go1.27). **Standard library only.** `go.mod` must contain no `require` line.
 2. All program code lives in **one file: `main.go`**. Tests live in `main_test.go`.
-   Final size budget for `main.go`: **at most 650 lines** after `gofmt`. Smaller is better. No dead code, no unused helpers, no speculative features.
+   Final size budget for `main.go`: **at most 900 lines** after `gofmt`. Stay small by not writing code that is not needed: no dead code, no unused helpers, no speculative features.
+   **Never** pack several statements onto one line, shorten names, or fight `gofmt` to save lines. Readable, `gofmt`-clean code is required.
 3. Files allowed in the repo: `go.mod`, `main.go`, `main_test.go`, `.gitignore`, `README.md`, `PLAN.md`. Nothing else.
 4. Every stage must end with all of these passing, run from the repo root:
    `gofmt -l .` (prints nothing), `go vet ./...`, `go test ./...`, `go build -o mini .`
@@ -72,7 +73,7 @@ type tool struct {
 | `bash` | `cmd*` string, `timeout` integer (seconds, default 120) | Run `bash -c cmd`. See "Shell execution". |
 | `read` | `path*` string, `offset` integer (first line, 1-based, default 1), `limit` integer (max lines, default 2000) | Return the lines, each formatted `fmt.Sprintf("%6d\t%s\n", lineNo, line)`. If lines remain after the window, append `[N more lines]`. |
 | `write` | `path*` string, `content*` string | Create parent directories (`os.MkdirAll`), write the file (mode 0644). Return `wrote N bytes to PATH`. |
-| `edit` | `path*` string, `old*` string, `new*` string, `all` boolean | Exact string replacement. `old` not found: error `old text not found in PATH`. Found more than once and `all` is false: error `old text matches N times in PATH; add more context or set all`. Otherwise replace (one, or all) and return `edited PATH (N replacement(s))`. |
+| `edit` | `path*` string, `old*` string, `new*` string, `all` boolean | Exact string replacement. `old` not found: error `old text not found in PATH`. Empty `old`: error `old text is empty`. Found more than once and `all` is false: error `old text matches N times in PATH; add more context or set all`. Otherwise replace (one, or all) and return `edited PATH (N replacement(s))`. |
 | `search` | `query*` string | Web search (stage 2). |
 | `fetch` | `url*` string | Fetch a URL as readable text (stage 2). |
 | `code` | `script*` string, `timeout` integer | Codemode (stage 2). |
@@ -83,8 +84,9 @@ Argument helpers: JSON numbers arrive as `float64`. Write two tiny helpers, e.g.
 
 - Positional arguments map to `params` in order. Convert to the param type (`strconv.Atoi`, `strconv.ParseBool`).
 - More arguments than params: join the extra ones into the last param with single spaces (`mini search golang generics` → query `golang generics`).
-- If a required param is still missing and stdin is not a terminal: read all of stdin into the first missing required param (`echo hi | mini write /tmp/x.txt`).
-- If a required param is still missing: print `usage: mini <name> <param> [param]...` to stderr, exit 2.
+- "stdin is not a terminal" means `os.Stdin.Stat()` succeeded and `Mode()&os.ModeCharDevice == 0` (a pipe or a file).
+- If a required param is still missing and stdin is not a terminal: read all of stdin into the **first** missing required param, once (`echo hi | mini write /tmp/x.txt`, `echo 'echo 42' | mini bash`).
+- If a required param is still missing after that: print `usage: mini <name> <param> [param]...` to stderr, exit **2**.
 - Print the full, **unclipped** result to stdout. On error print `error: <msg>` to stderr and exit 1.
 
 ### Shell execution (`bash`, and later `code`)
@@ -172,6 +174,8 @@ Omit `tool_calls` entirely when there are none.
 
 ## Agent loop
 
+`run` takes a pointer to the history slice (`history *[]map[string]any`) and appends to it, so the caller keeps the full conversation afterwards.
+
 ```
 run(ctx, history):
   repeat at most 50 times:
@@ -191,9 +195,11 @@ Executing calls:
 
 Display on stderr:
 
-- Reasoning: dim (`\x1b[2m` … `\x1b[0m`). Make sure a newline separates reasoning from the answer and from tool lines.
-- Each tool call: one line, `\x1b[36m● name\x1b[0m <args>` where `<args>` is the argument values joined by spaces, newlines replaced by `⏎`, clipped to 100 characters.
-- Each tool result: the first 3 lines, dim, each clipped to 120 characters, plus `… (N more lines)` if there are more.
+- Line discipline: keep one package-level flag that records whether the last thing printed (to stdout or stderr) ended with a newline. Before printing a tool line, a status line, or switching between reasoning and answer text, print `\n` first if it did not. Never print blank lines for this. The final answer on stdout always ends with exactly one `\n`.
+- `short(s string, n int) string`: if `s` has more than `n` runes, return the first `n` runes followed by `…`; otherwise `s`. Use `short` (not `clip`) for everything shown on one display line.
+- Reasoning: dim (`\x1b[2m` … `\x1b[0m`).
+- Each tool call: one line, `\x1b[36m● name\x1b[0m <args>` where `<args>` is the argument values joined by spaces, newlines replaced by `⏎`, then `short(…, 100)`.
+- Each tool result: the first 3 lines, dim, each `short(…, 120)`, plus `… (N more lines)` if there are more.
 - After `run` returns: one dim status line, `[<prompt_tokens> in · <completion_tokens> out · $<cost, 4 decimals> · <seconds, 1 decimal>s]`, summed over all requests of that run.
 
 ## System prompt
@@ -205,7 +211,7 @@ Short. Build it in one function. Contents:
 3. If `AGENTS.md` exists in the working directory: its contents (clipped to 20000 bytes) under a line `Project instructions (AGENTS.md):`.
 4. In codemode only: the codemode section (stage 2).
 
-## Stage 1 — core agent (target: `main.go` ≤ 330 lines)
+## Stage 1 — core agent
 
 Build: `go.mod` (`go mod init mini`), `.gitignore`, `main.go`, `main_test.go`.
 
@@ -237,7 +243,7 @@ echo 'echo $((6*7))' | ./mini bash                   → 42
                                                      → file exists, answer mentions FizzBuzz
 ```
 
-## Stage 2 — web search, fetch, codemode (target: `main.go` ≤ 450 lines)
+## Stage 2 — web search, fetch, codemode
 
 ### `search`
 
@@ -307,7 +313,7 @@ Acceptance:
                                                       → stderr shows only `code` tool calls; answer has both facts
 ```
 
-## Stage 3 — interactive terminal (target: `main.go` ≤ 650 lines)
+## Stage 3 — interactive terminal
 
 ### Terminal setup
 
