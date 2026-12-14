@@ -192,9 +192,26 @@ func TestFooterLine(t *testing.T) {
 			want:  "\x1b[2m[12 steps · 1.2M in (1.0M cached) · 1.0k out · 61.0s]\x1b[0m",
 		},
 	} {
-		if got := footerLine(c.tot, c.steps, c.d); got != c.want {
+		if got := footerLine(c.tot, c.steps, c.d, 100); got != c.want {
 			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
 		}
+	}
+	if got := footerLine(usage{prompt: 12345, completion: 450}, 3, time.Second, 20); got != "\x1b[2m[3 steps · 12.3k in…\x1b[0m" {
+		t.Errorf("narrow footer = %q", got)
+	}
+}
+
+func TestTailPreviewCount(t *testing.T) {
+	lines := []string{"", "a", "", "b", "", "c", "", "d"}
+	got := tailPreview(lines, 2, 100)
+	want := []string{dim("… 2 lines above"), dim("c"), dim("d")}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	got = tailPreview([]string{"a", "b"}, 1, 100)
+	want = []string{dim("… 1 line above"), dim("b")}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("single line: got %q, want %q", got, want)
 	}
 }
 
@@ -203,6 +220,7 @@ var mdCases = []struct{ in, want string }{
 	{"plain text, no markdown\n", "plain text, no markdown\n"},
 	{"plain text without a newline", "plain text without a newline"},
 	{"# Title\n", "\x1b[1mTitle\x1b[0m\n"},
+	{"# a `b` c\n", "\x1b[1ma \x1b[36mb\x1b[0m\x1b[1m c\x1b[0m\n"},
 	{"###### Six hashes\n", "\x1b[1mSix hashes\x1b[0m\n"},
 	{"####### Seven is not a heading\n", "####### Seven is not a heading\n"},
 	{"#no space\n", "#no space\n"},
