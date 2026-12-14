@@ -6,12 +6,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
+	"math/rand"
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -22,10 +26,24 @@ type param struct {
 	name, typ, desc string // typ is "string", "integer" or "boolean"
 	req             bool
 }
+
 type tool struct {
 	name, desc string
 	params     []param // order matters: it is the positional order on the command line
 	fn         func(ctx context.Context, a map[string]any) (string, error)
+}
+
+type call struct {
+	id, name, arguments string
+}
+
+type usage struct {
+	prompt, completion int
+	cost               float64
+}
+
+type config struct {
+	baseURL, model, key, session string
 }
 
 func str(a map[string]any, k string) string {
@@ -46,6 +64,39 @@ func clip(s string, max int) string {
 	}
 	half := max / 2
 	return s[:half] + fmt.Sprintf("\n…[%d bytes clipped]…\n", len(s)-max) + s[len(s)-half:]
+}
+
+// short returns the first n runes of s followed by "…" if s has more than n runes.
+func short(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "…"
+}
+
+func envOr(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
+}
+
+// stdinNotTerminal reports whether os.Stdin.Stat() succeeded and stdin is a pipe or a file.
+func stdinNotTerminal() bool {
+	st, err := os.Stdin.Stat()
+	return err == nil && st.Mode()&os.ModeCharDevice == 0
+}
+
+// endedNL records whether the last thing printed (stdout or stderr) ended with a newline.
+var endedNL = true
+
+// needNL prints a single newline if the last output did not end with one. Never a blank line.
+func needNL() {
+	if !endedNL {
+		fmt.Fprint(os.Stderr, "\n")
+		endedNL = true
+	}
 }
 
 // shell runs a bash script in its own process group, killing the whole group on timeout.
@@ -80,8 +131,7 @@ func toolBash(ctx context.Context, a map[string]any) (string, error) {
 }
 
 func toolRead(ctx context.Context, a map[string]any) (string, error) {
-	path := str(a, "path")
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(str(a, "path"))
 	if err != nil {
 		return "", err
 	}
@@ -96,10 +146,7 @@ func toolRead(ctx context.Context, a map[string]any) (string, error) {
 	if limit < 1 {
 		limit = 1
 	}
-	end := start - 1 + limit
-	if end > len(lines) {
-		end = len(lines)
-	}
+	end := min(start-1+limit, len(lines))
 	var b strings.Builder
 	for i := start - 1; i < end; i++ {
 		fmt.Fprintf(&b, "%6d\t%s\n", i+1, lines[i])
@@ -124,6 +171,9 @@ func toolWrite(ctx context.Context, a map[string]any) (string, error) {
 func toolEdit(ctx context.Context, a map[string]any) (string, error) {
 	path, old, newS := str(a, "path"), str(a, "old"), str(a, "new")
 	all, _ := a["all"].(bool)
+	if old == "" {
+		return "", errors.New("old text is empty")
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return "", err
@@ -148,31 +198,45 @@ func toolEdit(ctx context.Context, a map[string]any) (string, error) {
 }
 
 var tools = []tool{
-	{name: "bash", desc: "Run a bash command and return its output", params: []param{
-		{name: "cmd", typ: "string", desc: "bash script to run", req: true},
-		{name: "timeout", typ: "integer", desc: "timeout in seconds (default 120)"},
-	}, fn: toolBash},
-	{name: "read", desc: "Read lines of a file", params: []param{
-		{name: "path", typ: "string", desc: "file to read", req: true},
-		{name: "offset", typ: "integer", desc: "first line, 1-based (default 1)"},
-		{name: "limit", typ: "integer", desc: "max lines (default 2000)"},
-	}, fn: toolRead},
-	{name: "write", desc: "Write content to a file, creating parents", params: []param{
-		{name: "path", typ: "string", desc: "file to write", req: true},
-		{name: "content", typ: "string", desc: "file content", req: true},
-	}, fn: toolWrite},
-	{name: "edit", desc: "Exact string replacement in a file", params: []param{
-		{name: "path", typ: "string", desc: "file to edit", req: true},
-		{name: "old", typ: "string", desc: "text to find", req: true},
-		{name: "new", typ: "string", desc: "replacement text", req: true},
-		{name: "all", typ: "boolean", desc: "replace every occurrence"},
-	}, fn: toolEdit},
-}
-
-type call struct{ id, name, arguments string }
-type usage struct {
-	prompt, completion int
-	cost               float64
+	{
+		name: "bash",
+		desc: "Run a bash command and return its output",
+		params: []param{
+			{name: "cmd", typ: "string", desc: "bash script to run", req: true},
+			{name: "timeout", typ: "integer", desc: "timeout in seconds (default 120)"},
+		},
+		fn: toolBash,
+	},
+	{
+		name: "read",
+		desc: "Read lines of a file",
+		params: []param{
+			{name: "path", typ: "string", desc: "file to read", req: true},
+			{name: "offset", typ: "integer", desc: "first line, 1-based (default 1)"},
+			{name: "limit", typ: "integer", desc: "max lines (default 2000)"},
+		},
+		fn: toolRead,
+	},
+	{
+		name: "write",
+		desc: "Write content to a file, creating parent directories",
+		params: []param{
+			{name: "path", typ: "string", desc: "file to write", req: true},
+			{name: "content", typ: "string", desc: "file content", req: true},
+		},
+		fn: toolWrite,
+	},
+	{
+		name: "edit",
+		desc: "Exact string replacement in a file",
+		params: []param{
+			{name: "path", typ: "string", desc: "file to edit", req: true},
+			{name: "old", typ: "string", desc: "text to find", req: true},
+			{name: "new", typ: "string", desc: "replacement text", req: true},
+			{name: "all", typ: "boolean", desc: "replace every occurrence"},
+		},
+		fn: toolEdit,
+	},
 }
 
 func findTool(name string) *tool {
@@ -184,7 +248,6 @@ func findTool(name string) *tool {
 	return nil
 }
 
-// runToolCLI maps positional args onto params and runs one tool.
 // parseStream consumes server-sent events, calling onText/onReason as they arrive.
 func parseStream(r io.Reader, onText, onReason func(string)) (string, []call, usage, error) {
 	var text string
@@ -193,69 +256,75 @@ func parseStream(r io.Reader, onText, onReason func(string)) (string, []call, us
 	br := bufio.NewReader(r)
 	for {
 		line, rerr := br.ReadString('\n')
-		if strings.HasPrefix(line, "data:") {
-			payload := strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")[5:])
-			if payload == "[DONE]" {
+		if !strings.HasPrefix(line, "data:") {
+			if rerr != nil {
 				break
 			}
-			var ev struct {
-				Choices []struct {
-					Delta struct {
-						Content          string  `json:"content"`
-						Reasoning        *string `json:"reasoning"`
-						ReasoningContent *string `json:"reasoning_content"`
-						ToolCalls        []struct {
-							Index    int    `json:"index"`
-							ID       string `json:"id"`
-							Function struct {
-								Name      string `json:"name"`
-								Arguments string `json:"arguments"`
-							} `json:"function"`
-						} `json:"tool_calls"`
-					} `json:"delta"`
-				} `json:"choices"`
-				Usage *struct {
-					PromptTokens     int      `json:"prompt_tokens"`
-					CompletionTokens int      `json:"completion_tokens"`
-					Cost             *float64 `json:"cost"`
-				} `json:"usage"`
-				Error *struct{ Message string } `json:"error"`
-			}
-			if err := json.Unmarshal([]byte(payload), &ev); err != nil {
-				return text, nil, u, err
-			}
-			if ev.Error != nil {
-				return text, nil, u, errors.New(ev.Error.Message)
-			}
-			if ev.Usage != nil {
-				u.prompt, u.completion = ev.Usage.PromptTokens, ev.Usage.CompletionTokens
-				if ev.Usage.Cost != nil {
-					u.cost = *ev.Usage.Cost
+			continue
+		}
+		payload := strings.TrimSpace(line[5:])
+		if payload == "[DONE]" {
+			break
+		}
+		var ev struct {
+			Choices []struct {
+				Delta struct {
+					Content          string
+					Reasoning        *string `json:"reasoning"`
+					ReasoningContent *string `json:"reasoning_content"`
+					ToolCalls        []struct {
+						Index    int
+						ID       string
+						Function struct {
+							Name      string
+							Arguments string
+						}
+					} `json:"tool_calls"`
 				}
 			}
-			for _, ch := range ev.Choices {
-				if ch.Delta.Content != "" {
-					text += ch.Delta.Content
-					onText(ch.Delta.Content)
+			Usage *struct {
+				PromptTokens     int `json:"prompt_tokens"`
+				CompletionTokens int `json:"completion_tokens"`
+				Cost             *float64
+			}
+			Error *struct {
+				Message string
+			}
+		}
+		if err := json.Unmarshal([]byte(payload), &ev); err != nil {
+			return text, nil, u, err
+		}
+		if ev.Error != nil {
+			return text, nil, u, errors.New(ev.Error.Message)
+		}
+		if ev.Usage != nil {
+			u.prompt, u.completion = ev.Usage.PromptTokens, ev.Usage.CompletionTokens
+			if ev.Usage.Cost != nil {
+				u.cost = *ev.Usage.Cost
+			}
+		}
+		for _, ch := range ev.Choices {
+			if ch.Delta.Content != "" {
+				text += ch.Delta.Content
+				onText(ch.Delta.Content)
+			}
+			for _, rc := range []*string{ch.Delta.Reasoning, ch.Delta.ReasoningContent} {
+				if rc != nil && *rc != "" {
+					onReason(*rc)
 				}
-				for _, rc := range []*string{ch.Delta.Reasoning, ch.Delta.ReasoningContent} {
-					if rc != nil && *rc != "" {
-						onReason(*rc)
-					}
+			}
+			for _, tc := range ch.Delta.ToolCalls {
+				for len(tcs) <= tc.Index {
+					tcs = append(tcs, call{})
 				}
-				for _, tc := range ch.Delta.ToolCalls {
-					for len(tcs) <= tc.Index {
-						tcs = append(tcs, call{})
-					}
-					c := &tcs[tc.Index]
-					if tc.ID != "" {
-						c.id = tc.ID
-					}
-					if tc.Function.Name != "" {
-						c.name = tc.Function.Name
-					}
-					c.arguments += tc.Function.Arguments
+				c := &tcs[tc.Index]
+				if tc.ID != "" {
+					c.id = tc.ID
 				}
+				if tc.Function.Name != "" {
+					c.name = tc.Function.Name
+				}
+				c.arguments += tc.Function.Arguments
 			}
 		}
 		if rerr != nil {
@@ -265,10 +334,11 @@ func parseStream(r io.Reader, onText, onReason func(string)) (string, []call, us
 	return text, tcs, u, nil
 }
 
+// apiClient is shared so connections stay alive; no timeout, cancellation comes from the context.
 var apiClient = &http.Client{}
 
-// streamChat sends one chat completion request (with retry) and streams the response.
-func streamChat(ctx context.Context, baseURL, model, key, session string, history []map[string]any, onText, onReason func(string)) (string, []call, usage, error) {
+func streamChat(ctx context.Context, cfg config, history []map[string]any, onText, onReason func(string)) (string, []call, usage, error) {
+	msgs := append([]map[string]any{{"role": "system", "content": systemPrompt()}}, history...)
 	var schemas []map[string]any
 	for _, t := range tools {
 		props := map[string]any{}
@@ -279,30 +349,47 @@ func streamChat(ctx context.Context, baseURL, model, key, session string, histor
 				req = append(req, p.name)
 			}
 		}
-		schemas = append(schemas, map[string]any{"type": "function", "function": map[string]any{
-			"name": t.name, "description": t.desc,
-			"parameters": map[string]any{"type": "object", "properties": props, "required": req},
-		}})
+		schemas = append(schemas, map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name":        t.name,
+				"description": t.desc,
+				"parameters": map[string]any{
+					"type":       "object",
+					"properties": props,
+					"required":   req,
+				},
+			},
+		})
 	}
-	body, err := json.Marshal(map[string]any{
-		"model": model, "messages": history, "tools": schemas,
-		"stream": true, "stream_options": map[string]any{"include_usage": true},
-	})
+	body := map[string]any{
+		"model":    cfg.model,
+		"messages": msgs,
+		"tools":    schemas,
+		"stream":   true,
+		"stream_options": map[string]any{
+			"include_usage": true,
+		},
+	}
+	if e := os.Getenv("MINI_EFFORT"); e != "" {
+		body["reasoning_effort"] = e
+	}
+	b, err := json.Marshal(body)
 	if err != nil {
 		return "", nil, usage{}, err
 	}
 	var lastErr error
 	for attempt := 0; ; attempt++ {
-		req, err := http.NewRequestWithContext(ctx, "POST", baseURL+"/chat/completions", bytes.NewReader(body))
+		r, err := http.NewRequestWithContext(ctx, "POST", cfg.baseURL+"/chat/completions", bytes.NewReader(b))
 		if err != nil {
 			return "", nil, usage{}, err
 		}
-		req.Header.Set("Authorization", "Bearer "+key)
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("User-Agent", "mini/0.1")
-		req.Header.Set("X-Title", "mini")
-		req.Header.Set("x-opencode-session", session)
-		resp, err := apiClient.Do(req)
+		r.Header.Set("Authorization", "Bearer "+cfg.key)
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("User-Agent", "mini/0.1")
+		r.Header.Set("X-Title", "mini")
+		r.Header.Set("x-opencode-session", cfg.session)
+		resp, err := apiClient.Do(r)
 		if err != nil {
 			lastErr = err // network error before any chunk: retry
 		} else if resp.StatusCode != 200 {
@@ -330,32 +417,29 @@ func streamChat(ctx context.Context, baseURL, model, key, session string, histor
 	return "", nil, usage{}, lastErr
 }
 
+// runToolCLI maps positional args onto params and runs one tool.
 func runToolCLI(ctx context.Context, t tool, args []string) (string, error) {
 	a := map[string]any{}
-	stdinTTY := false
-	if st, err := os.Stdin.Stat(); err == nil {
-		stdinTTY = st.Mode()&os.ModeCharDevice != 0
-	}
+	stdinUsed := false
 	for i, p := range t.params {
-		last := i == len(t.params)-1
 		var v string
 		switch {
+		case i < len(args) && i == len(t.params)-1 && len(args) > len(t.params):
+			v = strings.Join(args[i:], " ") // extras join the last param
 		case i < len(args):
-			if last && len(args) > len(t.params) {
-				v = strings.Join(args[i:], " ") // extras join the last param
-			} else {
-				v = args[i]
-			}
+			v = args[i]
 		case !p.req:
 			continue
-		case !stdinTTY:
+		case !stdinUsed && stdinNotTerminal():
 			b, err := io.ReadAll(os.Stdin)
 			if err != nil {
 				return "", err
 			}
 			v = string(b)
+			stdinUsed = true
 		default:
-			return "", fmt.Errorf("usage: mini %s <param> [param]...", t.name)
+			fmt.Fprintf(os.Stderr, "usage: mini %s <param> [param]...\n", t.name)
+			os.Exit(2)
 		}
 		switch p.typ {
 		case "integer":
@@ -365,16 +449,170 @@ func runToolCLI(ctx context.Context, t tool, args []string) (string, error) {
 			}
 			a[p.name] = float64(n)
 		case "boolean":
-			b, err := strconv.ParseBool(v)
+			n, err := strconv.ParseBool(v)
 			if err != nil {
 				return "", fmt.Errorf("param %s: not a boolean", p.name)
 			}
-			a[p.name] = b
+			a[p.name] = n
 		default:
 			a[p.name] = v
 		}
 	}
 	return t.fn(ctx, a)
+}
+
+func loadConfig() (config, error) {
+	cfg := config{
+		baseURL: envOr("MINI_BASE_URL", "https://openrouter.ai/api/v1"),
+		model:   envOr("MINI_MODEL", "deepseek/deepseek-v4.1-flash-1017"),
+		session: fmt.Sprintf("%016x", rand.Int63()),
+	}
+	if cfg.key = os.Getenv("MINI_API_KEY"); cfg.key == "" {
+		k, err := os.ReadFile(filepath.Join(os.Getenv("HOME"), ".config", "mini", "key"))
+		if err != nil {
+			return cfg, err
+		}
+		cfg.key = strings.TrimSpace(string(k))
+	}
+	return cfg, nil
+}
+
+func systemPrompt() string {
+	cwd, _ := os.Getwd()
+	var b strings.Builder
+	b.WriteString("You are mini, a coding agent working in the user's terminal. Be concise. " +
+		"Use the tools to inspect and change files rather than guessing; prefer edit over rewriting whole files; " +
+		"verify your work by running it.\n")
+	fmt.Fprintf(&b, "Working directory: %s\nOS: %s\nDate: %s\n", cwd, runtime.GOOS, time.Now().Format("2006-01-02"))
+	if data, err := os.ReadFile("AGENTS.md"); err == nil {
+		fmt.Fprintf(&b, "Project instructions (AGENTS.md):\n%s\n", clip(string(data), 20000))
+	}
+	return b.String()
+}
+
+// execCall runs one tool call, shows it on stderr, and returns the clipped result.
+func execCall(ctx context.Context, c call) string {
+	t := findTool(c.name)
+	args := map[string]any{}
+	var aerr error
+	if t != nil {
+		aerr = json.Unmarshal([]byte(c.arguments), &args)
+	}
+	parts := []string{c.arguments}
+	if t != nil && aerr == nil {
+		parts = nil
+		for _, p := range t.params {
+			if v, ok := args[p.name]; ok {
+				parts = append(parts, fmt.Sprint(v))
+			}
+		}
+	}
+	needNL()
+	fmt.Fprintf(os.Stderr, "\x1b[36m● %s\x1b[0m %s\n", c.name,
+		short(strings.ReplaceAll(strings.Join(parts, " "), "\n", "⏎"), 100))
+	endedNL = true
+	var res string
+	switch {
+	case t == nil:
+		res = "error: unknown tool " + c.name
+	case aerr != nil:
+		res = "error: invalid arguments: " + aerr.Error()
+	case ctx.Err() != nil:
+		res = "interrupted"
+	default:
+		var err error
+		res, err = t.fn(ctx, args)
+		if err != nil {
+			res = "error: " + err.Error()
+		}
+		res = clip(res, 30000)
+	}
+	lines := strings.Split(res, "\n")
+	for i, l := range lines {
+		if i == 3 {
+			fmt.Fprintf(os.Stderr, "\x1b[2m… (%d more lines)\x1b[0m\n", len(lines)-3)
+			break
+		}
+		fmt.Fprintf(os.Stderr, "\x1b[2m%s\x1b[0m\n", short(l, 120))
+	}
+	endedNL = true
+	return res
+}
+
+func run(ctx context.Context, history *[]map[string]any, cfg config) error {
+	var tot usage
+	start := time.Now()
+	defer func() {
+		needNL()
+		fmt.Fprintf(os.Stderr, "\x1b[2m[%d in · %d out · $%.4f · %.1fs]\x1b[0m\n",
+			tot.prompt, tot.completion, tot.cost, time.Since(start).Seconds())
+		endedNL = true
+	}()
+	reasoning := false
+	for step := 0; step < 50; step++ {
+		text, calls, u, err := streamChat(ctx, cfg, *history,
+			func(s string) {
+				if reasoning {
+					fmt.Fprint(os.Stderr, "\x1b[0m")
+					reasoning = false
+					endedNL = false
+					needNL()
+				}
+				fmt.Print(s)
+				endedNL = strings.HasSuffix(s, "\n")
+			},
+			func(s string) {
+				if !reasoning {
+					needNL()
+					fmt.Fprint(os.Stderr, "\x1b[2m")
+					reasoning = true
+				}
+				fmt.Fprint(os.Stderr, s)
+				endedNL = strings.HasSuffix(s, "\n")
+			})
+		if reasoning {
+			fmt.Fprint(os.Stderr, "\x1b[0m")
+			reasoning = false
+			endedNL = false
+		}
+		tot.prompt += u.prompt
+		tot.completion += u.completion
+		tot.cost += u.cost
+		if err != nil {
+			return err // nothing appended for a failed or cancelled stream
+		}
+		msg := map[string]any{"role": "assistant", "content": text}
+		if len(calls) > 0 {
+			var tcs []map[string]any
+			for _, c := range calls {
+				tcs = append(tcs, map[string]any{
+					"id":   c.id,
+					"type": "function",
+					"function": map[string]any{
+						"name":      c.name,
+						"arguments": c.arguments,
+					},
+				})
+			}
+			msg["tool_calls"] = tcs
+		}
+		*history = append(*history, msg)
+		if len(calls) == 0 {
+			if text != "" && !strings.HasSuffix(text, "\n") {
+				fmt.Print("\n")
+				endedNL = true
+			}
+			return nil
+		}
+		for _, c := range calls {
+			*history = append(*history, map[string]any{
+				"role":         "tool",
+				"tool_call_id": c.id,
+				"content":      execCall(ctx, c),
+			})
+		}
+	}
+	return errors.New("step limit (50) reached")
 }
 
 func main() {
@@ -389,6 +627,30 @@ func main() {
 			return
 		}
 	}
-	fmt.Fprintln(os.Stderr, "usage: mini <tool> [args...]")
-	os.Exit(2)
+	prompt := flag.String("p", "", "one-shot prompt")
+	model := flag.String("m", "", "model id")
+	flag.Parse()
+	cfg, err := loadConfig()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+	if *model != "" {
+		cfg.model = *model
+	}
+	if *prompt == "" && stdinNotTerminal() {
+		b, _ := io.ReadAll(os.Stdin)
+		*prompt = string(b)
+	}
+	if *prompt == "" {
+		fmt.Fprintln(os.Stderr, "interactive mode not implemented yet")
+		os.Exit(2)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	history := []map[string]any{{"role": "user", "content": *prompt}}
+	if err := run(ctx, &history, cfg); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
 }

@@ -67,6 +67,18 @@ func TestClip(t *testing.T) {
 	}
 }
 
+func TestShort(t *testing.T) {
+	if got := short("abc", 5); got != "abc" {
+		t.Errorf("short(abc, 5) = %q", got)
+	}
+	if got := short("abcdef", 3); got != "abc…" {
+		t.Errorf("short(abcdef, 3) = %q", got)
+	}
+	if got := short("日本語テスト", 2); got != "日本…" {
+		t.Errorf("short counts runes: %q", got)
+	}
+}
+
 func TestEdit(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "f.txt")
@@ -91,6 +103,10 @@ func TestEdit(t *testing.T) {
 	a["old"] = "nope"
 	if _, err := toolEdit(context.Background(), a); err == nil || !strings.Contains(err.Error(), "not found") {
 		t.Errorf("not found: %v", err)
+	}
+	a["old"] = ""
+	if _, err := toolEdit(context.Background(), a); err == nil || err.Error() != "old text is empty" {
+		t.Errorf("empty old: %v", err)
 	}
 }
 
