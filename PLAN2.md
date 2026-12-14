@@ -16,7 +16,8 @@ It must stay small and fast: standard library only, one static binary, startup i
 1. Standard library only. `go.mod` has no `require` line. Unix only.
 2. Program files: `main.go`, `tools.go`, `api.go`, `agent.go`, `ui.go`, `editor.go`, `tty.go`. Tests: `main_test.go` and `<file>_test.go` next to the file they test.
    Other files allowed: `go.mod`, `.gitignore`, `README.md`, `PLAN.md`, `PLAN2.md`. Nothing else.
-3. Size budget: all non-test `.go` files together at most **3200 lines** after `gofmt`; no single file over 750 lines. (After stage 1 the total is 2457.)
+3. Size budget: all non-test `.go` files together at most **3500 lines** after `gofmt`; no single file over 750 lines. (After stage 2 the total is 3188.)
+   Stage 3 adds one program file, `md.go`, with its test `md_test.go`.
    Stay small by not writing code that is not needed. Never pack statements onto one line or shorten names to save lines.
 4. Every stage ends with all of these passing from the repo root:
    `gofmt -l .` (prints nothing), `go vet ./...`, `go test -count=1 ./...`, `go build -o mini .`
@@ -310,6 +311,53 @@ Alt-B / Alt-F and Ctrl-Left / Ctrl-Right move by word. Ctrl-K deletes to the end
 
 ---
 
-## Stage 3 — polish
+## Stage 3 — polish, two tracks at the same time
 
-Decided after the reviewer has tested stages 1 and 2 in a real terminal.
+Found by the reviewer in a live session on a real task. Stage 2 is merged; both tracks start from the same commit of `main`.
+
+### Track DISPLAY — owns `ui.go`, `ui_test.go`, and the new files `md.go`, `md_test.go`
+
+**D1. Move the Markdown renderer.** Move `mdRender`, its methods and its helpers from `ui.go` to `md.go`, and their tests to `md_test.go`, unchanged. Commit before doing anything else.
+
+**D2. Word wrap.** Today a long answer line is cut by the terminal in the middle of a word. The renderer wraps at word boundaries instead:
+
+- The renderer knows the terminal width (a field set when the answer starts; 0 means no wrapping, which is also what tests of the existing behaviour use).
+- It tracks the column of the current output line, counting display columns with `edWidth` (in `editor.go`) and counting escape sequences as zero.
+- A word is a run of characters without a space. When a word does not fit in the rest of the line, a newline is written before it instead of the space, and the new line starts with the continuation indent.
+  A word longer than a whole line is not broken by the renderer (the terminal cuts it).
+- The continuation indent is: for a bullet line, the bullet's indentation plus two spaces, so the text lines up under the text of the first line; for a numbered item (`1. `, `12. `), the indentation plus the width of the marker; otherwise the line's own leading indentation.
+- Lines inside a code fence are never wrapped by the renderer. Table lines (starting with `|`) are never wrapped.
+- Styles (bold, cyan) continue correctly across a wrap.
+- Holding back: the renderer may hold back the current word until it sees the space or newline that ends it. Text must still appear word by word while it streams.
+- As before, the output must be the same however the input is cut into chunks: test every case all at once and one byte at a time.
+
+**D3. A real diff for `edit`.** Today only equal lines at the start and end are left out, so a change in two places shows every line between them as removed and added again.
+Compute a line diff with a longest-common-subsequence table (the texts are small: cap each side at 400 lines, and fall back to the current method above that).
+Show removed lines red with `- `, added lines green with `+ `, and unchanged lines between or next to changes dim with two spaces, at most one unchanged line on each side of a change; a longer unchanged run becomes one dim `…` line.
+Still at most 16 lines, then `… N more lines`.
+
+**D4. Shorter paths.** In the header of `read`, `write` and `edit`, a path inside the working directory is shown relative to it (`lib/tags.py`, not `/Users/…/lib/tags.py`). A path outside it that is under the home directory starts with `~/`.
+In the header of `bash` and `code`, a leading `cd <working directory> && ` is not shown.
+
+### Track CORE — owns `agent.go`, `api.go`, `tty.go`, `main.go`, `tools.go`, `README.md` and their tests
+
+**P1. Two lines in the system prompt.** In `promptIntro`, after the line that starts with `- Prefer edit over rewriting`, add exactly:
+
+```
+- Commands and relative paths start in the working directory. Do not cd into it, and use relative paths for files inside it.
+```
+
+and after the line that starts with `- Never run destructive commands`, add exactly:
+
+```
+- Instruction files (shown below, when there are any) are rules of this project. Follow every rule in them on every change, including rules about files to update alongside your change.
+```
+
+**P2. The session file is always current.** The session is also saved after `/compact`, after every `!` line and after `/clear` (which saves an empty history), not only after a model turn.
+`-c` then continues exactly where the user stopped.
+
+**P3. Typed text is visible.** While a run is in flight, the status line shows what has been typed for the next prompt: `⠋ thinking 3.2s · next: fix the tests`, cut to the terminal width.
+`ui.go` belongs to the other track, so do it without editing `ui.go`: `uiWait(label)` already takes any label. Keep the current label in the key watcher and call `uiWait` with the label plus ` · next: <text>` when the typed text changes.
+Before starting, read how `uiWait` handles a second call while the line is showing (it changes the label and keeps the timer). If the timer restarts on a relabel, do not do P3 and say so in the report.
+
+**P4. README.** Bring `README.md` up to date with stage 3 (what the diff and the status line show). At most 120 lines.
