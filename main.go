@@ -6,19 +6,13 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"math/rand"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
 )
-
-type config struct {
-	baseURL, model, effort, key, session string
-}
 
 // version is the release tag, set by the linker; "dev" for a local build.
 var version = "dev"
@@ -37,42 +31,6 @@ func homeDir() string {
 		return h
 	}
 	return "."
-}
-
-// settings is the parsed ~/.config/mini/config; nil until the file was read.
-var settings map[string]string
-
-// readSettings parses the NAME=value lines of ~/.config/mini/config.
-func readSettings() map[string]string {
-	m := map[string]string{}
-	data, err := os.ReadFile(filepath.Join(homeDir(), ".config", "mini", "config"))
-	if err != nil {
-		return m
-	}
-	for _, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if k, v, ok := strings.Cut(line, "="); ok {
-			m[strings.TrimSpace(k)] = strings.TrimSpace(v)
-		}
-	}
-	return m
-}
-
-// setting looks a setting up in the environment, then the config file, then def.
-func setting(name, def string) string {
-	if v := os.Getenv(name); v != "" {
-		return v
-	}
-	if settings == nil {
-		settings = readSettings()
-	}
-	if v := settings[name]; v != "" {
-		return v
-	}
-	return def
 }
 
 // stdinNotTerminal reports whether os.Stdin.Stat() succeeded and stdin is a pipe or a file.
@@ -125,24 +83,6 @@ func runToolCLI(ctx context.Context, t tool, args []string) (string, error) {
 	return t.fn(ctx, a)
 }
 
-func loadConfig() (config, error) {
-	cfg := config{
-		baseURL: setting("MINI_BASE_URL", "https://opencode.ai/inference/go/openai/v1"),
-		model:   setting("MINI_MODEL", "deepseek-v4.1-flash"),
-		effort:  setting("MINI_EFFORT", "high"),
-		key:     setting("MINI_API_KEY", ""),
-		session: fmt.Sprintf("%016x", rand.Int63()),
-	}
-	if cfg.key == "" {
-		if k, err := os.ReadFile(filepath.Join(homeDir(), ".config", "mini", "key")); err == nil {
-			cfg.key = strings.TrimSpace(string(k))
-		}
-	}
-	if cfg.key == "" {
-		return cfg, errors.New("no API key: set MINI_API_KEY or put the key in ~/.config/mini/key")
-	}
-	return cfg, nil
-}
 func main() {
 	sysOutputSetup()
 	if len(os.Args) > 1 {
@@ -159,13 +99,23 @@ func main() {
 			return
 		}
 	}
-	prompt := flag.String("p", "", "one-shot prompt")
-	model := flag.String("m", "", "model id")
-	code := flag.Bool("code", false, "codemode on")
-	cont := flag.Bool("c", false, "continue the last session of this directory")
-	verbose := flag.Bool("v", false, "show the model's reasoning")
-	showVersion := flag.Bool("version", false, "print the version and exit")
-	flag.Parse()
+	fs := flag.NewFlagSet("mini", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	prompt := fs.String("p", "", "one-shot prompt")
+	var modelRef string
+	fs.StringVar(&modelRef, "m", "", "model, provider/model or provider/model:level")
+	fs.StringVar(&modelRef, "model", "", "same as -m")
+	providerFlag := fs.String("provider", "", "provider name")
+	thinking := fs.String("thinking", "", "thinking level")
+	list := fs.Bool("list-models", false, "list the provider's models and exit")
+	code := fs.Bool("code", false, "codemode on")
+	cont := fs.Bool("c", false, "continue the last session of this directory")
+	verbose := fs.Bool("v", false, "show the model's reasoning")
+	showVersion := fs.Bool("version", false, "print the version and exit")
+	if err := fs.Parse(os.Args[1:]); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
 	if *showVersion {
 		fmt.Println(versionLine(version))
 		return
@@ -179,12 +129,56 @@ func main() {
 		history = loadSession()
 	}
 	cfg, err := loadConfig()
-	if err != nil {
+	if err != nil && !errors.Is(err, errNoKey) {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
-	if *model != "" {
-		cfg.model = *model
+	if *providerFlag != "" {
+		if _, ok := findProvider(*providerFlag); !ok {
+			fmt.Fprintf(os.Stderr, "error: unknown provider %s\n", *providerFlag)
+			os.Exit(1)
+		}
+		modelRef = *providerFlag + "/" + modelRef
+	}
+	if modelRef != "" {
+		if err := selectModel(&cfg, modelRef, false); err != nil && !errors.Is(err, errNoKey) {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+	}
+	if *thinking != "" {
+		if err := setThinking(&cfg, *thinking, false); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+	}
+	if *list {
+		if err := cfgKeyError(cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+		models, err := listModels(context.Background(), cfg)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+		filter := ""
+		if fs.NArg() > 0 {
+			filter = strings.ToLower(fs.Arg(0))
+		}
+		for _, m := range models {
+			if filter != "" &&
+				!strings.Contains(strings.ToLower(m.id), filter) &&
+				!strings.Contains(strings.ToLower(m.name), filter) {
+				continue
+			}
+			if m.name != "" {
+				fmt.Printf("%s  %s\n", m.id, m.name)
+			} else {
+				fmt.Printf("%s\n", m.id)
+			}
+		}
+		return
 	}
 	if *prompt == "" && stdinNotTerminal() {
 		b, _ := io.ReadAll(os.Stdin)
@@ -205,6 +199,10 @@ func main() {
 		interactive(cfg, history)
 		restore()
 		return
+	}
+	if err := cfgKeyError(cfg); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()

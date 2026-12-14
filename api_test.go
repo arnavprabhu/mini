@@ -19,6 +19,19 @@ data: [DONE]
 	}
 }
 
+func TestChatBodyEffortOff(t *testing.T) {
+	for _, effort := range []string{"off", "none"} {
+		body := chatBody(config{model: "m", effort: effort}, nil, nil, "")
+		if _, ok := body["reasoning_effort"]; ok {
+			t.Errorf("effort %q still sent reasoning_effort", effort)
+		}
+	}
+	body := chatBody(config{model: "m", effort: "high"}, nil, nil, "")
+	if body["reasoning_effort"] != "high" {
+		t.Errorf("effort high sent %v", body["reasoning_effort"])
+	}
+}
+
 func TestParseStreamReasoningLastFieldWins(t *testing.T) {
 	s := `data: {"choices":[{"index":0,"delta":{"reasoning":"a","reasoning_content":"b"}}]}
 data: [DONE]

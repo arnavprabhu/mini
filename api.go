@@ -176,7 +176,7 @@ func chatBody(cfg config, msgs []map[string]any, schemas []map[string]any, toolC
 	if toolChoice != "" {
 		body["tool_choice"] = toolChoice
 	}
-	if cfg.effort != "none" {
+	if cfg.effort != "none" && cfg.effort != "off" {
 		body["reasoning_effort"] = cfg.effort
 	}
 	return body
