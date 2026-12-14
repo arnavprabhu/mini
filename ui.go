@@ -402,13 +402,14 @@ func shortPath(path, cwd, home string) string {
 		return path
 	}
 	path = filepath.Clean(path)
+	parent := ".." + string(filepath.Separator)
 	if cwd != "" {
-		if rel, err := filepath.Rel(filepath.Clean(cwd), path); err == nil && rel != ".." && !strings.HasPrefix(rel, "../") {
+		if rel, err := filepath.Rel(filepath.Clean(cwd), path); err == nil && rel != ".." && !strings.HasPrefix(rel, parent) {
 			return rel
 		}
 	}
 	if home != "" {
-		if rel, err := filepath.Rel(filepath.Clean(home), path); err == nil && rel != ".." && !strings.HasPrefix(rel, "../") {
+		if rel, err := filepath.Rel(filepath.Clean(home), path); err == nil && rel != ".." && !strings.HasPrefix(rel, parent) {
 			return filepath.Join("~", rel)
 		}
 	}
