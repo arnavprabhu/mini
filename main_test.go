@@ -397,6 +397,7 @@ func TestWrite(t *testing.T) {
 }
 
 func TestBash(t *testing.T) {
+	needsBash(t)
 	ctx := context.Background()
 	if got, err := toolBash(ctx, map[string]any{"command": "echo hi"}); err != nil || got != "hi\n" {
 		t.Errorf("echo: %q %v", got, err)

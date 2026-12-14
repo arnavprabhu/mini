@@ -189,8 +189,8 @@ func TestSaveCut(t *testing.T) {
 	} else {
 		t.Fatalf("marker not closed: %q", got)
 	}
-	if filepath.Dir(path) != dir || !strings.HasPrefix(filepath.Base(path), "mini-") || !strings.HasSuffix(path, ".txt") {
-		t.Errorf("unexpected file path %q", path)
+	if filepath.Dir(path) != os.TempDir() || !strings.HasPrefix(filepath.Base(path), "mini-") || !strings.HasSuffix(path, ".txt") {
+		t.Errorf("unexpected file path %q, want it in %q", path, os.TempDir())
 	}
 	if data, err := os.ReadFile(path); err != nil || string(data) != long {
 		t.Errorf("saved file = %q, %v", data, err)
@@ -198,6 +198,7 @@ func TestSaveCut(t *testing.T) {
 }
 
 func TestRunCall(t *testing.T) {
+	needsBash(t)
 	ctx := context.Background()
 	if got := runCall(ctx, call{name: "nope", arguments: "{}"}); got != "error: unknown tool nope" {
 		t.Errorf("unknown tool: %q", got)
@@ -220,6 +221,7 @@ func TestRunCall(t *testing.T) {
 }
 
 func TestRunCallSavesCutOutput(t *testing.T) {
+	needsBash(t)
 	ctx := context.Background()
 	script := `for i in {1..20000}; do echo line-$i; done`
 	full, err := toolBash(ctx, map[string]any{"command": script})
