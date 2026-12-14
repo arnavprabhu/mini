@@ -59,6 +59,7 @@ func TestSlashEffortAndThink(t *testing.T) {
 }
 
 func TestBangCommand(t *testing.T) {
+	needsBash(t)
 	t.Setenv("HOME", t.TempDir())
 	t.Chdir(t.TempDir())
 	var history []map[string]any

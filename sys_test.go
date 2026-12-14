@@ -8,6 +8,15 @@ import (
 	"time"
 )
 
+// needsBash skips a test that runs bash scripts on a machine where the shell
+// is PowerShell: those scripts do not exist there.
+func needsBash(t *testing.T) {
+	t.Helper()
+	if sysShellKind() != "bash" {
+		t.Skip("the test runs bash scripts and this machine has no bash")
+	}
+}
+
 func TestSysPickShell(t *testing.T) {
 	for _, c := range []struct {
 		name     string
@@ -56,6 +65,7 @@ func TestSysShell(t *testing.T) {
 // TestShellKillsProcessTree checks that a timeout kills the whole tree: the
 // background sleep must not keep the script alive.
 func TestShellKillsProcessTree(t *testing.T) {
+	needsBash(t)
 	start := time.Now()
 	got, err := shell(context.Background(), "sleep 30 & wait", 2)
 	if err != nil {
