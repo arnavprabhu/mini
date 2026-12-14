@@ -142,8 +142,12 @@ func main() {
 	model := flag.String("m", "", "model id")
 	code := flag.Bool("code", false, "codemode on")
 	cont := flag.Bool("c", false, "continue the last session of this directory")
+	verbose := flag.Bool("v", false, "show the model's reasoning")
 	flag.Parse()
 	codeMode = *code || setting("MINI_CODE", "") == "1"
+	if *verbose {
+		showReasoning = true
+	}
 	var history []map[string]any
 	if *cont {
 		history = loadSession()

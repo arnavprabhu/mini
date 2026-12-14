@@ -110,7 +110,48 @@ func watchCancel(keys <-chan byte, cancel context.CancelFunc, done <-chan struct
 }
 
 // slashNames lists the slash commands.
-var slashNames = []string{"/exit", "/quit", "/clear", "/compact", "/code", "/model", "/help"}
+var slashNames = []string{"/exit", "/quit", "/clear", "/compact", "/code", "/effort", "/model", "/status", "/think", "/help"}
+
+// statusText is the /status report: settings, history size and session totals.
+func statusText(cfg config, history []map[string]any) string {
+	code := "off"
+	if codeMode {
+		code = "on"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "model: %s\n", cfg.model)
+	fmt.Fprintf(&b, "effort: %s\n", cfg.effort)
+	fmt.Fprintf(&b, "codemode: %s\n", code)
+	fmt.Fprintf(&b, "messages: %d\n", len(history))
+	fmt.Fprintf(&b, "context: %s\n", fmtCount(sessionStats.last))
+	fmt.Fprintf(&b, "session: %s in", fmtCount(sessionStats.prompt))
+	if sessionStats.cached > 0 {
+		fmt.Fprintf(&b, " (%s cached)", fmtCount(sessionStats.cached))
+	}
+	fmt.Fprintf(&b, " · %s out", fmtCount(sessionStats.completion))
+	if sessionStats.cost > 0 {
+		fmt.Fprintf(&b, " · $%.4f", sessionStats.cost)
+	}
+	return b.String()
+}
+
+// bangCommand runs a ! line as a shell command, shows its output and records
+// it in the history as a user message. The model is not called.
+func bangCommand(line string, history *[]map[string]any) {
+	cmd := strings.TrimSpace(line[1:])
+	if cmd == "" {
+		return
+	}
+	out, err := shell(context.Background(), cmd, 120)
+	if err != nil {
+		out = "error: " + err.Error()
+	}
+	uiOut(out)
+	*history = append(*history, map[string]any{
+		"role":    "user",
+		"content": "I ran `" + cmd + "`:\n" + clip(out, 30000),
+	})
+}
 
 // slashCommand runs one /command; it returns false when the session should quit.
 func slashCommand(line string, cfg *config, history *[]map[string]any) bool {
@@ -135,6 +176,20 @@ func slashCommand(line string, cfg *config, history *[]map[string]any) bool {
 			state = "on"
 		}
 		fmt.Fprintf(os.Stderr, "codemode %s\n", state)
+	case "/effort":
+		if len(f) > 1 {
+			cfg.effort = f[1]
+		}
+		fmt.Fprintf(os.Stderr, "effort: %s\n", cfg.effort)
+	case "/think":
+		showReasoning = !showReasoning
+		state := "off"
+		if showReasoning {
+			state = "on"
+		}
+		fmt.Fprintf(os.Stderr, "thinking %s\n", state)
+	case "/status":
+		fmt.Fprintln(os.Stderr, statusText(*cfg, *history))
 	case "/model":
 		if len(f) > 1 {
 			cfg.model = f[1]
@@ -170,6 +225,10 @@ func interactive(cfg config, history []map[string]any) {
 			if !slashCommand(line, &cfg, &history) {
 				return
 			}
+			continue
+		}
+		if strings.HasPrefix(line, "!") {
+			bangCommand(line, &history)
 			continue
 		}
 		if sessionStats.last > contextLimit() {

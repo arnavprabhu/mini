@@ -221,6 +221,22 @@ func uiResult(c call, res string) {
 	endedNL = true
 }
 
+// uiOut prints text the user asked to see, such as the output of a ! command.
+func uiOut(s string) {
+	uiMu.Lock()
+	defer uiMu.Unlock()
+	stopStatusLocked()
+	if s == "" {
+		return
+	}
+	needNLLocked()
+	fmt.Print(s)
+	if !strings.HasSuffix(s, "\n") {
+		fmt.Print("\n")
+	}
+	endedNL = true
+}
+
 // uiUsage prints the footer line of a run.
 func uiUsage(tot usage, steps int, d time.Duration) {
 	uiMu.Lock()
