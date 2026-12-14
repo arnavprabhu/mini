@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -345,9 +346,58 @@ func numberText(v any) string {
 	return fmt.Sprint(v)
 }
 
+// within reports whether path is dir itself or lies inside it.
+func within(path, dir string) bool {
+	rel, err := filepath.Rel(dir, path)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+// shortPath shows an absolute path relative to the working directory, or from
+// the home directory; any other path, and a relative one, is unchanged.
+func shortPath(path, cwd, home string) string {
+	if path == "" || !filepath.IsAbs(path) {
+		return path
+	}
+	path = filepath.Clean(path)
+	if cwd != "" {
+		cwd = filepath.Clean(cwd)
+		if within(path, cwd) {
+			if rel, err := filepath.Rel(cwd, path); err == nil {
+				return rel
+			}
+		}
+	}
+	if home != "" {
+		home = filepath.Clean(home)
+		if within(path, home) {
+			if rel, err := filepath.Rel(home, path); err == nil {
+				return filepath.Join("~", rel)
+			}
+		}
+	}
+	return path
+}
+
+// stripCD hides a leading "cd <working directory> && " from a script.
+func stripCD(script, cwd string) string {
+	if cwd == "" {
+		return script
+	}
+	prefix := "cd " + cwd + " && "
+	if strings.HasPrefix(script, prefix) {
+		return script[len(prefix):]
+	}
+	return script
+}
+
 // callHeader is the header of a tool call: a cyan dot and the name, then a summary.
 func callHeader(c call, width int) string {
 	args, ok := argMap(c)
+	cwd, _ := os.Getwd()
+	home := os.Getenv("HOME")
 	summary, extra := "", ""
 	switch {
 	case !ok:
@@ -361,21 +411,22 @@ func callHeader(c call, width int) string {
 				script = str(args, "cmd") // older name of the parameter
 			}
 		}
+		script = stripCD(script, cwd)
 		lines := strings.Split(script, "\n")
 		summary = lines[0]
 		if n := len(lines) - 1; n > 0 {
 			extra = fmt.Sprintf(" (+%d lines)", n)
 		}
 	case c.name == "read":
-		summary = str(args, "path")
+		summary = shortPath(str(args, "path"), cwd, home)
 		if v, found := args["offset"]; found {
 			summary += ":" + numberText(v)
 		}
 	case c.name == "write":
-		summary = str(args, "path")
+		summary = shortPath(str(args, "path"), cwd, home)
 		extra = fmt.Sprintf(" (%d lines)", len(textLines(str(args, "content"))))
 	case c.name == "edit":
-		summary = str(args, "path")
+		summary = shortPath(str(args, "path"), cwd, home)
 	case c.name == "search":
 		summary = str(args, "query")
 	case c.name == "fetch":

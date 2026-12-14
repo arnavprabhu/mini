@@ -95,6 +95,48 @@ func TestCallHeader(t *testing.T) {
 	}
 }
 
+func TestShortPath(t *testing.T) {
+	cwd, home := "/work/mini", "/home/me"
+	for _, c := range []struct{ path, want string }{
+		{"/work/mini/lib/tags.py", "lib/tags.py"},
+		{"/work/mini", "."},
+		{"/work/mini/", "."},
+		{"/home/me/notes.txt", "~/notes.txt"},
+		{"/home/me", "~"},
+		{"/home/me/other/a.go", "~/other/a.go"},
+		{"/etc/hosts", "/etc/hosts"},
+		{"lib/tags.py", "lib/tags.py"},
+		{"", ""},
+	} {
+		if got := shortPath(c.path, cwd, home); got != c.want {
+			t.Errorf("shortPath(%q) = %q, want %q", c.path, got, c.want)
+		}
+	}
+	// A shared prefix string does not make a path inside the directory.
+	if got := shortPath("/a/bc/file", "/a/b", home); got != "/a/bc/file" {
+		t.Errorf("shortPath(%q) = %q, want it unchanged", "/a/bc/file", got)
+	}
+	// A working directory under home is still shown relative to itself.
+	if got := shortPath("/home/me/work/mini/a.go", "/home/me/work/mini", home); got != "a.go" {
+		t.Errorf("shortPath under home = %q, want %q", got, "a.go")
+	}
+}
+
+func TestStripCD(t *testing.T) {
+	for _, c := range []struct{ script, cwd, want string }{
+		{"cd /work && ls", "/work", "ls"},
+		{"cd /work && echo hi\nls", "/work", "echo hi\nls"},
+		{"cd /work; ls", "/work", "cd /work; ls"},
+		{"cd /other && ls", "/work", "cd /other && ls"},
+		{"ls", "/work", "ls"},
+		{"cd /work && ls", "", "cd /work && ls"},
+	} {
+		if got := stripCD(c.script, c.cwd); got != c.want {
+			t.Errorf("stripCD(%q, %q) = %q, want %q", c.script, c.cwd, got, c.want)
+		}
+	}
+}
+
 func TestResultPreview(t *testing.T) {
 	for _, c := range []struct {
 		tool, args, res, want string
