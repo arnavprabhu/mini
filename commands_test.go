@@ -231,9 +231,43 @@ func containsString(xs []string, want string) bool {
 	}
 	return false
 }
+func TestModelSlashID(t *testing.T) {
+	data := `{"data":[{"id":"deepseek/deepseek-chat","name":"DeepSeek Chat","capabilities":{"reasoning":{"effort":["low","high"]}}}]}`
+	srv := cmdTestModelServer(t, data)
+	cfg := config{provider: "openrouter", baseURL: srv.URL, model: "old", effort: "high", key: "k"}
+	st, keys, e := cmdTestState(t, cfg, nil)
+	cmdTestConfig(t, fmt.Sprintf("[openrouter]\nurl=%s\nkey=k\n", srv.URL))
+	modelCacheMu.Lock()
+	modelCache[cfg.baseURL] = []modelInfo{{id: "deepseek/deepseek-chat", levels: []string{"low", "high"}}}
+	modelCacheMu.Unlock()
+	cmdSync(st.cfg)
+	args := slashArgs("/model")
+	if !containsString(args, "openrouter/deepseek/deepseek-chat") || containsString(args, "deepseek/deepseek-chat") {
+		t.Errorf("/model args = %v", args)
+	}
+	done := make(chan cmdOutcome, 1)
+	go func() { done <- cmdExec(st, "/model") }()
+	cmdTestWait(t, e.out, "model for openrouter")
+	cmdTestSend(keys, "deepseek/deepseek-chat\r")
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("slash model picker timed out")
+	}
+	if st.cfg.provider != "openrouter" || st.cfg.model != "deepseek/deepseek-chat" {
+		t.Errorf("cfg = %+v", st.cfg)
+	}
+	conf := cfgTestRead(t)
+	if !strings.Contains(conf, "MINI_PROVIDER=openrouter") || !strings.Contains(conf, "MINI_MODEL=deepseek/deepseek-chat") {
+		t.Errorf("config = %q", conf)
+	}
+}
 
 func TestThinkingCommand(t *testing.T) {
-	st, keys, e := cmdTestState(t, config{provider: "opencode", model: "m", effort: "high"}, nil)
+	st, keys, e := cmdTestState(t, config{provider: "opencode", baseURL: "http://models", model: "m", effort: "high"}, nil)
+	modelCacheMu.Lock()
+	modelCache["http://models"] = []modelInfo{{id: "m", levels: []string{"low", "high", "max"}}}
+	modelCacheMu.Unlock()
 	if out := cmdExec(st, "/thinking low"); out.quit {
 		t.Fatal("/thinking quit")
 	}
@@ -263,7 +297,54 @@ func TestThinkingCommand(t *testing.T) {
 		t.Errorf("alias effort = %q", st.cfg.effort)
 	}
 }
-
+func TestThinkingFetch(t *testing.T) {
+	t.Run("cached levels", func(t *testing.T) {
+		data := `{"data":[{"id":"m","name":"M","capabilities":{"reasoning":{"effort":["low","medium"]}}}]}`
+		srv := cmdTestModelServer(t, data)
+		cfg := config{provider: "openai", baseURL: srv.URL, model: "m", effort: "high", key: "k"}
+		st, keys, e := cmdTestState(t, cfg, nil)
+		cmdTestConfig(t, fmt.Sprintf("[openai]\nurl=%s\nkey=k\n", srv.URL))
+		done := make(chan cmdOutcome, 1)
+		go func() { done <- cmdExec(st, "/thinking") }()
+		cmdTestWait(t, e.out, "thinking level")
+		if strings.Contains(e.out.String(), "high") {
+			t.Errorf("picker showed an uncached level: %q", e.out.String())
+		}
+		cmdTestSend(keys, "medium\r")
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("thinking picker timed out")
+		}
+		if st.cfg.effort != "medium" {
+			t.Errorf("effort = %q, want medium", st.cfg.effort)
+		}
+	})
+	t.Run("fetch failure falls back silently", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "boom", http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+		cfg := config{provider: "openai", baseURL: srv.URL, model: "m", effort: "high", key: "k"}
+		st, keys, e := cmdTestState(t, cfg, nil)
+		cmdTestConfig(t, fmt.Sprintf("[openai]\nurl=%s\nkey=k\n", srv.URL))
+		done := make(chan cmdOutcome, 1)
+		go func() { done <- cmdExec(st, "/thinking") }()
+		cmdTestWait(t, e.out, "thinking level")
+		cmdTestSend(keys, "max\r")
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("thinking fallback picker timed out")
+		}
+		if st.cfg.effort != "max" {
+			t.Errorf("effort = %q, want max", st.cfg.effort)
+		}
+		if cmdTestContains(t, e.err, "error:") {
+			t.Errorf("fetch error was printed: %q", e.err.String())
+		}
+	})
+}
 func TestModelCommand(t *testing.T) {
 	t.Run("ref clamp and env warning", func(t *testing.T) {
 		st, _, e := cmdTestState(t, config{provider: "opencode", baseURL: "http://models", model: "m", effort: "high"}, nil)
@@ -331,21 +412,59 @@ func TestModelCommand(t *testing.T) {
 			t.Errorf("switched config = %q", conf)
 		}
 	})
-	t.Run("list failure", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	t.Run("list failure still shows providers", func(t *testing.T) {
+		bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "boom", http.StatusInternalServerError)
 		}))
-		defer srv.Close()
-		st, _, e := cmdTestState(t, config{provider: "opencode", baseURL: srv.URL, model: "m", effort: "high", key: "k"}, nil)
-		cmdTestConfig(t, fmt.Sprintf("[opencode]\nurl=%s\n", srv.URL))
-		cmdExec(st, "/model")
+		defer bad.Close()
+		good := cmdTestModelServer(t, cmdTestModelsJSON("gm"))
+		cfg := config{provider: "opencode", baseURL: bad.URL, model: "m", effort: "high", key: "k"}
+		st, keys, e := cmdTestState(t, cfg, nil)
+		cmdTestConfig(t, fmt.Sprintf("[opencode]\nurl=%s\nkey=k\n[openai]\nurl=%s\nkey=ok\n", bad.URL, good.URL))
+		done := make(chan cmdOutcome, 1)
+		go func() { done <- cmdExec(st, "/model") }()
 		cmdTestWait(t, e.err, "type /model <id> to set a model by name")
-		if st.cfg.model != "m" {
-			t.Errorf("model changed to %s", st.cfg.model)
+		cmdTestWait(t, e.out, "model for opencode")
+		cmdTestWait(t, e.out, "openai/")
+		cmdTestSend(keys, "openai/\r")
+		cmdTestWait(t, e.out, "model for openai")
+		cmdTestSend(keys, "gm\r")
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("provider switch after fetch failure timed out")
+		}
+		if st.cfg.provider != "openai" || st.cfg.model != "gm" {
+			t.Errorf("cfg after provider switch = %+v", st.cfg)
+		}
+	})
+	t.Run("failed provider switch hint", func(t *testing.T) {
+		good := cmdTestModelServer(t, cmdTestModelsJSON("m"))
+		bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "boom", http.StatusInternalServerError)
+		}))
+		defer bad.Close()
+		cfg := config{provider: "opencode", baseURL: good.URL, model: "m", effort: "high", key: "k"}
+		st, keys, e := cmdTestState(t, cfg, nil)
+		cmdTestConfig(t, fmt.Sprintf("[opencode]\nurl=%s\nkey=k\n[bad]\nurl=%s\n", good.URL, bad.URL))
+		done := make(chan cmdOutcome, 1)
+		go func() { done <- cmdExec(st, "/model") }()
+		cmdTestWait(t, e.out, "model for opencode")
+		cmdTestSend(keys, "bad/\r")
+		cmdTestWait(t, e.err, "type /model bad/<id> to set a model by name")
+		cmdTestWait(t, e.out, "model for bad")
+		cmdTestWait(t, e.out, "opencode/")
+		keys <- 0x1b
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("failed provider picker Esc timed out")
+		}
+		if st.cfg.provider != "opencode" || st.cfg.model != "m" {
+			t.Errorf("Esc changed cfg to %+v", st.cfg)
 		}
 	})
 }
-
 func TestLoginCommand(t *testing.T) {
 	t.Run("provider picker", func(t *testing.T) {
 		var gotAuth string
@@ -389,11 +508,33 @@ func TestLoginCommand(t *testing.T) {
 			t.Errorf("empty answer saved a key: cfg=%+v config=%q", st2.cfg, cfgTestRead(t))
 		}
 	})
+	t.Run("optional key providers", func(t *testing.T) {
+		for _, tc := range []struct{ name, section string }{
+			{"ollama", "[ollama]\nurl=http://127.0.0.1:1\nmodel=om\n"},
+			{"local", "[local]\nurl=http://127.0.0.1:1\nmodel=lm\n"},
+		} {
+			st, keys, e := cmdTestState(t, config{provider: "opencode", baseURL: "http://old", model: "m", effort: "high", key: "k"}, nil)
+			cmdTestConfig(t, tc.section)
+			cmdTestSend(keys, tc.name+"\r\r")
+			cmdExec(st, "/login")
+			cmdTestWait(t, e.out, "API key for "+tc.name+" (optional, Enter to skip): ")
+			if st.cfg.provider != tc.name || strings.Contains(cfgTestRead(t), "key=") {
+				t.Errorf("%s: cfg=%+v config=%q", tc.name, st.cfg, cfgTestRead(t))
+			}
+		}
+		st, keys, _ := cmdTestState(t, config{provider: "opencode", baseURL: "http://old", model: "m", effort: "high", key: "k"}, nil)
+		cmdTestConfig(t, "[ollama]\nurl=http://127.0.0.1:1\nmodel=om\n")
+		cmdTestSend(keys, "ollama\r\x1b")
+		cmdExec(st, "/login")
+		if st.cfg.provider != "opencode" {
+			t.Errorf("Esc switched provider to %s", st.cfg.provider)
+		}
+	})
 	t.Run("custom provider", func(t *testing.T) {
 		srv := cmdTestModelServer(t, cmdTestModelsJSON("c1", "c2"))
 		st, keys, e := cmdTestState(t, config{provider: "opencode", baseURL: "http://old", model: "m", effort: "high", key: "k"}, nil)
 		cmdTestConfig(t, "[opencode]\nurl=http://old\nkey=k\n")
-		cmdTestSend(keys, "add\rmyprov\r"+srv.URL+"\rck\r")
+		cmdTestSend(keys, "add\rmyprov\r"+srv.URL+"/\rck\r")
 		done := make(chan cmdOutcome, 1)
 		go func() { done <- cmdExec(st, "/login") }()
 		cmdTestWait(t, e.out, "model for myprov")
@@ -406,13 +547,26 @@ func TestLoginCommand(t *testing.T) {
 		cmdTestWait(t, e.err, "logged in to myprov (2 models)")
 		cmdTestWait(t, e.err, "model: myprov/c2")
 		conf := cfgTestRead(t)
-		for _, want := range []string{"[myprov]", "url=" + srv.URL, "key=ck", "model=c2"} {
+		for _, want := range []string{"[myprov]", "url=" + srv.URL + "\n", "key=ck", "model=c2"} {
 			if !strings.Contains(conf, want) {
 				t.Errorf("config %q missing %q", conf, want)
 			}
 		}
+		if strings.Contains(conf, srv.URL+"/") {
+			t.Errorf("trailing slash kept in config: %q", conf)
+		}
 		if st.cfg.provider != "myprov" || st.cfg.model != "c2" || st.cfg.key != "ck" {
 			t.Errorf("cfg = %+v", st.cfg)
+		}
+	})
+	t.Run("custom provider invalid url", func(t *testing.T) {
+		st, keys, e := cmdTestState(t, config{provider: "opencode", model: "m", effort: "high", key: "k"}, nil)
+		cmdTestConfig(t, "[opencode]\nkey=k\n")
+		cmdTestSend(keys, "add\rmyprov\rftp://example.com/\r")
+		cmdExec(st, "/login")
+		cmdTestWait(t, e.err, "base URL must start with http:// or https://")
+		if strings.Contains(cfgTestRead(t), "[myprov]") {
+			t.Errorf("invalid provider was saved: %q", cfgTestRead(t))
 		}
 	})
 }
@@ -455,109 +609,6 @@ func TestLogoutCommand(t *testing.T) {
 		cmdTestWait(t, e.err, "no saved provider keys")
 		cmdExec(st, "/logout nope")
 		cmdTestWait(t, e.err, "unknown provider nope")
-	})
-}
-
-func TestSessionCommands(t *testing.T) {
-	t.Run("new keeps old file", func(t *testing.T) {
-		st, _, _ := cmdTestState(t, config{session: "old"}, []map[string]any{{"role": "user", "content": "old message"}})
-		saveSession(*st.history)
-		oldID, oldPath := sessID(), cmdSessionPath()
-		sessionStats = usage{prompt: 99, last: 88}
-		systemPromptCache = "cached"
-		cmdExec(st, "/clear")
-		if len(*st.history) != 0 || sessionStats != (usage{}) || st.cfg.session == "old" || systemPromptCache != "" || sessID() != "" {
-			t.Errorf("after /clear: history=%v stats=%+v session=%q prompt=%q id=%q", *st.history, sessionStats, st.cfg.session, systemPromptCache, sessID())
-		}
-		if _, err := os.Stat(oldPath); err != nil {
-			t.Errorf("old session file gone: %v", err)
-		}
-		*st.history = append(*st.history, map[string]any{"role": "user", "content": "new message"})
-		saveSession(*st.history)
-		if sessID() == oldID {
-			t.Error("new save reused the old session id")
-		}
-		if got := loadSession(); len(got) != 1 || got[0]["content"] != "new message" {
-			t.Errorf("after old+new saves, newest history = %v", got)
-		}
-	})
-	t.Run("name", func(t *testing.T) {
-		st, _, e := cmdTestState(t, config{}, []map[string]any{{"role": "user", "content": "hi"}})
-		cmdExec(st, "/name")
-		cmdTestWait(t, e.err, "this session has no name; use /name <name>")
-		cmdExec(st, "/name my session")
-		cmdExec(st, "/name")
-		cmdTestWait(t, e.err, "my session")
-		if sessName() != "my session" {
-			t.Errorf("sessName = %q", sessName())
-		}
-	})
-	t.Run("resume", func(t *testing.T) {
-		st, keys, e := cmdTestState(t, config{}, nil)
-		cmdExec(st, "/resume")
-		cmdTestWait(t, e.err, "no saved sessions for this directory")
-		sessSave := func(h []map[string]any) string {
-			sessNew()
-			saveSession(h)
-			return sessID()
-		}
-		id1 := sessSave([]map[string]any{{"role": "user", "content": "first task"}, {"role": "assistant", "content": "done"}})
-		id2 := sessSave([]map[string]any{
-			{"role": "user", "content": "second task"},
-			{"role": "assistant", "content": "ok"},
-			{"role": "user", "content": "more"},
-		})
-		*st.history = []map[string]any{{"role": "user", "content": "current"}}
-		sessionStats = usage{prompt: 5}
-		cmdTestSend(keys, "\x1b[B\r")
-		cmdExec(st, "/resume")
-		cmdTestWait(t, e.err, "resumed 2 messages")
-		if len(*st.history) != 2 || sessID() != id1 || sessionStats != (usage{}) || id2 == id1 {
-			t.Errorf("resume: history=%v id=%q want %q stats=%+v", *st.history, sessID(), id1, sessionStats)
-		}
-		if !cmdTestContains(t, e.out, "first task") || !cmdTestContains(t, e.out, "2 messages") {
-			t.Errorf("resume picker output = %q", e.out.String())
-		}
-	})
-	t.Run("fork", func(t *testing.T) {
-		full := "first line\nsecond line"
-		st, keys, e := cmdTestState(t, config{}, []map[string]any{
-			{"role": "user", "content": full},
-			{"role": "assistant", "content": "a1"},
-			{"role": "user", "content": "newer"},
-			{"role": "assistant", "content": "a2"},
-		})
-		cmdTestSend(keys, "\x1b[B\r")
-		out := cmdExec(st, "/fork")
-		if out.initial != full {
-			t.Errorf("fork initial = %q, want %q", out.initial, full)
-		}
-		if len(*st.history) != 0 {
-			t.Errorf("fork history = %v, want empty", *st.history)
-		}
-		if !cmdTestContains(t, e.out, "newer") || !cmdTestContains(t, e.out, "first line second line") {
-			t.Errorf("fork picker = %q", e.out.String())
-		}
-		st2, _, e2 := cmdTestState(t, config{}, nil)
-		cmdExec(st2, "/fork")
-		cmdTestWait(t, e2.err, "no messages to fork")
-	})
-	t.Run("clone", func(t *testing.T) {
-		st, _, e := cmdTestState(t, config{}, []map[string]any{{"role": "user", "content": "copy me"}})
-		saveSession(*st.history)
-		oldID, oldPath := sessID(), cmdSessionPath()
-		cmdExec(st, "/clone")
-		newID := sessID()
-		cmdTestWait(t, e.err, newID)
-		if newID == "" || newID == oldID {
-			t.Errorf("clone id = %q, old %q", newID, oldID)
-		}
-		if _, err := os.Stat(oldPath); err != nil {
-			t.Errorf("old session gone: %v", err)
-		}
-		if _, err := os.Stat(cmdSessionPath()); err != nil {
-			t.Errorf("clone file missing: %v", err)
-		}
 	})
 }
 
@@ -622,12 +673,21 @@ func TestCompactCopyExportReloadHotkeys(t *testing.T) {
 	})
 	t.Run("reload", func(t *testing.T) {
 		st, _, e := cmdTestState(t, config{provider: "opencode", model: "old", effort: "low", key: "oldkey", session: "keepme", baseURL: "http://old"}, nil)
-		cmdTestConfig(t, "MINI_PROVIDER=openai\nMINI_MODEL=newmodel\nMINI_EFFORT=high\n[openai]\nkey=newkey\nurl=http://new\n")
+		cmdTestConfig(t, "MINI_PROVIDER=openai\nMINI_MODEL=newmodel\nMINI_EFFORT=high\nMINI_CONTEXT=12345\nMINI_STEPS=7\nMINI_THINK=1\nMINI_CODE=1\n[openai]\nkey=newkey\nurl=http://new\n")
+		for _, name := range []string{"MINI_CONTEXT", "MINI_STEPS", "MINI_THINK", "MINI_CODE"} {
+			t.Setenv(name, "")
+		}
+		settings = map[string]string{"MINI_CONTEXT": "1", "MINI_STEPS": "2", "MINI_THINK": "0", "MINI_CODE": "0"}
 		systemPromptCache = "cached"
 		cmdExec(st, "/reload")
 		cmdTestWait(t, e.err, "model: openai/newmodel · thinking: high")
 		if st.cfg.provider != "openai" || st.cfg.model != "newmodel" || st.cfg.effort != "high" || st.cfg.key != "newkey" || st.cfg.session != "keepme" || systemPromptCache != "" {
 			t.Errorf("reload cfg = %+v prompt = %q", st.cfg, systemPromptCache)
+		}
+		for name, want := range map[string]string{"MINI_CONTEXT": "12345", "MINI_STEPS": "7", "MINI_THINK": "1", "MINI_CODE": "1"} {
+			if got := setting(name, ""); got != want {
+				t.Errorf("reload setting(%s) = %q, want %q", name, got, want)
+			}
 		}
 	})
 	t.Run("hotkeys help code reasoning quit", func(t *testing.T) {
@@ -667,6 +727,9 @@ func TestCompactCopyExportReloadHotkeys(t *testing.T) {
 			[]map[string]any{{"role": "user", "content": "hi"}})
 		st.cfg.baseURL = "http://models"
 		cmdTestConfig(t, "[opencode]\nurl=http://models\nkey=k\n")
+		modelCacheMu.Lock()
+		modelCache["http://models"] = []modelInfo{{id: "m", levels: []string{"low", "high"}}}
+		modelCacheMu.Unlock()
 		sessSetName("mysess", *st.history)
 		cmdExec(st, "/status")
 		want := []string{"provider: opencode", "thinking: high", "session id: ", "session name: mysess", "session file: " + cmdSessionPath()}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -29,9 +30,7 @@ func TestStatusText(t *testing.T) {
 		"messages: 1\n" +
 		"context: 54.3k\n" +
 		"session: 12.3k in (9.1k cached) · 450 out · $0.0012\n" +
-		"session id: \n" +
-		"session name: \n" +
-		"session file: "
+		"session: not saved yet"
 	if got != want {
 		t.Errorf("got:\n%s\nwant:\n%s", got, want)
 	}
@@ -55,7 +54,15 @@ func TestSlashEffortAndThink(t *testing.T) {
 	t.Chdir(t.TempDir())
 	settings = nil
 	defer func() { settings = nil }()
-	cfg := config{provider: "opencode", effort: "high"}
+	cfg := config{provider: "opencode", baseURL: "http://models", model: "m", effort: "high"}
+	modelCacheMu.Lock()
+	modelCache["http://models"] = []modelInfo{{id: "m", levels: []string{"low", "high"}}}
+	modelCacheMu.Unlock()
+	t.Cleanup(func() {
+		modelCacheMu.Lock()
+		modelCache = map[string][]modelInfo{}
+		modelCacheMu.Unlock()
+	})
 	var history []map[string]any
 	keys := make(chan byte, 8)
 	st := &cmdState{cfg: &cfg, history: &history, keys: keys}
@@ -334,4 +341,90 @@ func TestInteractiveBlockedModelCall(t *testing.T) {
 	if cfg.key != "" {
 		t.Errorf("cfg.key changed to %q", cfg.key)
 	}
+}
+
+func TestReadLineMenuEnterShowsLabel(t *testing.T) {
+	old := slashMenu
+	slashMenu = []pickItem{{"/model", "select a model"}, {"/thinking", "set thinking level"}}
+	defer func() { slashMenu = old }()
+	var out bytes.Buffer
+	line, ok := readLine(feedBytes("/mo\r"), &out, "› ", "", nil, 80)
+	if !ok || line != "/model" {
+		t.Fatalf("got (%q, %v), want (/model, true)", line, ok)
+	}
+	if !strings.Contains(out.String(), "\x1b[1m› \x1b[0m/model") {
+		t.Errorf("output after Enter did not show the selected label: %q", out.String())
+	}
+}
+
+func TestInteractivePreloadModels(t *testing.T) {
+	t.Run("key present fetches in background", func(t *testing.T) {
+		srv := cmdTestModelServer(t, cmdTestModelsJSON("m1"))
+		_, keys, e := cmdTestState(t, config{}, nil)
+		cmdTestConfig(t, fmt.Sprintf("[opencode]\nurl=%s\nkey=k\nmodel=m1\n", srv.URL))
+		cfg, err := loadConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		go func() { interactiveLoop(&cfg, nil, false, keys); close(done) }()
+		cmdTestWait(t, e.err, "opencode/m1 · thinking high · / for commands")
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			modelCacheMu.Lock()
+			n := len(modelCache[srv.URL])
+			modelCacheMu.Unlock()
+			if n > 0 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("background model list was not fetched")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if strings.Contains(e.out.String(), "model for") || strings.Contains(e.err.String(), "error:") {
+			t.Errorf("background fetch printed output: out=%q err=%q", e.out.String(), e.err.String())
+		}
+		cmdTestSend(keys, "\x04")
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("interactive loop did not exit")
+		}
+	})
+	t.Run("missing key does not fetch", func(t *testing.T) {
+		var mu sync.Mutex
+		reqs := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			reqs++
+			mu.Unlock()
+			fmt.Fprint(w, cmdTestModelsJSON("m1"))
+		}))
+		defer srv.Close()
+		_, keys, e := cmdTestState(t, config{}, nil)
+		cmdTestConfig(t, fmt.Sprintf("[opencode]\nurl=%s\nmodel=m1\n", srv.URL))
+		cfg, err := loadConfig()
+		if err == nil || cfgKeyError(cfg) == nil {
+			t.Fatalf("expected missing key: cfg=%+v err=%v", cfg, err)
+		}
+		done := make(chan struct{})
+		go func() { interactiveLoop(&cfg, nil, false, keys); close(done) }()
+		cmdTestWait(t, e.err, "no API key is set")
+		keys <- 0x1b
+		cmdTestWait(t, e.err, "opencode/m1 · thinking high · / for commands")
+		time.Sleep(50 * time.Millisecond)
+		mu.Lock()
+		got := reqs
+		mu.Unlock()
+		if got != 0 {
+			t.Errorf("models were requested %d times without a key", got)
+		}
+		cmdTestSend(keys, "\x04")
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("interactive loop did not exit")
+		}
+	})
 }

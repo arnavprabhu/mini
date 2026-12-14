@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/rand"
 	"os"
 	"path/filepath"
 	"strings"
@@ -224,8 +223,8 @@ func cmdApplyModel(st *cmdState, ref string) bool {
 	return true
 }
 
-// cmdFetchModels lists models under the key watcher and prints the failure hint.
-func cmdFetchModels(st *cmdState, c config) ([]modelInfo, bool) {
+// cmdFetchModels lists models under the key watcher; ok is false when cancelled.
+func cmdFetchModels(st *cmdState, c config) ([]modelInfo, bool, error) {
 	var models []modelInfo
 	var err error
 	cancelled, typed := underKeys(st.keys, func(ctx context.Context) {
@@ -237,15 +236,9 @@ func cmdFetchModels(st *cmdState, c config) ([]modelInfo, bool) {
 		st.initial += typed
 	}
 	if cancelled {
-		fmt.Fprintln(os.Stderr, "interrupted")
-		return nil, false
+		return nil, false, nil
 	}
-	if err != nil {
-		cmdErr(err)
-		fmt.Fprintln(os.Stderr, "type /model <id> to set a model by name")
-		return nil, false
-	}
-	return models, true
+	return models, true, err
 }
 
 // cmdModelNote is the picker note of one model: display name and thinking levels.
@@ -272,9 +265,19 @@ func cmdModel(st *cmdState, ref string) {
 // cmdModelPick shows the model picker for active's provider, switching providers when asked.
 func cmdModelPick(st *cmdState, active config) bool {
 	for {
-		models, ok := cmdFetchModels(st, active)
+		models, ok, err := cmdFetchModels(st, active)
 		if !ok {
+			fmt.Fprintln(os.Stderr, "interrupted")
 			return false
+		}
+		if err != nil {
+			cmdErr(err)
+			if active.provider == st.cfg.provider {
+				fmt.Fprintln(os.Stderr, "type /model <id> to set a model by name")
+			} else {
+				fmt.Fprintf(os.Stderr, "type /model %s/<id> to set a model by name\n", active.provider)
+			}
+			models = nil
 		}
 		var items []pickItem
 		current := -1
@@ -304,11 +307,7 @@ func cmdModelPick(st *cmdState, active config) bool {
 			return false
 		}
 		if idx < len(models) {
-			ref := models[idx].id
-			if active.provider != st.cfg.provider {
-				ref = active.provider + "/" + ref
-			}
-			cmdApplyModel(st, ref)
+			cmdApplyModel(st, active.provider+"/"+models[idx].id)
 			return true
 		}
 		p := others[idx-len(models)]
@@ -374,17 +373,23 @@ func cmdLogin(st *cmdState, arg string) {
 
 // cmdLoginProvider asks for a provider's key, saves it, checks it and makes it current.
 func cmdLoginProvider(st *cmdState, p provider) bool {
-	key, ok := readSecret(st.keys, os.Stdout, "API key for "+p.name+": ")
+	prompt := "API key for " + p.name + ": "
+	if !p.needsKey {
+		prompt = "API key for " + p.name + " (optional, Enter to skip): "
+	}
+	key, ok := readSecret(st.keys, os.Stdout, prompt)
 	key = strings.TrimSpace(key)
-	if !ok || key == "" {
+	if !ok || (key == "" && p.needsKey) {
 		return false
 	}
-	p.key = key
-	if !cmdLoginSave(st, p) {
-		return false
-	}
-	if np, ok := findProvider(p.name); ok {
-		p = np
+	if key != "" {
+		p.key = key
+		if !cmdLoginSave(st, p) {
+			return false
+		}
+		if np, ok := findProvider(p.name); ok {
+			p = np
+		}
 	}
 	cmdMakeCurrent(st, p)
 	return true
@@ -428,7 +433,12 @@ func cmdLoginCustom(st *cmdState) bool {
 		cmdErr(errors.New("base URL is required"))
 		return false
 	}
-	key, ok := readSecret(st.keys, os.Stdout, "API key (optional): ")
+	url = strings.TrimRight(url, "/")
+	if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
+		cmdErr(errors.New("base URL must start with http:// or https://"))
+		return false
+	}
+	key, ok := readSecret(st.keys, os.Stdout, "API key for "+name+" (optional, Enter to skip): ")
 	if !ok {
 		return false
 	}
@@ -529,6 +539,15 @@ func cmdThinking(st *cmdState, level string) {
 		fmt.Fprintf(os.Stderr, "thinking: %s\n", st.cfg.effort)
 		return
 	}
+	if _, ok := modelCachedLevels(*st.cfg); !ok {
+		if _, ok, err := cmdFetchModels(st, *st.cfg); !ok {
+			fmt.Fprintln(os.Stderr, "interrupted")
+			return
+		} else if err != nil {
+			// Fall back to all levels without printing the fetch error.
+			_ = err
+		}
+	}
 	levels := modelLevels(*st.cfg)
 	items := make([]pickItem, len(levels))
 	current := 0
@@ -591,92 +610,6 @@ func cmdSettings(st *cmdState) {
 	}
 }
 
-// cmdNew starts a fresh session, keeping the old session file on disk.
-func cmdNew(st *cmdState) {
-	sessNew()
-	*st.history = nil
-	sessionStats = usage{}
-	st.cfg.session = fmt.Sprintf("%016x", rand.Int63())
-	resetSystemPrompt()
-}
-
-// cmdResume shows the session picker and loads the chosen session into history.
-func cmdResume(st *cmdState) {
-	infos := sessList()
-	if len(infos) == 0 {
-		fmt.Fprintln(os.Stderr, "no saved sessions for this directory")
-		return
-	}
-	items := make([]pickItem, len(infos))
-	for i, info := range infos {
-		label := info.name
-		if label == "" {
-			label = cutWidth(oneLine(info.first), 60)
-		}
-		if label == "" {
-			label = info.id
-		}
-		word := "messages"
-		if info.messages == 1 {
-			word = "message"
-		}
-		items[i] = pickItem{label, fmt.Sprintf("%s · %d %s", cmdAge(info.updated), info.messages, word)}
-	}
-	idx, ok := pickOne(st.keys, os.Stdout, "resume a session", items, 0, termWidth())
-	if !ok {
-		return
-	}
-	h, err := sessLoad(infos[idx].id)
-	if err != nil {
-		cmdErr(err)
-		return
-	}
-	*st.history = h
-	sessionStats = usage{}
-	fmt.Fprintf(os.Stderr, "resumed %d messages\n", len(h))
-}
-
-// cmdName sets the session name, or prints the current name.
-func cmdName(st *cmdState, rest string) {
-	if rest != "" {
-		sessSetName(rest, *st.history)
-		return
-	}
-	if name := sessName(); name != "" {
-		fmt.Fprintln(os.Stderr, name)
-		return
-	}
-	fmt.Fprintln(os.Stderr, "this session has no name; use /name <name>")
-}
-
-// cmdFork forks before the chosen typed user message and returns its full text as initial.
-func cmdFork(st *cmdState) {
-	h := *st.history
-	turns := sessUserTurns(h)
-	if len(turns) == 0 {
-		fmt.Fprintln(os.Stderr, "no messages to fork")
-		return
-	}
-	items := make([]pickItem, len(turns))
-	for i := range turns {
-		items[i] = pickItem{turns[len(turns)-1-i].text, ""}
-	}
-	idx, ok := pickOne(st.keys, os.Stdout, "fork from a message", items, 0, termWidth())
-	if !ok {
-		return
-	}
-	turn := turns[len(turns)-1-idx]
-	full := sessContent(h[turn.index])
-	*st.history = sessFork(h, turn.index)
-	st.initial = full
-}
-
-// cmdClone copies the history into a new session and prints its id.
-func cmdClone(st *cmdState) {
-	sessClone(*st.history)
-	fmt.Fprintln(os.Stderr, sessID())
-}
-
 // cmdCompact compacts the history through compactWith with optional instructions.
 func cmdCompact(st *cmdState, instructions string) {
 	if err := cfgKeyError(*st.cfg); err != nil {
@@ -731,6 +664,7 @@ func cmdExport(st *cmdState, path string) {
 
 // cmdReload re-reads the config file, keeping the session id, and prints the model line.
 func cmdReload(st *cmdState) {
+	settings = nil
 	next, err := loadConfig()
 	if err != nil && !errors.Is(err, errNoKey) {
 		cmdErr(err)

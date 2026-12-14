@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"strings"
-	"time"
 	"unicode/utf8"
 )
 
@@ -193,7 +192,14 @@ func cmdSlashArgs(command string) []string {
 	}
 	switch command {
 	case "/model":
-		out := modelCachedIDs(*cmdCfg)
+		cfg := *cmdCfg
+		var out []string
+		for _, id := range modelCachedIDs(cfg) {
+			if strings.Contains(id, "/") {
+				id = cfg.provider + "/" + id
+			}
+			out = append(out, id)
+		}
 		for _, p := range providers() {
 			out = append(out, p.name+"/")
 		}
@@ -229,41 +235,6 @@ func cmdWelcome(cfg config) {
 	fmt.Fprintln(os.Stderr, "pick a provider to log in, or press Esc to continue")
 }
 
-// cmdSessionPath returns the current session's file path, "" when there is none.
-func cmdSessionPath() string {
-	id := sessID()
-	if id == "" {
-		return ""
-	}
-	if id == "legacy" {
-		if _, err := os.Stat(sessPathIn(sessDir(), id)); err != nil {
-			return sessionPath()
-		}
-	}
-	return sessPathIn(sessDir(), id)
-}
-
-// cmdAge formats how long ago t was, e.g. "5m ago" or "2d ago".
-func cmdAge(t time.Time) string {
-	if t.IsZero() {
-		return "unknown"
-	}
-	d := time.Since(t)
-	if d < 0 {
-		d = 0
-	}
-	switch {
-	case d < time.Minute:
-		return "just now"
-	case d < time.Hour:
-		return fmt.Sprintf("%dm ago", int(d.Minutes()))
-	case d < 24*time.Hour:
-		return fmt.Sprintf("%dh ago", int(d.Hours()))
-	default:
-		return fmt.Sprintf("%dd ago", int(d.Hours()/24))
-	}
-}
-
 // statusText is the /session report: settings, session details, history size and totals.
 func statusText(cfg config, history []map[string]any) string {
 	code := "off"
@@ -285,9 +256,13 @@ func statusText(cfg config, history []map[string]any) string {
 	if sessionStats.cost > 0 {
 		fmt.Fprintf(&b, " · $%.4f", sessionStats.cost)
 	}
-	fmt.Fprintf(&b, "\nsession id: %s", sessID())
-	fmt.Fprintf(&b, "\nsession name: %s", sessName())
-	fmt.Fprintf(&b, "\nsession file: %s", cmdSessionPath())
+	if sessID() != "" {
+		fmt.Fprintf(&b, "\nsession id: %s", sessID())
+		fmt.Fprintf(&b, "\nsession name: %s", sessName())
+		fmt.Fprintf(&b, "\nsession file: %s", cmdSessionPath())
+	} else {
+		b.WriteString("\nsession: not saved yet")
+	}
 	return b.String()
 }
 
@@ -357,6 +332,10 @@ func interactive(cfg config, history []map[string]any, resume bool) {
 func interactiveLoop(cfg *config, history []map[string]any, resume bool, keys <-chan byte) {
 	cmdSync(cfg)
 	st := &cmdState{cfg: cfg, history: &history, keys: keys}
+	if cfgKeyError(*cfg) == nil {
+		preload := *cfg
+		go func() { _, _ = listModels(context.Background(), preload) }()
+	}
 	if !resume && len(history) > 0 {
 		fmt.Fprintf(os.Stderr, "resumed %d messages\n", len(history))
 	}
@@ -409,17 +388,12 @@ func interactiveLoop(cfg *config, history []map[string]any, resume bool, keys <-
 			continue
 		}
 		if sessionStats.last > contextLimit() {
-			if err := cfgKeyError(*cfg); err != nil {
-				fmt.Fprintln(os.Stderr, red("error: "+err.Error()))
-				initial = line
-				continue
-			}
 			var cerr error
 			cancelled, typed := underKeys(keys, func(ctx context.Context) {
 				cerr = compactAndSaveWith(ctx, &history, *cfg, "")
 			})
 			if cancelled {
-				initial = line + typed
+				initial = line + typed // the user decides what to do with the message
 				fmt.Fprintln(os.Stderr, "interrupted")
 				continue
 			}
@@ -432,13 +406,13 @@ func interactiveLoop(cfg *config, history []map[string]any, resume bool, keys <-
 		cancelled, typed := underKeys(keys, func(ctx context.Context) {
 			err = run(ctx, &history, *cfg)
 		})
-		initial = typed
+		initial = typed // text typed during the run starts the next prompt
 		needNL()
 		if cancelled {
 			fmt.Fprintln(os.Stderr, "interrupted")
 		} else if err != nil {
 			fmt.Fprintln(os.Stderr, red(fmt.Sprintf("error: %v", err)))
 		}
-		saveSession(history)
+		saveSession(history) // the history is kept as it is, even after an error
 	}
 }

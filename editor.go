@@ -510,6 +510,11 @@ func readLine(keys <-chan byte, out io.Writer, prompt, initial string, history [
 			line := string(buf)
 			if menuActive() && len(menuCands) > 0 && !edHasCommand(slashMenu, line) {
 				line = menuCands[menuSel].label
+				clearMenu()
+				buf = []rune(line)
+				pos = len(buf)
+				menuClosed = true
+				redraw()
 			}
 			clearMenu()
 			curRow, _, endRow, endCol := layout(buf, pos, width, edWidth)

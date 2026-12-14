@@ -35,26 +35,36 @@ func pickCols(s string) int {
 
 // pickMatch returns the indexes of the items that match filter. The filter is
 // split at spaces into terms; an item matches when every term is a
-// case-insensitive substring of its label or its note. An empty filter matches
-// every item.
+// case-insensitive substring of its label or its note. Items whose label
+// matches every term come first, then items that needed the note, each in
+// their original order. An empty filter matches every item.
 func pickMatch(items []pickItem, filter string) []int {
 	terms := strings.Fields(strings.ToLower(filter))
-	matches := make([]int, 0, len(items))
+	labelMatches := make([]int, 0, len(items))
+	noteMatches := make([]int, 0, len(items))
 	for i, it := range items {
 		label := strings.ToLower(it.label)
 		note := strings.ToLower(it.note)
-		ok := true
+		ok, labelOK := true, true
 		for _, t := range terms {
-			if !strings.Contains(label, t) && !strings.Contains(note, t) {
-				ok = false
-				break
+			if !strings.Contains(label, t) {
+				labelOK = false
+				if !strings.Contains(note, t) {
+					ok = false
+					break
+				}
 			}
 		}
-		if ok {
-			matches = append(matches, i)
+		if !ok {
+			continue
+		}
+		if labelOK {
+			labelMatches = append(labelMatches, i)
+		} else {
+			noteMatches = append(noteMatches, i)
 		}
 	}
-	return matches
+	return append(labelMatches, noteMatches...)
 }
 
 // pickScroll returns the first visible row so that sel stays inside a window
