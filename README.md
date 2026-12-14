@@ -54,6 +54,9 @@ Windows 10 version 1511 or later.
     mini -p "prompt"         one-shot: run the agent until it finishes, then exit
     mini <tool> [args...]    run one tool directly and print its result
 
+On the first run with no key set, `mini` asks for a provider and a key and saves
+them in the config file. Setting `MINI_API_KEY` or the key file still works.
+
 Flags: `-m <ref>` or `-model <ref>` model, `provider/model` or
 `provider/model:level` · `-provider <name>` provider · `-thinking <level>`
 thinking level · `-list-models [filter]` list the provider's models and exit ·
@@ -119,8 +122,10 @@ Use `/login` to save a provider key, `/model [ref]` to choose a model (`model`,
 `provider/model`, each with optional `:level`) and `/thinking [level]` (alias
 `/effort`) to set the thinking level. Without an argument they open a picker.
 The flags `-m`/`-model`, `-provider`, `-thinking` and `-list-models` use the same
-provider/model references. Command-line flags apply to this run only; `/reload`
-re-reads the config file and drops those flag overrides.
+provider/model references. On a provider whose model ids contain a slash, write
+the full reference, for example `/model openrouter/deepseek/deepseek-chat`.
+Command-line flags apply to this run only; `/reload` re-reads the config file
+and drops those flag overrides.
 
 ## Tools
 
