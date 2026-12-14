@@ -38,11 +38,9 @@ var (
 )
 
 // sysTermSaved reports whether sysTerminalSetup saved the terminal state.
-var sysTermSaved bool
-
 var (
+	sysTermSaved                    bool
 	sysSavedInMode, sysSavedOutMode uint32
-	sysSavedOutOK                   bool
 	sysSavedInCP, sysSavedOutCP     uint32
 )
 
@@ -52,14 +50,12 @@ type sysCoord struct{ X, Y int16 }
 type sysRect struct{ Left, Top, Right, Bottom int16 }
 
 type sysScreenBufferInfo struct {
-	size    sysCoord
-	cursor  sysCoord
-	attrs   uint16
-	window  sysRect
-	maxSize sysCoord
+	size, cursor sysCoord
+	attrs        uint16
+	window       sysRect
+	maxSize      sysCoord
 }
 
-// sysGetConsoleMode returns the mode of a console handle.
 func sysGetConsoleMode(h syscall.Handle) (uint32, error) {
 	var mode uint32
 	r, _, err := sysProcGetConsoleMode.Call(uintptr(h), uintptr(unsafe.Pointer(&mode)))
@@ -74,13 +70,11 @@ func sysSetConsoleMode(h syscall.Handle, mode uint32) {
 	sysProcSetConsoleMode.Call(uintptr(h), uintptr(mode))
 }
 
-// sysConsoleCP reads one code page.
 func sysConsoleCP(get *syscall.LazyProc) uint32 {
 	r, _, _ := get.Call()
 	return uint32(r)
 }
 
-// sysSetCP sets one code page.
 func sysSetCP(set *syscall.LazyProc, cp uint32) {
 	set.Call(uintptr(cp))
 }
@@ -106,7 +100,7 @@ func sysTerminalSetup() error {
 	}
 	out := syscall.Handle(os.Stdout.Fd())
 	outMode, outErr := sysGetConsoleMode(out)
-	sysSavedInMode, sysSavedOutMode, sysSavedOutOK = inMode, outMode, outErr == nil
+	sysSavedInMode, sysSavedOutMode = inMode, outMode
 	sysSavedInCP = sysConsoleCP(sysProcGetConsoleCP)
 	sysSavedOutCP = sysConsoleCP(sysProcGetConsoleOutputCP)
 	sysTermSaved = true
@@ -126,9 +120,7 @@ func sysRestore() {
 	}
 	sysTermSaved = false
 	sysSetConsoleMode(syscall.Handle(os.Stdin.Fd()), sysSavedInMode)
-	if sysSavedOutOK {
-		sysSetConsoleMode(syscall.Handle(os.Stdout.Fd()), sysSavedOutMode)
-	}
+	sysSetConsoleMode(syscall.Handle(os.Stdout.Fd()), sysSavedOutMode)
 	sysSetCP(sysProcSetConsoleCP, sysSavedInCP)
 	sysSetCP(sysProcSetConsoleOutputCP, sysSavedOutCP)
 }
@@ -149,21 +141,18 @@ func sysTermWidth() int {
 	for _, f := range []*os.File{os.Stdout, os.Stderr} {
 		var info sysScreenBufferInfo
 		r, _, _ := sysProcGetScreenBufferInfo.Call(uintptr(syscall.Handle(f.Fd())), uintptr(unsafe.Pointer(&info)))
-		if r != 0 {
-			if w := int(info.window.Right-info.window.Left) + 1; w > 4 {
-				return w
-			}
+		if w := int(info.window.Right-info.window.Left) + 1; r != 0 && w > 4 {
+			return w
 		}
 	}
 	return 80
 }
 
-// sysShellOnce makes the shell decision once per run.
-var sysShellOnce sync.Once
+var (
+	sysShellOnce                   sync.Once
+	sysShellName, sysShellKindName string
+)
 
-var sysShellName, sysShellKindName string
-
-// sysFindShell decides which shell runs scripts, once.
 func sysFindShell() (string, string) {
 	sysShellOnce.Do(func() {
 		sysShellName, sysShellKindName = sysPickShell(sysBashCandidates(), sysOnPath("pwsh.exe") != "")
@@ -171,7 +160,6 @@ func sysFindShell() (string, string) {
 	return sysShellName, sysShellKindName
 }
 
-// sysShell is the program and arguments that run a script.
 func sysShell(script string) (string, []string) {
 	name, kind := sysFindShell()
 	if kind == "powershell" {
@@ -180,7 +168,6 @@ func sysShell(script string) (string, []string) {
 	return name, []string{"-c", script}
 }
 
-// sysShellKind names the shell: bash or powershell.
 func sysShellKind() string {
 	_, kind := sysFindShell()
 	return kind
@@ -213,10 +200,12 @@ func sysUnderRoot(p, root string) bool {
 // sysBashCandidates lists the Git Bash programs that exist, best first.
 func sysBashCandidates() []string {
 	var out []string
-	add := func(p string) {
+	add := func(p string) bool {
 		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
 			out = append(out, p)
+			return true
 		}
+		return false
 	}
 	if git := sysOnPath("git.exe"); git != "" {
 		add(filepath.Join(filepath.Dir(filepath.Dir(git)), "bin", "bash.exe"))
@@ -229,16 +218,9 @@ func sysBashCandidates() []string {
 	}
 	root := os.Getenv("SystemRoot")
 	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
-		if dir == "" {
-			continue
-		}
 		p := filepath.Join(dir, "bash.exe")
-		if sysUnderRoot(p, root) {
-			continue // the one in System32 starts WSL, which sees another file system
-		}
-		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
-			out = append(out, p)
-			break
+		if dir != "" && !sysUnderRoot(p, root) && add(p) {
+			break // the one in System32 starts WSL, which sees another file system
 		}
 	}
 	return out

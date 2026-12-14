@@ -64,8 +64,7 @@ func short(s string, n int) string {
 	return string(r[:n]) + "…"
 }
 
-// sysPickShell chooses among the Git Bash candidates that exist, then PowerShell.
-// It is pure so the choice can be tested on every platform.
+// sysPickShell chooses the first Git Bash candidate, then PowerShell.
 func sysPickShell(bash []string, pwsh bool) (string, string) {
 	if len(bash) > 0 {
 		return bash[0], "bash"

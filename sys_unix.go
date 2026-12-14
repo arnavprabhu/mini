@@ -65,10 +65,9 @@ func sysTermWidth() int {
 	return 80
 }
 
-// sysShell is the program that runs a script: bash.
+// sysShell is the program that runs a script.
 func sysShell(script string) (string, []string) {
 	return "bash", []string{"-c", script}
 }
 
-// sysShellKind names the shell: bash.
 func sysShellKind() string { return "bash" }

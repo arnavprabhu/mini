@@ -28,8 +28,7 @@ func versionLine(v string) string {
 	return fmt.Sprintf("mini %s %s/%s", v, runtime.GOOS, runtime.GOARCH)
 }
 
-// homeDir is the user's home directory: $HOME when set, else os.UserHomeDir,
-// else "." so a missing home never stops the program.
+// homeDir is $HOME when set, else os.UserHomeDir, else ".".
 func homeDir() string {
 	if h := os.Getenv("HOME"); h != "" {
 		return h
