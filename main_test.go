@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -205,5 +206,62 @@ func TestBash(t *testing.T) {
 	got, err = toolBash(ctx, map[string]any{"cmd": "sleep 5", "timeout": float64(1)})
 	if err != nil || time.Since(start) > 3*time.Second || !strings.HasSuffix(got, "[timed out after 1s]") {
 		t.Errorf("timeout: %q %v (%s)", got, err, time.Since(start))
+	}
+}
+
+func feedBytes(s string) <-chan byte {
+	ch := make(chan byte, 4096)
+	for i := 0; i < len(s); i++ {
+		ch <- s[i]
+	}
+	return ch
+}
+
+func TestLayout(t *testing.T) {
+	// plain line, cursor at the end (prompt "› " counts as 2 columns)
+	if cr, cc, er, ec := layout([]rune("abc"), 3, 80); cr != 0 || cc != 5 || er != 0 || ec != 5 {
+		t.Errorf("plain: %d %d %d %d", cr, cc, er, ec)
+	}
+	// cursor in the middle
+	if cr, cc, er, ec := layout([]rune("abcdef"), 3, 80); cr != 0 || cc != 5 || er != 0 || ec != 8 {
+		t.Errorf("middle: %d %d %d %d", cr, cc, er, ec)
+	}
+	// exact-width wrap: width 6, cols 2..5 used, the 4th rune wraps
+	if cr, cc, er, ec := layout([]rune("abcd"), 4, 6); cr != 1 || cc != 0 || er != 1 || ec != 0 {
+		t.Errorf("wrap: %d %d %d %d", cr, cc, er, ec)
+	}
+	// embedded newline
+	if cr, cc, er, ec := layout([]rune("ab\ncd"), 4, 80); cr != 1 || cc != 1 || er != 1 || ec != 2 {
+		t.Errorf("newline: %d %d %d %d", cr, cc, er, ec)
+	}
+}
+
+func TestReadLine(t *testing.T) {
+	var out bytes.Buffer
+	type tc struct {
+		name, input, hist, want string
+		ok                      bool
+	}
+	for _, c := range []tc{
+		{"typing", "hello\r", "", "hello", true},
+		{"backspace", "abc\x7f\r", "", "ab", true},
+		{"left and insert", "abcd\x1b[D\x1b[DX\r", "", "abXcd", true},
+		{"ctrl-W", "hello world\x17\r", "", "hello ", true},
+		{"ctrl-U", "abc\x15xy\r", "", "xy", true},
+		{"history up", "\x1b[A\r", "prev", "prev", true},
+		{"bracketed paste", "\x1b[200~l1\r\nl2\x1b[201~\r", "", "l1\nl2", true},
+		{"alt enter", "a\x1b\rb\r", "", "a\nb", true},
+		{"ctrl-D empty", "\x04", "", "", false},
+		{"ctrl-C clears then submits", "abc\x03\r", "", "", true},
+	} {
+		out.Reset()
+		var hist []string
+		if c.hist != "" {
+			hist = []string{c.hist}
+		}
+		line, ok := readLine(feedBytes(c.input), &out, "› ", hist, 80)
+		if ok != c.ok || line != c.want {
+			t.Errorf("%s: got (%q, %v) want (%q, %v)", c.name, line, ok, c.want, c.ok)
+		}
 	}
 }
