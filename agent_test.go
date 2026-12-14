@@ -345,7 +345,7 @@ func TestCompact(t *testing.T) {
 			"data: [DONE]\n\n")
 	}))
 	defer srv.Close()
-	cfg := config{baseURL: srv.URL, model: "m", effort: "none", key: "k"}
+	cfg := config{baseURL: srv.URL, model: "m", effort: "low", key: "k"}
 	history := []map[string]any{
 		{"role": "user", "content": "do the thing"},
 		{"role": "assistant", "content": "done"},
@@ -354,15 +354,28 @@ func TestCompact(t *testing.T) {
 	if err := compact(context.Background(), &history, cfg); err != nil {
 		t.Fatal(err)
 	}
+	// The request is built like a normal one, so the provider cache still hits.
 	msgs, _ := req["messages"].([]any)
-	if len(msgs) != 3 {
-		t.Fatalf("request has %d messages, want history plus the question", len(msgs))
+	if len(msgs) != 4 {
+		t.Fatalf("request has %d messages, want the system prompt, the history and the question", len(msgs))
 	}
-	if last, _ := msgs[2].(map[string]any); last["content"] != summaryPrompt {
-		t.Errorf("last request message = %v", msgs[2])
+	if first, _ := msgs[0].(map[string]any); first["role"] != "system" || first["content"] == "" {
+		t.Errorf("first request message = %v", msgs[0])
 	}
-	if _, ok := req["tools"]; ok {
-		t.Errorf("compaction request must not offer tools: %v", req["tools"])
+	if msgs[1].(map[string]any)["content"] != "do the thing" || msgs[2].(map[string]any)["content"] != "done" {
+		t.Errorf("history changed in the request: %v", msgs[1:3])
+	}
+	if last, _ := msgs[3].(map[string]any); last["content"] != summaryPrompt {
+		t.Errorf("last request message = %v", msgs[3])
+	}
+	if _, ok := req["tools"]; !ok {
+		t.Errorf("compaction request must offer the same tools")
+	}
+	if req["tool_choice"] != "none" {
+		t.Errorf("tool_choice = %v, want none", req["tool_choice"])
+	}
+	if req["reasoning_effort"] != "low" {
+		t.Errorf("reasoning_effort = %v, want low", req["reasoning_effort"])
 	}
 	if len(history) != 1 || history[0]["role"] != "user" {
 		t.Fatalf("history = %v", history)
@@ -398,5 +411,47 @@ func TestCompactEmpty(t *testing.T) {
 	}
 	if len(history) != 0 {
 		t.Errorf("history = %v, want it still empty", history)
+	}
+}
+
+func TestCompactedLine(t *testing.T) {
+	for _, c := range []struct {
+		n    int
+		want string
+	}{
+		{1, "compacted 1 message"},
+		{2, "compacted 2 messages"},
+		{17, "compacted 17 messages"},
+	} {
+		if got := compactedLine(c.n); got != c.want {
+			t.Errorf("compactedLine(%d) = %q, want %q", c.n, got, c.want)
+		}
+	}
+}
+
+func TestCompactCancelled(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+	}))
+	defer srv.Close()
+	defer close(release)
+	cfg := config{baseURL: srv.URL, model: "m", effort: "none", key: "k"}
+	history := []map[string]any{{"role": "user", "content": "hi"}}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- compact(ctx, &history, cfg) }()
+	time.Sleep(100 * time.Millisecond) // let the request start
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected an error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("compact did not stop after the cancel")
+	}
+	if len(history) != 1 || history[0]["content"] != "hi" {
+		t.Errorf("history changed on cancellation: %v", history)
 	}
 }

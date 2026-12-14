@@ -154,8 +154,14 @@ func toolSchemas() []map[string]any {
 	return schemas
 }
 
-// chatBody builds the body of one chat request; no schemas means no tools.
-func chatBody(cfg config, msgs []map[string]any, schemas []map[string]any) map[string]any {
+// messagesFor returns the request messages: the system prompt, then the history.
+func messagesFor(history []map[string]any) []map[string]any {
+	return append([]map[string]any{{"role": "system", "content": systemPrompt()}}, history...)
+}
+
+// chatBody builds the body of one chat request; no schemas means no tools, and
+// toolChoice is sent only when it is not empty.
+func chatBody(cfg config, msgs []map[string]any, schemas []map[string]any, toolChoice string) map[string]any {
 	body := map[string]any{
 		"model":    cfg.model,
 		"messages": msgs,
@@ -167,6 +173,9 @@ func chatBody(cfg config, msgs []map[string]any, schemas []map[string]any) map[s
 	if len(schemas) > 0 {
 		body["tools"] = schemas
 	}
+	if toolChoice != "" {
+		body["tool_choice"] = toolChoice
+	}
 	if cfg.effort != "none" {
 		body["reasoning_effort"] = cfg.effort
 	}
@@ -174,17 +183,18 @@ func chatBody(cfg config, msgs []map[string]any, schemas []map[string]any) map[s
 }
 
 func streamChat(ctx context.Context, cfg config, history []map[string]any, onText, onReason func(string)) (string, string, string, []call, usage, error) {
-	msgs := append([]map[string]any{{"role": "system", "content": systemPrompt()}}, history...)
-	b, err := json.Marshal(chatBody(cfg, msgs, toolSchemas()))
+	b, err := json.Marshal(chatBody(cfg, messagesFor(history), toolSchemas(), ""))
 	if err != nil {
 		return "", "", "", nil, usage{}, err
 	}
 	return postStream(ctx, cfg, b, onText, onReason)
 }
 
-// complete asks one question without tools and returns the answer text.
+// complete asks one question with the offered tools but none allowed, and
+// returns the answer text. It keeps the request prefix identical to a normal
+// request, so the provider can serve it from its cache.
 func complete(ctx context.Context, cfg config, msgs []map[string]any) (string, usage, error) {
-	b, err := json.Marshal(chatBody(cfg, msgs, nil))
+	b, err := json.Marshal(chatBody(cfg, msgs, toolSchemas(), "none"))
 	if err != nil {
 		return "", usage{}, err
 	}

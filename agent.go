@@ -332,19 +332,31 @@ func compact(ctx context.Context, history *[]map[string]any, cfg config) error {
 	if len(*history) == 0 {
 		return nil
 	}
-	msgs := append(append([]map[string]any{}, *history...), map[string]any{"role": "user", "content": summaryPrompt})
-	text, _, err := complete(ctx, cfg, msgs)
+	msgs := append(messagesFor(*history), map[string]any{"role": "user", "content": summaryPrompt})
+	uiWait("compacting")
+	text, u, err := complete(ctx, cfg, msgs)
+	uiWait("")
 	if err != nil {
 		return err
 	}
 	if strings.TrimSpace(text) == "" {
 		return errors.New("the model returned an empty summary")
 	}
+	sessionStats.add(u)
+	sessionStats.last = 0 // the next request measures the new context
 	n := len(*history)
 	*history = []map[string]any{{"role": "user", "content": "Summary of the conversation so far:\n" + text}}
-	sessionStats.last = 0 // the next request measures the new context
-	fmt.Fprintf(os.Stderr, "\x1b[2mcompacted %d messages\x1b[0m\n", n)
+	fmt.Fprintln(os.Stderr, dim(compactedLine(n)))
 	return nil
+}
+
+// compactedLine is the note printed after a successful compaction.
+func compactedLine(n int) string {
+	word := "messages"
+	if n == 1 {
+		word = "message"
+	}
+	return fmt.Sprintf("compacted %d %s", n, word)
 }
 
 func run(ctx context.Context, history *[]map[string]any, cfg config) error {

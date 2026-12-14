@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -56,7 +57,7 @@ func TestSlashEffortAndThink(t *testing.T) {
 
 func TestBangCommand(t *testing.T) {
 	var history []map[string]any
-	bangCommand("!echo hello", &history)
+	bangCommand(context.Background(), "!echo hello", &history)
 	if len(history) != 1 {
 		t.Fatalf("history = %v", history)
 	}
@@ -66,9 +67,26 @@ func TestBangCommand(t *testing.T) {
 	if want := "I ran `echo hello`:\nhello\n"; history[0]["content"] != want {
 		t.Errorf("content = %q, want %q", history[0]["content"], want)
 	}
-	bangCommand("!  ", &history)
+	bangCommand(context.Background(), "!  ", &history)
 	if len(history) != 1 {
 		t.Errorf("an empty ! command appended a message")
+	}
+}
+
+func TestBangCommandInterrupted(t *testing.T) {
+	var history []map[string]any
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	bangCommand(ctx, "!sleep 5", &history)
+	if len(history) != 1 {
+		t.Fatalf("history = %v", history)
+	}
+	content, _ := history[0]["content"].(string)
+	if !strings.Contains(content, "[interrupted by the user]") {
+		t.Errorf("missing the interrupt marker: %q", content)
+	}
+	if strings.Contains(content, "[exit -1]") {
+		t.Errorf("still reports an exit code: %q", content)
 	}
 }
 
