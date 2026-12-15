@@ -108,12 +108,12 @@ func TestSelectModel(t *testing.T) {
 	})
 	t.Run("level suffix", func(t *testing.T) {
 		cfgTestSetup(t)
-		t.Setenv("OPENROUTER_API_KEY", "or-key")
+		t.Setenv("CLINE_API_KEY", "cp-key")
 		cfg := config{provider: "opencode", baseURL: "u", model: "old", effort: "low", key: "k"}
-		if err := selectModel(&cfg, "openrouter/gpt-5:high", false); err != nil {
+		if err := selectModel(&cfg, "clinepass/cline-pass/glm-5.3:high", false); err != nil {
 			t.Fatal(err)
 		}
-		if cfg.provider != "openrouter" || cfg.model != "gpt-5" || cfg.effort != "high" || cfg.key != "or-key" {
+		if cfg.provider != "clinepass" || cfg.model != "cline-pass/glm-5.3" || cfg.effort != "high" || cfg.key != "cp-key" {
 			t.Errorf("cfg = %+v", cfg)
 		}
 	})
@@ -504,5 +504,23 @@ func TestOpenRouterHeaders(t *testing.T) {
 		req.Header.Get("HTTP-Referer") != "https://github.com/arnavprabhu/mini" ||
 		req.Header.Get("x-opencode-session") != "" {
 		t.Errorf("headers = %+v", req.Header)
+	}
+}
+
+func TestClinePassProvider(t *testing.T) {
+	cfgTestSetup(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Response-Format") != "openai" {
+			t.Errorf("missing X-Response-Format header: %q", r.Header.Get("X-Response-Format"))
+		}
+		w.Write([]byte(`{"data":[{"id":"openai/gpt-6"},{"id":"cline-pass/deepseek-v4.1-flash","name":"DeepSeek"},{"id":"cline-pass/glm-5.3","name":"GLM"}]}`))
+	}))
+	defer srv.Close()
+	models, err := listModels(context.Background(), config{provider: "clinepass", baseURL: srv.URL, key: "k"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(models) != 2 || models[0].id != "cline-pass/deepseek-v4.1-flash" || models[1].id != "cline-pass/glm-5.3" {
+		t.Errorf("models = %+v", models)
 	}
 }

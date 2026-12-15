@@ -35,6 +35,9 @@ func applyProviderHeaders(r *http.Request, cfg config, key string) {
 		if cfg.session != "" {
 			r.Header.Set("x-opencode-session", cfg.session)
 		}
+	case "clinepass":
+		r.Header.Set("X-Title", "mini")
+		r.Header.Set("X-Response-Format", "openai")
 	case "openrouter":
 		r.Header.Set("X-Title", "mini")
 		r.Header.Set("HTTP-Referer", "https://github.com/arnavprabhu/mini")
@@ -157,6 +160,34 @@ type modelInfo struct {
 var modelCache = map[string][]modelInfo{}
 var modelCacheMu sync.Mutex
 
+// Curated fallback model catalogs for subscription endpoints whose /models list
+// is unavailable or does not enumerate subscription slugs.
+var clinepassDefaultModels = []modelInfo{
+	{id: "cline-pass/deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash"},
+	{id: "cline-pass/deepseek-v4-pro", name: "DeepSeek V4 Pro"},
+	{id: "cline-pass/glm-5.3", name: "GLM-5.3"},
+	{id: "cline-pass/glm-5.3-flash", name: "GLM-5.3 Flash"},
+	{id: "cline-pass/kimi-k3.1-pro", name: "Kimi K3.1 Pro"},
+	{id: "cline-pass/kimi-k3", name: "Kimi K3"},
+	{id: "cline-pass/minimax-m3", name: "MiniMax-M3"},
+	{id: "cline-pass/minimax-m3.1-flash", name: "MiniMax-M3.1-Flash"},
+	{id: "cline-pass/mimo-v2.6-pro", name: "MiMo-V2.6-Pro"},
+	{id: "cline-pass/mimo-v2.6-flash", name: "MiMo-V2.6-Flash"},
+	{id: "cline-pass/qwen3.8-max", name: "Qwen3.8 Max"},
+	{id: "cline-pass/qwen3.7-max", name: "Qwen3.7 Max"},
+	{id: "cline-pass/qwen3.7-plus", name: "Qwen3.7 Plus"},
+	{id: "cline-pass/muse-spark-1.3-contributor", name: "Muse Spark 1.3 Contributor"},
+}
+
+// fallbackModels returns the built-in catalog when a provider's default URL does not list models.
+func fallbackModels(cfg config) []modelInfo {
+	switch {
+	case cfg.provider == "clinepass" && cfg.baseURL == clinepassURL:
+		return append([]modelInfo{}, clinepassDefaultModels...)
+	}
+	return nil
+}
+
 // modelListPayload is the OpenAI /models response, including OpenCode's extra fields.
 type modelListPayload struct {
 	Data []struct {
@@ -184,6 +215,14 @@ func listModels(ctx context.Context, cfg config) ([]modelInfo, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == 404 {
+		if fb := fallbackModels(cfg); len(fb) > 0 {
+			modelCacheMu.Lock()
+			modelCache[cfg.baseURL] = fb
+			modelCacheMu.Unlock()
+			return fb, nil
+		}
+	}
 	if resp.StatusCode != 200 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 200))
 		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(b))
@@ -206,6 +245,23 @@ func listModels(ctx context.Context, cfg config) ([]modelInfo, error) {
 			}
 		}
 		models = append(models, info)
+	}
+	if cfg.provider == "clinepass" {
+		var cp []modelInfo
+		for _, m := range models {
+			if strings.HasPrefix(m.id, "cline-pass/") {
+				cp = append(cp, m)
+			}
+		}
+		if len(cp) > 0 {
+			models = cp
+		} else if fb := fallbackModels(cfg); len(fb) > 0 {
+			models = fb
+		}
+	} else if len(models) == 0 {
+		if fb := fallbackModels(cfg); len(fb) > 0 {
+			models = fb
+		}
 	}
 	modelCacheMu.Lock()
 	modelCache[cfg.baseURL] = models

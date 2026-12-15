@@ -184,6 +184,7 @@ func cfgKeyFile() string {
 // Built-in provider base URLs.
 const (
 	opencodeURL   = "https://opencode.ai/inference/go/openai/v1"
+	clinepassURL  = "https://api.cline.bot/api/v1"
 	openrouterURL = "https://openrouter.ai/api/v1"
 )
 
@@ -197,6 +198,7 @@ type provider struct {
 // provBuiltins lists the built-in first-class providers in their display order.
 var provBuiltins = []provider{
 	{name: "opencode", label: "OpenCode Go", url: opencodeURL, extraKeyEnv: "OPENCODE_API_KEY", needsKey: true, builtin: true},
+	{name: "clinepass", label: "ClinePass", url: clinepassURL, keyEnv: "CLINE_API_KEY", extraKeyEnv: "CLINEPASS_API_KEY", needsKey: true, builtin: true},
 	{name: "openrouter", label: "OpenRouter", url: openrouterURL, keyEnv: "OPENROUTER_API_KEY", needsKey: true, builtin: true},
 }
 
@@ -553,10 +555,13 @@ func thinkIsLevel(s string) bool {
 	return false
 }
 
-// modelDefault is the default model of a built-in provider (only opencode has one).
+// modelDefault is the default model of a built-in provider.
 func modelDefault(provName string) string {
-	if provName == "opencode" {
+	switch provName {
+	case "opencode":
 		return "deepseek-v4.1-flash"
+	case "clinepass":
+		return "cline-pass/deepseek-v4.1-flash"
 	}
 	return ""
 }

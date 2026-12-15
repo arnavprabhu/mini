@@ -542,6 +542,9 @@ MINI_MODEL=file-model
 key=stored-or
 model=stored-or-model
 
+[clinepass]
+url=https://cline.example/v1
+
 [zeta]
 url=https://zeta.example/v1
 key=z-key
@@ -561,7 +564,7 @@ url=https://ignored.example/v1
 	if len(all) != len(provBuiltins)+2 {
 		t.Fatalf("providers returned %d, want %d", len(all), len(provBuiltins)+2)
 	}
-	for i, want := range []string{"opencode", "openrouter"} {
+	for i, want := range []string{"opencode", "clinepass", "openrouter"} {
 		if all[i].name != want {
 			t.Errorf("built-in %d = %s, want %s", i, all[i].name, want)
 		}
@@ -572,6 +575,10 @@ url=https://ignored.example/v1
 	p, ok := findProvider("openrouter")
 	if !ok || p.key != "stored-or" || p.model != "stored-or-model" || p.url != openrouterURL || p.keyEnv != "OPENROUTER_API_KEY" || !p.needsKey || !p.builtin {
 		t.Errorf("openrouter = %+v ok=%v", p, ok)
+	}
+	p, ok = findProvider("clinepass")
+	if !ok || p.url != "https://cline.example/v1" || p.keyEnv != "CLINE_API_KEY" || !p.builtin {
+		t.Errorf("clinepass = %+v ok=%v", p, ok)
 	}
 	p, ok = findProvider("zeta")
 	if !ok || p.url != "https://zeta.example/v1" || p.key != "z-key" || p.model != "z-model" || p.keyEnv != "" || p.needsKey || p.builtin {

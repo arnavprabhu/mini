@@ -91,6 +91,7 @@ below; any other section with a `url` is a custom OpenAI-compatible provider.
 | provider | name | base URL | auth |
 |---|---|---|---|
 | `opencode` | OpenCode Go | `https://opencode.ai/inference/go/openai/v1` | `MINI_API_KEY`, `[opencode] key`, `OPENCODE_API_KEY`, or `~/.config/mini/key` |
+| `clinepass` | ClinePass | `https://api.cline.bot/api/v1` | `[clinepass] key`, `CLINE_API_KEY`, or `CLINEPASS_API_KEY` |
 | `openrouter` | OpenRouter | `https://openrouter.ai/api/v1` | `[openrouter] key` or `OPENROUTER_API_KEY` |
 | custom `[name]` | Custom Provider | your Base URL (OpenAI format only) | its `key` (optional) |
 

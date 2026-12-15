@@ -19,7 +19,7 @@ func cfgTestSetup(t *testing.T) string {
 	t.Cleanup(func() { settings = nil })
 	for _, name := range []string{
 		"MINI_PROVIDER", "MINI_BASE_URL", "MINI_MODEL", "MINI_EFFORT", "MINI_API_KEY",
-		"OPENCODE_API_KEY", "OPENROUTER_API_KEY",
+		"OPENCODE_API_KEY", "CLINE_API_KEY", "CLINEPASS_API_KEY", "OPENROUTER_API_KEY",
 	} {
 		t.Setenv(name, "")
 	}
@@ -118,17 +118,18 @@ MINI_API_KEY=file-top-key
 key=section-key
 model=stored-model
 `)
-		t.Setenv("MINI_PROVIDER", "openrouter")
+		t.Setenv("MINI_PROVIDER", "clinepass")
 		t.Setenv("MINI_BASE_URL", "https://env-base/v1")
 		t.Setenv("MINI_MODEL", "env-model")
 		t.Setenv("MINI_EFFORT", "max")
 		t.Setenv("MINI_API_KEY", "env-key")
+		t.Setenv("CLINE_API_KEY", "cline-env-key")
 		cfg, err := loadConfig()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if cfg.provider != "openrouter" || cfg.baseURL != "https://env-base/v1" ||
-			cfg.model != "env-model" || cfg.effort != "max" || cfg.key != "section-key" {
+		if cfg.provider != "clinepass" || cfg.baseURL != "https://env-base/v1" ||
+			cfg.model != "env-model" || cfg.effort != "max" || cfg.key != "cline-env-key" {
 			t.Errorf("cfg = %+v", cfg)
 		}
 	})
@@ -152,18 +153,18 @@ model=stored-model
 	})
 	t.Run("provider env key", func(t *testing.T) {
 		cfgTestSetup(t)
-		cfgTestWrite(t, `MINI_PROVIDER=openrouter
+		cfgTestWrite(t, `MINI_PROVIDER=clinepass
 
-[openrouter]
-model=gpt-x
+[clinepass]
+model=cline-pass/glm-5.3
 `)
-		t.Setenv("OPENROUTER_API_KEY", "sk-env-key")
+		t.Setenv("CLINE_API_KEY", "sk-env-key")
 		cfg, err := loadConfig()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if cfg.provider != "openrouter" || cfg.baseURL != openrouterURL ||
-			cfg.model != "gpt-x" || cfg.key != "sk-env-key" {
+		if cfg.provider != "clinepass" || cfg.baseURL != "https://api.cline.bot/api/v1" ||
+			cfg.model != "cline-pass/glm-5.3" || cfg.key != "sk-env-key" {
 			t.Errorf("cfg = %+v", cfg)
 		}
 	})
@@ -230,16 +231,16 @@ func TestLoadConfigLegacy(t *testing.T) {
 	})
 	t.Run("missing key called out", func(t *testing.T) {
 		cfgTestSetup(t)
-		t.Setenv("MINI_PROVIDER", "openrouter")
+		t.Setenv("MINI_PROVIDER", "clinepass")
 		cfg, err := loadConfig()
 		if !errors.Is(err, errNoKey) {
 			t.Fatalf("err = %v, want errNoKey", err)
 		}
-		want := "no API key for openrouter: run mini and use /login, or set OPENROUTER_API_KEY"
+		want := "no API key for clinepass: run mini and use /login, or set CLINE_API_KEY"
 		if err.Error() != want {
 			t.Errorf("err = %q, want %q", err, want)
 		}
-		if cfg.provider != "openrouter" || cfg.baseURL != openrouterURL || cfg.key != "" {
+		if cfg.provider != "clinepass" || cfg.baseURL != "https://api.cline.bot/api/v1" || cfg.key != "" {
 			t.Errorf("cfg = %+v", cfg)
 		}
 	})
@@ -334,28 +335,28 @@ model=other-model
 	}
 	cfgTestMode(t)
 
-	if err := saveProvider(provider{name: "openrouter", url: openrouterURL, key: "sk-test", model: "gpt-x", builtin: true}); err != nil {
+	if err := saveProvider(provider{name: "clinepass", url: "https://api.cline.bot/api/v1", key: "sk-test", model: "cline-pass/glm-5.3", builtin: true}); err != nil {
 		t.Fatal(err)
 	}
 	got = cfgTestRead(t)
-	start := strings.Index(got, "[openrouter]")
+	start := strings.Index(got, "[clinepass]")
 	if start < 0 {
-		t.Fatalf("openrouter section missing:\n%s", got)
+		t.Fatalf("clinepass section missing:\n%s", got)
 	}
 	sec := got[start:]
 	if strings.Contains(sec, "url=") {
 		t.Errorf("built-in default url written:\n%s", got)
 	}
-	if !strings.Contains(sec, "key=sk-test") || !strings.Contains(sec, "model=gpt-x") {
-		t.Errorf("openrouter fields missing:\n%s", got)
+	if !strings.Contains(sec, "key=sk-test") || !strings.Contains(sec, "model=cline-pass/glm-5.3") {
+		t.Errorf("clinepass fields missing:\n%s", got)
 	}
 
-	if err := saveProvider(provider{name: "openrouter", url: "https://alt.openrouter/v1", key: "sk-test", model: "gpt-y", builtin: true}); err != nil {
+	if err := saveProvider(provider{name: "clinepass", url: "https://alt.cline/v1", key: "sk-test", model: "cline-pass/kimi-k3", builtin: true}); err != nil {
 		t.Fatal(err)
 	}
 	got = cfgTestRead(t)
-	if !strings.Contains(got, "url=https://alt.openrouter/v1") || !strings.Contains(got, "model=gpt-y") {
-		t.Errorf("updated openrouter section wrong:\n%s", got)
+	if !strings.Contains(got, "url=https://alt.cline/v1") || !strings.Contains(got, "model=cline-pass/kimi-k3") {
+		t.Errorf("updated clinepass section wrong:\n%s", got)
 	}
 
 	if err := saveProvider(provider{name: "small"}); err == nil {
@@ -653,13 +654,13 @@ func TestSelectModelAllOrNothing(t *testing.T) {
 	cfgTestSetup(t)
 	cfgTestWrite(t, "# keep\nMINI_MODEL=old\n")
 	modelCacheMu.Lock()
-	modelCache[openrouterURL] = []modelInfo{{id: "gpt-x", levels: []string{"low", "high"}}}
+	modelCache[clinepassURL] = []modelInfo{{id: "gpt-x", levels: []string{"low", "high"}}}
 	modelCacheMu.Unlock()
-	t.Setenv("OPENROUTER_API_KEY", "or-key")
+	t.Setenv("CLINE_API_KEY", "cp-key")
 	before := config{provider: "opencode", baseURL: opencodeURL, model: "old", effort: "xhigh", key: "k"}
 	cfg := before
 	fileBefore := cfgTestRead(t)
-	if err := selectModel(&cfg, "openrouter/gpt-x:max", true); err == nil {
+	if err := selectModel(&cfg, "clinepass/gpt-x:max", true); err == nil {
 		t.Fatal("disallowed level accepted")
 	}
 	if cfg != before {
@@ -673,18 +674,18 @@ func TestSelectModelAllOrNothing(t *testing.T) {
 func TestSelectModelClampsAndSavesLevel(t *testing.T) {
 	cfgTestSetup(t)
 	modelCacheMu.Lock()
-	modelCache[openrouterURL] = []modelInfo{{id: "gpt-x", levels: []string{"low", "high", "max"}}}
+	modelCache[clinepassURL] = []modelInfo{{id: "gpt-x", levels: []string{"low", "high", "max"}}}
 	modelCacheMu.Unlock()
-	t.Setenv("OPENROUTER_API_KEY", "or-key")
+	t.Setenv("CLINE_API_KEY", "cp-key")
 	cfg := config{provider: "opencode", baseURL: "u", model: "old", effort: "xhigh", key: "k"}
-	if err := selectModel(&cfg, "openrouter/gpt-x", true); err != nil {
+	if err := selectModel(&cfg, "clinepass/gpt-x", true); err != nil {
 		t.Fatal(err)
 	}
-	if cfg.provider != "openrouter" || cfg.model != "gpt-x" || cfg.effort != "high" {
+	if cfg.provider != "clinepass" || cfg.model != "gpt-x" || cfg.effort != "high" {
 		t.Errorf("cfg = %+v", cfg)
 	}
 	got := cfgTestRead(t)
-	for _, want := range []string{"MINI_PROVIDER=openrouter", "MINI_MODEL=gpt-x", "MINI_EFFORT=high", "model=gpt-x"} {
+	for _, want := range []string{"MINI_PROVIDER=clinepass", "MINI_MODEL=gpt-x", "MINI_EFFORT=high", "model=gpt-x"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in:\n%s", want, got)
 		}

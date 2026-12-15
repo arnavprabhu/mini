@@ -202,7 +202,7 @@ func TestMenuAndCompletion(t *testing.T) {
 		t.Errorf("slashNames = %v", slashNames)
 	}
 	got := slashArgs("/model")
-	for _, want := range []string{"m1", "m2", "opencode/", "openrouter/"} {
+	for _, want := range []string{"m1", "m2", "opencode/", "clinepass/", "openrouter/"} {
 		if !containsString(got, want) {
 			t.Errorf("/model args %v missing %s", got, want)
 		}
@@ -212,8 +212,10 @@ func TestMenuAndCompletion(t *testing.T) {
 			t.Errorf("%s args = %v, want %v", cmd, a, b)
 		}
 	}
-	if !containsString(slashArgs("/login"), "opencode") || !containsString(slashArgs("/login"), "openrouter") {
-		t.Errorf("/login args = %v", slashArgs("/login"))
+	for _, want := range []string{"opencode", "clinepass", "openrouter"} {
+		if !containsString(slashArgs("/login"), want) {
+			t.Errorf("/login args = %v missing %s", slashArgs("/login"), want)
+		}
 	}
 	if got := slashArgs("/logout"); len(got) != 1 || got[0] != "openrouter" {
 		t.Errorf("/logout args = %v, want [openrouter]", got)

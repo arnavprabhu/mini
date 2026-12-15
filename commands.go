@@ -460,18 +460,14 @@ func cmdLoginCustom(st *cmdState) bool {
 	return true
 }
 
-// cmdMakeCurrent switches to p: its saved or default model, or the model picker.
+// cmdMakeCurrent switches to p: its saved model (or opencode default), else the model picker.
 func cmdMakeCurrent(st *cmdState, p provider) {
-	model := p.model
-	if model == "" {
-		model = modelDefault(p.name)
-	}
-	if model != "" {
+	if p.model != "" || p.name == "opencode" {
 		cmdApplyModel(st, p.name+"/")
 		return
 	}
 	active := *st.cfg
-	active.provider, active.baseURL, active.key, active.model = p.name, p.url, providerKey(p), ""
+	active.provider, active.baseURL, active.key, active.model = p.name, p.url, providerKey(p), modelDefault(p.name)
 	cmdModelPick(st, active)
 }
 
