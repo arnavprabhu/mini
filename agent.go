@@ -172,12 +172,23 @@ func buildSystemPrompt() string {
 	if br := gitBranch(cwd); br != "" {
 		fmt.Fprintf(&b, "Git branch: %s\n", br)
 	}
-	for _, p := range instructionPaths(cwd) {
+	var instPaths []string
+	if sessionTrustChecked && !sessionTrusted {
+		if p := filepath.Join(homeDir(), ".config", "mini", "AGENTS.md"); isFile(p) {
+			instPaths = append(instPaths, p)
+		}
+	} else {
+		instPaths = instructionPaths(cwd)
+	}
+	for _, p := range instPaths {
 		data, err := os.ReadFile(p)
 		if err != nil {
 			continue
 		}
 		fmt.Fprintf(&b, "Instructions from %s:\n%s\n", p, clip(string(data), 20000))
+	}
+	if sec := skillsPromptSection(cwd); sec != "" {
+		b.WriteString(sec)
 	}
 	if codeMode {
 		b.WriteString(codemodeSection())

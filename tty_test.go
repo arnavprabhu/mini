@@ -37,9 +37,9 @@ func TestStatusText(t *testing.T) {
 }
 
 func TestSlashNamesComplete(t *testing.T) {
-	for _, name := range []string{"/model", "/thinking", "/effort", "/login", "/logout", "/settings",
+	for _, name := range []string{"/model", "/thinking", "/effort", "/login", "/logout", "/settings", "/skills",
 		"/new", "/clear", "/resume", "/name", "/session", "/status", "/fork", "/clone", "/compact",
-		"/copy", "/export", "/reload", "/hotkeys", "/code", "/reasoning", "/help", "/quit", "/exit"} {
+		"/copy", "/export", "/reload", "/hotkeys", "/code", "/reasoning", "/show-thinking", "/help", "/quit", "/exit"} {
 		if !slices.Contains(slashNames, name) {
 			t.Errorf("%s is missing from slashNames", name)
 		}

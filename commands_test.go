@@ -86,14 +86,20 @@ func cmdTestState(t *testing.T, c config, h []map[string]any) (*cmdState, chan b
 	oldMode, oldShow, oldStats := codeMode, showReasoning, sessionStats
 	oldSess, oldClock, oldPrompt := sessActive, sessClock, systemPromptCache
 	oldMenu, oldArgs, oldCfg := slashMenu, slashArgs, cmdCfg
+	oldTrustChecked, oldTrusted, oldSkills := sessionTrustChecked, sessionTrusted, activeSkills
 	t.Cleanup(func() {
 		codeMode, showReasoning, sessionStats = oldMode, oldShow, oldStats
 		sessActive, sessClock, systemPromptCache = oldSess, oldClock, oldPrompt
 		slashMenu, slashArgs, cmdCfg = oldMenu, oldArgs, oldCfg
+		sessionTrustChecked, sessionTrusted, activeSkills = oldTrustChecked, oldTrusted, oldSkills
 	})
 	codeMode, showReasoning, sessionStats = false, false, usage{}
 	sessActive, sessClock, systemPromptCache = sessCurrent{}, time.Time{}, ""
 	slashMenu, slashArgs, cmdCfg = nil, nil, nil
+	sessionTrustChecked, sessionTrusted, activeSkills = false, false, nil
+	if wd, err := os.Getwd(); err == nil {
+		_ = trustDir(wd)
+	}
 	keys := make(chan byte, 4096)
 	e := cmdTestCapture(t)
 	return &cmdState{cfg: &c, history: &h, keys: keys}, keys, e

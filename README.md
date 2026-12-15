@@ -194,7 +194,8 @@ last 1000) across sessions. `/hotkeys` prints this key list.
 | `/thinking [level]`, `/effort [level]` | choose or set the thinking level |
 | `/login [provider]` | pick a provider to sign in (OAuth or API key), or add a custom OpenAI-compatible provider |
 | `/logout [provider]` | remove a provider's stored key or OAuth token; external key/auth files are never deleted |
-| `/settings` | change model, thinking level, provider login, codemode and reasoning display |
+| `/settings` | change model, thinking level, provider login, codemode and show thinking |
+| `/skills [name\|list\|trust\|clear]` | pick, activate or manage skills from `.mini/skills` and `.agents/skills` |
 | `/new`, `/clear` | start a new session; the old session file stays on disk |
 | `/resume` | load a saved session from this directory |
 | `/name [name]` | show or set the current session name |
@@ -231,7 +232,13 @@ by a summary the work can continue from.
 
 The system prompt includes `~/.config/mini/AGENTS.md` and, from the git root down
 to the working directory, each directory's `AGENTS.md` (or `CLAUDE.md` when there
-is no `AGENTS.md`).
+is no `AGENTS.md`), along with available Agent Skills (`SKILL.md` or `<name>.md`)
+from `~/.agents/skills`, `~/.mini/skills`, `~/.config/mini/skills`, and—once you
+trust the folder—project `.agents/skills` and `.mini/skills`. When opened
+interactively in a never-seen-before directory, `mini` asks whether you trust the
+folder (saved in `~/.config/mini/trusted.json`, mode `0600`) before loading
+project instructions or project skills. Set `MINI_TRUST=1` to trust non-interactive
+runs automatically.
 
 ## Releases
 

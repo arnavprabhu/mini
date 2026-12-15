@@ -48,6 +48,7 @@ func cmdNew(st *cmdState) {
 	*st.history = nil
 	sessionStats = usage{}
 	st.cfg.session = fmt.Sprintf("%016x", rand.Int63())
+	skillClearActive()
 	resetSystemPrompt()
 	fmt.Fprintln(os.Stderr, "new session")
 }

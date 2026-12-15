@@ -24,6 +24,7 @@ var cmdSpecs = []cmdSpec{
 	{"/login", "sign in to a provider or add a custom one", nil},
 	{"/logout", "remove saved provider credentials", nil},
 	{"/settings", "change settings", nil},
+	{"/skills", "load or manage skills (.mini / .agents)", nil},
 	{"/new", "start a new session", []string{"/clear"}},
 	{"/resume", "resume a saved session", nil},
 	{"/name", "name the current session", nil},
@@ -126,6 +127,8 @@ func cmdExec(st *cmdState, line string) cmdOutcome {
 		cmdLogout(st, rest)
 	case "/settings":
 		cmdSettings(st)
+	case "/skills":
+		cmdSkills(st, rest)
 	case "/new":
 		cmdNew(st)
 	case "/resume":
@@ -829,6 +832,218 @@ func cmdExport(st *cmdState, path string) {
 		return
 	}
 	fmt.Fprintln(os.Stderr, written)
+}
+
+// cmdCheckTrust prompts to trust a never-seen-before folder on interactive startup.
+// Returns false if the user chose to quit.
+func cmdCheckTrust(st *cmdState) bool {
+	cwd, err := os.Getwd()
+	if err != nil || cwd == "" {
+		return true
+	}
+	if isDirTrusted(cwd) {
+		sessionTrustChecked = true
+		sessionTrusted = true
+		return true
+	}
+	root := trustRoot(cwd)
+	fmt.Fprintf(os.Stderr, "Do you trust the files in this folder?\n  %s\n", root)
+	fmt.Fprintln(os.Stderr, dim("mini will load project instructions and skills from .mini and .agents here."))
+	items := []pickItem{
+		{"Yes, trust this folder", "remember and load .mini and .agents skills"},
+		{"No, skip project files", "use global skills only for this session"},
+		{"No, exit", "quit mini"},
+	}
+	idx, ok := pickOne(st.keys, os.Stdout, "trust folder", items, 0, termWidth())
+	if !ok || idx == 1 {
+		sessionTrustChecked = true
+		sessionTrusted = false
+		resetSystemPrompt()
+		return true
+	}
+	if idx == 2 {
+		return false
+	}
+	if err := trustDir(cwd); err != nil {
+		cmdErr(err)
+	}
+	sessionTrustChecked = true
+	sessionTrusted = true
+	resetSystemPrompt()
+	return true
+}
+
+// cmdSkills handles /skills [list|trust|clear|off <name>|<name> [prompt]].
+func cmdSkills(st *cmdState, rest string) {
+	cwd, _ := os.Getwd()
+	home := homeDir()
+	rest = strings.TrimSpace(rest)
+
+	if rest == "clear" {
+		skillClearActive()
+		fmt.Fprintln(os.Stderr, "cleared active skills")
+		return
+	}
+	if rest == "trust" {
+		if err := trustDir(cwd); err != nil {
+			cmdErr(err)
+			return
+		}
+		sessionTrustChecked = true
+		sessionTrusted = true
+		resetSystemPrompt()
+		proj := projectOnlySkills(cwd)
+		fmt.Fprintf(os.Stderr, "trusted %s (%d project skills)\n", trustRoot(cwd), len(proj))
+		return
+	}
+	if rest == "list" {
+		skills := discoverSkills(cwd, isProjectTrusted(cwd))
+		if len(skills) == 0 {
+			fmt.Fprintln(os.Stderr, "no skills found in .mini/skills, .agents/skills, or ~/.config/mini/skills")
+		} else {
+			for _, sk := range skills {
+				tag := sk.source
+				if skillIsActive(sk.name) {
+					tag += " · active"
+				}
+				if sk.description != "" {
+					fmt.Fprintf(os.Stderr, "%s\t%s (%s)\n", sk.name, sk.description, tag)
+				} else {
+					fmt.Fprintf(os.Stderr, "%s\t(%s)\n", sk.name, tag)
+				}
+			}
+		}
+		if !isProjectTrusted(cwd) {
+			if proj := projectOnlySkills(cwd); len(proj) > 0 {
+				fmt.Fprintf(os.Stderr, "note: %d project skills in .mini/.agents skipped (folder not trusted; run /skills trust)\n", len(proj))
+			}
+		}
+		return
+	}
+	if strings.HasPrefix(rest, "off ") {
+		name := strings.TrimSpace(rest[4:])
+		if skillDeactivate(name) {
+			fmt.Fprintf(os.Stderr, "deactivated skill: %s\n", name)
+		} else {
+			fmt.Fprintf(os.Stderr, "skill %s is not active\n", name)
+		}
+		return
+	}
+	if rest != "" {
+		name, prompt := rest, ""
+		if i := strings.IndexAny(rest, " \t\n"); i >= 0 {
+			name, prompt = rest[:i], strings.TrimSpace(rest[i:])
+		}
+		skills := discoverSkills(cwd, isProjectTrusted(cwd))
+		var found *skill
+		for i := range skills {
+			if skills[i].name == name {
+				found = &skills[i]
+				break
+			}
+		}
+		if found == nil && !isProjectTrusted(cwd) {
+			for _, sk := range projectOnlySkills(cwd) {
+				if sk.name == name {
+					if !cmdCheckTrust(st) {
+						st.quit = true
+						return
+					}
+					if isProjectTrusted(cwd) {
+						s := sk
+						found = &s
+					}
+					break
+				}
+			}
+		}
+		if found == nil {
+			cmdErr(fmt.Errorf("unknown skill %q (run /skills to list available skills)", name))
+			return
+		}
+		skillActivate(*found)
+		fmt.Fprintf(os.Stderr, "activated skill: %s (%s)\n", found.name, shortPath(found.path, cwd, home))
+		if prompt != "" {
+			if err := cfgKeyError(*st.cfg); err != nil {
+				cmdErr(err)
+				return
+			}
+			*st.history = append(*st.history, map[string]any{"role": "user", "content": prompt})
+			var rerr error
+			cancelled, typed := underKeys(st.keys, func(ctx context.Context) {
+				rerr = run(ctx, st.history, *st.cfg)
+			})
+			st.initial += typed
+			needNL()
+			if cancelled {
+				fmt.Fprintln(os.Stderr, "interrupted")
+			} else if rerr != nil {
+				cmdErr(rerr)
+			}
+			saveSession(*st.history)
+		}
+		return
+	}
+
+	// Interactive picker loop (re-opens immediately if user chooses to trust the folder).
+	for {
+		trusted := isProjectTrusted(cwd)
+		skills := discoverSkills(cwd, trusted)
+		var untrustedProj []skill
+		if !trusted {
+			untrustedProj = projectOnlySkills(cwd)
+		}
+		if len(skills) == 0 && len(untrustedProj) == 0 {
+			fmt.Fprintln(os.Stderr, "no skills found in .mini/skills, .agents/skills, or ~/.config/mini/skills")
+			return
+		}
+		var items []pickItem
+		hasTrustRow := len(untrustedProj) > 0
+		if hasTrustRow {
+			items = append(items, pickItem{
+				"trust this folder",
+				fmt.Sprintf("load %d project skills from .mini / .agents", len(untrustedProj)),
+			})
+		}
+		for _, sk := range skills {
+			var parts []string
+			if sk.description != "" {
+				parts = append(parts, sk.description)
+			}
+			parts = append(parts, sk.source)
+			if skillIsActive(sk.name) {
+				parts = append(parts, "active")
+			}
+			items = append(items, pickItem{sk.name, strings.Join(parts, " · ")})
+		}
+		idx, ok := pickOne(st.keys, os.Stdout, "skills", items, 0, termWidth())
+		if !ok {
+			return
+		}
+		if hasTrustRow && idx == 0 {
+			if err := trustDir(cwd); err != nil {
+				cmdErr(err)
+				return
+			}
+			sessionTrustChecked = true
+			sessionTrusted = true
+			resetSystemPrompt()
+			fmt.Fprintf(os.Stderr, "trusted %s\n", trustRoot(cwd))
+			continue
+		}
+		if hasTrustRow {
+			idx--
+		}
+		sk := skills[idx]
+		if skillIsActive(sk.name) {
+			skillDeactivate(sk.name)
+			fmt.Fprintf(os.Stderr, "deactivated skill: %s\n", sk.name)
+		} else {
+			skillActivate(sk)
+			fmt.Fprintf(os.Stderr, "activated skill: %s (%s)\n", sk.name, shortPath(sk.path, cwd, home))
+		}
+		return
+	}
 }
 
 // cmdReload re-reads the config file, keeping the session id, and prints the model line.

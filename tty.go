@@ -208,6 +208,17 @@ func cmdSlashArgs(command string) []string {
 		return modelLevels(*cmdCfg)
 	case "/reasoning", "/show-thinking":
 		return []string{"on", "off"}
+	case "/skills":
+		cwd, _ := os.Getwd()
+		var out []string
+		for _, sk := range discoverSkills(cwd, isProjectTrusted(cwd)) {
+			out = append(out, sk.name)
+		}
+		out = append(out, "list", "clear")
+		if !isProjectTrusted(cwd) {
+			out = append(out, "trust")
+		}
+		return out
 	case "/login":
 		out := []string{}
 		for _, p := range providers() {
@@ -338,6 +349,9 @@ func interactive(cfg config, history []map[string]any, resume bool) {
 func interactiveLoop(cfg *config, history []map[string]any, resume bool, keys <-chan byte) {
 	cmdSync(cfg)
 	st := &cmdState{cfg: cfg, history: &history, keys: keys}
+	if !cmdCheckTrust(st) {
+		return
+	}
 	if cfgKeyError(*cfg) == nil {
 		preload := *cfg
 		go func() { _, _ = listModels(context.Background(), preload) }()
