@@ -35,6 +35,9 @@ func applyProviderHeaders(r *http.Request, cfg config, key string) {
 		if cfg.session != "" {
 			r.Header.Set("x-opencode-session", cfg.session)
 		}
+	case "openrouter":
+		r.Header.Set("X-Title", "mini")
+		r.Header.Set("HTTP-Referer", "https://github.com/arnavprabhu/mini")
 	default:
 		r.Header.Set("X-Title", "mini")
 	}

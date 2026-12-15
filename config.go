@@ -183,7 +183,8 @@ func cfgKeyFile() string {
 
 // Built-in provider base URLs.
 const (
-	opencodeURL = "https://opencode.ai/inference/go/openai/v1"
+	opencodeURL   = "https://opencode.ai/inference/go/openai/v1"
+	openrouterURL = "https://openrouter.ai/api/v1"
 )
 
 // provider is one built-in or configured LLM provider.
@@ -197,7 +198,7 @@ type provider struct {
 var provBuiltins = []provider{
 	{name: "opencode", label: "OpenCode Go", url: opencodeURL, extraKeyEnv: "OPENCODE_API_KEY", needsKey: true, builtin: true},
 	{name: "openai", url: "https://api.openai.com/v1", keyEnv: "OPENAI_API_KEY", needsKey: true, builtin: true},
-	{name: "openrouter", url: "https://openrouter.ai/api/v1", keyEnv: "OPENROUTER_API_KEY", needsKey: true, builtin: true},
+	{name: "openrouter", label: "OpenRouter", url: openrouterURL, keyEnv: "OPENROUTER_API_KEY", needsKey: true, builtin: true},
 	{name: "deepseek", url: "https://api.deepseek.com/v1", keyEnv: "DEEPSEEK_API_KEY", needsKey: true, builtin: true},
 	{name: "groq", url: "https://api.groq.com/openai/v1", keyEnv: "GROQ_API_KEY", needsKey: true, builtin: true},
 	{name: "gemini", url: "https://generativelanguage.googleapis.com/v1beta/openai", keyEnv: "GEMINI_API_KEY", needsKey: true, builtin: true},
