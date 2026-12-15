@@ -19,7 +19,7 @@ func cfgTestSetup(t *testing.T) string {
 	t.Cleanup(func() { settings = nil })
 	for _, name := range []string{
 		"MINI_PROVIDER", "MINI_BASE_URL", "MINI_MODEL", "MINI_EFFORT", "MINI_API_KEY",
-		"OPENAI_API_KEY", "OPENROUTER_API_KEY", "DEEPSEEK_API_KEY", "GROQ_API_KEY", "GEMINI_API_KEY",
+		"OPENCODE_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "DEEPSEEK_API_KEY", "GROQ_API_KEY", "GEMINI_API_KEY",
 	} {
 		t.Setenv(name, "")
 	}
@@ -479,10 +479,15 @@ key=section-key
 		t.Errorf("environment step: got %q", got)
 	}
 	t.Setenv("MINI_API_KEY", "")
+	t.Setenv("OPENCODE_API_KEY", "oc-env-key")
 	if err := removeProviderKey("opencode"); err != nil {
 		t.Fatal(err)
 	}
 	oc, _ = findProvider("opencode")
+	if got := providerKey(oc); got != "oc-env-key" {
+		t.Errorf("OPENCODE_API_KEY step: got %q", got)
+	}
+	t.Setenv("OPENCODE_API_KEY", "")
 	if got := providerKey(oc); got != "top-key" {
 		t.Errorf("top config step: got %q", got)
 	}

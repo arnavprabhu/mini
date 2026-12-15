@@ -90,7 +90,7 @@ key into the config file and `/logout` removes the stored key.
 
 | provider | base URL | key |
 |---|---|---|
-| `opencode` | `https://opencode.ai/inference/go/openai/v1` | `MINI_API_KEY`, `[opencode] key`, or `~/.config/mini/key` |
+| `opencode` | `https://opencode.ai/inference/go/openai/v1` | `MINI_API_KEY`, `[opencode] key`, `OPENCODE_API_KEY`, or `~/.config/mini/key` |
 | `openai` | `https://api.openai.com/v1` | `[openai] key` or `OPENAI_API_KEY` |
 | `openrouter` | `https://openrouter.ai/api/v1` | `[openrouter] key` or `OPENROUTER_API_KEY` |
 | `deepseek` | `https://api.deepseek.com/v1` | `[deepseek] key` or `DEEPSEEK_API_KEY` |
@@ -101,8 +101,8 @@ key into the config file and `/logout` removes the stored key.
 | `llamacpp` | `http://localhost:8080/v1` | none needed |
 | custom `[name]` | its `url` | its `key` (optional) |
 
-For `opencode` the key comes from `MINI_API_KEY`, then `[opencode] key`, then a
-top-level `MINI_API_KEY`, then `~/.config/mini/key`. Other providers use their
+For `opencode` (OpenCode Go) the key comes from `MINI_API_KEY`, then `[opencode] key`,
+then `OPENCODE_API_KEY`, then a top-level `MINI_API_KEY`, then `~/.config/mini/key`. Other providers use their
 section `key` or their own environment variable above. `MINI_API_KEY` is only
 ever used for `opencode` and for a server configured with `MINI_BASE_URL`.
 

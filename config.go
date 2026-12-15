@@ -181,16 +181,21 @@ func cfgKeyFile() string {
 	return strings.TrimSpace(string(b))
 }
 
+// Built-in provider base URLs.
+const (
+	opencodeURL = "https://opencode.ai/inference/go/openai/v1"
+)
+
 // provider is one built-in or configured LLM provider.
 type provider struct {
-	name, url, key, model string // key and model as stored in the config file
-	keyEnv                string // environment variable to try, "" when none
-	needsKey, builtin     bool
+	name, label, url, key, model string // key and model as stored in the config file
+	keyEnv, extraKeyEnv          string // environment variables to try, "" when none
+	needsKey, builtin            bool
 }
 
 // provBuiltins lists the built-in providers in their display order.
 var provBuiltins = []provider{
-	{name: "opencode", url: "https://opencode.ai/inference/go/openai/v1", needsKey: true, builtin: true},
+	{name: "opencode", label: "OpenCode Go", url: opencodeURL, extraKeyEnv: "OPENCODE_API_KEY", needsKey: true, builtin: true},
 	{name: "openai", url: "https://api.openai.com/v1", keyEnv: "OPENAI_API_KEY", needsKey: true, builtin: true},
 	{name: "openrouter", url: "https://openrouter.ai/api/v1", keyEnv: "OPENROUTER_API_KEY", needsKey: true, builtin: true},
 	{name: "deepseek", url: "https://api.deepseek.com/v1", keyEnv: "DEEPSEEK_API_KEY", needsKey: true, builtin: true},
@@ -273,6 +278,11 @@ func providerKey(p provider) string {
 		if p.key != "" {
 			return p.key
 		}
+		if p.extraKeyEnv != "" {
+			if v := os.Getenv(p.extraKeyEnv); v != "" {
+				return v
+			}
+		}
 		if v := cfgReadFile().settings["MINI_API_KEY"]; v != "" {
 			return v
 		}
@@ -283,6 +293,11 @@ func providerKey(p provider) string {
 	}
 	if p.keyEnv != "" {
 		if v := os.Getenv(p.keyEnv); v != "" {
+			return v
+		}
+	}
+	if p.extraKeyEnv != "" {
+		if v := os.Getenv(p.extraKeyEnv); v != "" {
 			return v
 		}
 	}

@@ -23,6 +23,23 @@ type usage struct {
 	cost                             float64
 }
 
+// applyProviderHeaders sets authorization and provider-specific headers on r.
+func applyProviderHeaders(r *http.Request, cfg config, key string) {
+	if key != "" {
+		r.Header.Set("Authorization", "Bearer "+key)
+	}
+	r.Header.Set("User-Agent", "mini/"+version)
+	switch cfg.provider {
+	case "opencode":
+		r.Header.Set("X-Title", "mini")
+		if cfg.session != "" {
+			r.Header.Set("x-opencode-session", cfg.session)
+		}
+	default:
+		r.Header.Set("X-Title", "mini")
+	}
+}
+
 // parseStream consumes server-sent events, calling onText/onReason as they arrive.
 // It returns the answer text, the reasoning text and the name of the delta field
 // the reasoning arrived in ("reasoning" or "reasoning_content").
@@ -158,10 +175,7 @@ func listModels(ctx context.Context, cfg config) ([]modelInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	if cfg.key != "" {
-		req.Header.Set("Authorization", "Bearer "+cfg.key)
-	}
-	req.Header.Set("User-Agent", "mini/"+version)
+		applyProviderHeaders(req, cfg, cfg.key)
 	resp, err := apiClient.Do(req)
 	if err != nil {
 		return nil, err
@@ -321,13 +335,8 @@ func postStream(ctx context.Context, cfg config, b []byte, onText, onReason func
 		if err != nil {
 			return "", "", "", nil, usage{}, err
 		}
-		if cfg.key != "" {
-			r.Header.Set("Authorization", "Bearer "+cfg.key)
-		}
+		applyProviderHeaders(r, cfg, cfg.key)
 		r.Header.Set("Content-Type", "application/json")
-		r.Header.Set("User-Agent", "mini/"+version)
-		r.Header.Set("X-Title", "mini")
-		r.Header.Set("x-opencode-session", cfg.session)
 		resp, err := apiClient.Do(r)
 		if err != nil {
 			lastErr = err // network error before any chunk: retry

@@ -294,6 +294,9 @@ func cmdModelPick(st *cmdState, active config) bool {
 			}
 			others = append(others, p)
 			note := "switch provider"
+			if p.label != "" {
+				note = p.label
+			}
 			if p.needsKey && providerKey(p) == "" {
 				note += " · no key"
 			}
@@ -351,13 +354,17 @@ func cmdLogin(st *cmdState, arg string) {
 		if p.name == st.cfg.provider {
 			current = i
 		}
+		head := p.url
+		if p.label != "" {
+			head = p.label
+		}
 		status := "no key needed"
 		if providerKey(p) != "" {
 			status = "key set"
 		} else if p.needsKey {
 			status = "no key"
 		}
-		items = append(items, pickItem{p.name, p.url + " · " + status})
+		items = append(items, pickItem{p.name, head + " · " + status})
 	}
 	items = append(items, pickItem{"add a custom provider", "name, base URL and optional key"})
 	idx, ok := pickOne(st.keys, os.Stdout, "provider login", items, current, termWidth())
@@ -484,7 +491,11 @@ func cmdLogout(st *cmdState, arg string) {
 		if p.name == st.cfg.provider {
 			current = len(items)
 		}
-		items = append(items, pickItem{p.name, p.url})
+		note := p.url
+		if p.label != "" {
+			note = p.label
+		}
+		items = append(items, pickItem{p.name, note})
 		names = append(names, p.name)
 	}
 	if len(items) == 0 {
