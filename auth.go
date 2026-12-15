@@ -31,6 +31,13 @@ var (
 	codexRedirectURI  = "http://localhost:1455/auth/callback"
 	codexOriginator   = "codex_cli_rs"
 
+	grokClientID        = "b1a00492-073a-47ea-816f-4c329264a828"
+	grokDeviceAuthURL   = "https://auth.x.ai/oauth2/device/code"
+	grokTokenURL        = "https://auth.x.ai/oauth2/token"
+	grokScope           = "openid profile email offline_access grok-cli:access api:access"
+	grokClientVersion   = "1.0.44"
+	grokDefaultInterval = 5 * time.Second
+
 	openBrowserFn = openBrowser
 	oauthClock    = time.Now
 )
@@ -133,6 +140,8 @@ func oauthExternalPath(provName string) string {
 			return filepath.Join(dir, "auth.json")
 		}
 		return filepath.Join(homeDir(), ".codex", "auth.json")
+	case "supergrok":
+		return filepath.Join(homeDir(), ".grok", "auth.json")
 	}
 	return ""
 }
@@ -159,7 +168,7 @@ func parseUnixExpiry(raw json.RawMessage) int64 {
 	return 0
 }
 
-// oauthExternalToken reads credentials from an external CLI auth file (~/.codex/auth.json).
+// oauthExternalToken reads credentials from an external CLI auth file (~/.codex/auth.json or ~/.grok/auth.json).
 func oauthExternalToken(provName string) (oauthToken, string, bool) {
 	path := oauthExternalPath(provName)
 	if path == "" {
@@ -360,6 +369,8 @@ func oauthRefreshToken(ctx context.Context, provName string, cur oauthToken) (oa
 	switch provName {
 	case "codex":
 		endpoint, clientID = codexTokenURL, codexClientID
+	case "supergrok":
+		endpoint, clientID = grokTokenURL, grokClientID
 	default:
 		return oauthToken{}, fmt.Errorf("provider %s does not support OAuth refresh", provName)
 	}
@@ -592,6 +603,113 @@ func codexOAuthLogin(ctx context.Context, out io.Writer, promptFn func(string) (
 		return codexExchangeCode(ctx, code, verifier)
 	}
 	return codexOAuthWait(ctx, ln, out, verifier, state, authURL)
+}
+
+// grokDeviceLogin runs xAI's RFC 8628 device authorization flow for SuperGrok.
+func grokDeviceLogin(ctx context.Context, out io.Writer) (oauthToken, error) {
+	form := url.Values{
+		"client_id": {grokClientID},
+		"scope":     {grokScope},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, grokDeviceAuthURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return oauthToken{}, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "mini/"+version)
+	resp, err := apiClient.Do(req)
+	if err != nil {
+		return oauthToken{}, err
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+	resp.Body.Close()
+	if err != nil {
+		return oauthToken{}, err
+	}
+	if resp.StatusCode != 200 {
+		return oauthToken{}, fmt.Errorf("SuperGrok device auth failed (HTTP %d): %s", resp.StatusCode, clip(strings.TrimSpace(string(body)), 200))
+	}
+	var dc struct {
+		DeviceCode              string `json:"device_code"`
+		UserCode                string `json:"user_code"`
+		VerificationURI         string `json:"verification_uri"`
+		VerificationURIComplete string `json:"verification_uri_complete"`
+		ExpiresIn               int    `json:"expires_in"`
+		Interval                int    `json:"interval"`
+	}
+	if err := json.Unmarshal(body, &dc); err != nil {
+		return oauthToken{}, err
+	}
+	if dc.DeviceCode == "" || dc.UserCode == "" {
+		return oauthToken{}, errors.New("SuperGrok device auth returned an incomplete response")
+	}
+	openURL := dc.VerificationURIComplete
+	if openURL == "" {
+		openURL = dc.VerificationURI
+	}
+	fmt.Fprintf(out, "Sign in to SuperGrok:\n  open: %s\n  code: %s\n", dc.VerificationURI, dc.UserCode)
+	if openURL != "" {
+		_ = openBrowserFn(openURL)
+	}
+
+	interval := time.Duration(dc.Interval) * time.Second
+	if interval <= 0 {
+		interval = grokDefaultInterval
+	}
+	deadline := time.Time{}
+	if dc.ExpiresIn > 0 {
+		deadline = oauthClock().Add(time.Duration(dc.ExpiresIn) * time.Second)
+	}
+	for {
+		if !deadline.IsZero() && oauthClock().After(deadline) {
+			return oauthToken{}, errors.New("SuperGrok sign-in timed out")
+		}
+		select {
+		case <-ctx.Done():
+			return oauthToken{}, ctx.Err()
+		case <-time.After(interval):
+		}
+		pollForm := url.Values{
+			"grant_type":  {"urn:ietf:params:oauth:grant-type:device_code"},
+			"client_id":   {grokClientID},
+			"device_code": {dc.DeviceCode},
+		}
+		tr, status, err := oauthPostToken(ctx, grokTokenURL, pollForm)
+		if err != nil {
+			return oauthToken{}, err
+		}
+		if status == 200 && tr.AccessToken != "" {
+			tok := oauthToken{
+				AccessToken:  tr.AccessToken,
+				RefreshToken: tr.RefreshToken,
+				IDToken:      tr.IDToken,
+			}
+			if tr.ExpiresIn > 0 {
+				tok.ExpiresAt = oauthClock().Unix() + tr.ExpiresIn
+			} else {
+				tok.ExpiresAt = jwtExpiry(tok.AccessToken)
+			}
+			return tok, nil
+		}
+		switch tr.Error {
+		case "authorization_pending":
+			continue
+		case "slow_down":
+			interval += 5 * time.Second
+			continue
+		case "expired_token":
+			return oauthToken{}, errors.New("SuperGrok sign-in code expired")
+		case "access_denied":
+			return oauthToken{}, errors.New("SuperGrok sign-in was denied")
+		default:
+			msg := tr.Error
+			if tr.ErrorDesc != "" {
+				msg += ": " + tr.ErrorDesc
+			}
+			return oauthToken{}, fmt.Errorf("SuperGrok sign-in failed: %s", msg)
+		}
+	}
 }
 
 // openBrowser opens rawURL in the user's default browser without blocking.

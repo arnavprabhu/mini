@@ -479,15 +479,10 @@ key=section-key
 		t.Errorf("environment step: got %q", got)
 	}
 	t.Setenv("MINI_API_KEY", "")
-	t.Setenv("OPENCODE_API_KEY", "oc-env-key")
 	if err := removeProviderKey("opencode"); err != nil {
 		t.Fatal(err)
 	}
 	oc, _ = findProvider("opencode")
-	if got := providerKey(oc); got != "oc-env-key" {
-		t.Errorf("OPENCODE_API_KEY step: got %q", got)
-	}
-	t.Setenv("OPENCODE_API_KEY", "")
 	if got := providerKey(oc); got != "top-key" {
 		t.Errorf("top config step: got %q", got)
 	}

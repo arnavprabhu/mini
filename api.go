@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -47,6 +48,14 @@ func applyProviderHeaders(r *http.Request, cfg config, key, accountID string) {
 		if cfg.session != "" {
 			r.Header.Set("session_id", cfg.session)
 		}
+	case "supergrok":
+		ver := grokClientVersion
+		if v := os.Getenv("MINI_GROK_VERSION"); v != "" {
+			ver = v
+		}
+		r.Header.Set("x-grok-client-identifier", "grok-shell")
+		r.Header.Set("x-grok-client-version", ver)
+		r.Header.Set("User-Agent", "xai-grok-cli")
 	case "openrouter":
 		r.Header.Set("X-Title", "mini")
 		r.Header.Set("HTTP-Referer", "https://github.com/arnavprabhu/mini")
@@ -55,7 +64,7 @@ func applyProviderHeaders(r *http.Request, cfg config, key, accountID string) {
 	}
 }
 
-// parseStream consumes server-sent events, calling onText/onReason as they arrive.
+// parseStream consumes OpenAI Chat Completions server-sent events, calling onText/onReason as they arrive.
 // It returns the answer text, the reasoning text and the name of the delta field
 // the reasoning arrived in ("reasoning" or "reasoning_content").
 func parseStream(r io.Reader, onText, onReason func(string)) (text, reason, reasonField string, calls []call, u usage, err error) {
@@ -372,6 +381,13 @@ var codexDefaultModels = []modelInfo{
 	{id: "gpt-5.3-codex", name: "GPT-5.3 Codex", levels: []string{"low", "medium", "high", "xhigh"}},
 }
 
+var supergrokDefaultModels = []modelInfo{
+	{id: "grok-4.7", name: "Grok 4.7"},
+	{id: "grok-4.6", name: "Grok 4.6"},
+	{id: "grok-4.5", name: "Grok 4.5"},
+	{id: "grok-4.3", name: "Grok 4.3"},
+}
+
 // modelListPayload decodes OpenAI /models (including OpenCode's extra fields) and Codex /models.
 type modelListPayload struct {
 	Data []struct {
@@ -422,6 +438,8 @@ func fallbackModels(cfg config) []modelInfo {
 		return append([]modelInfo{}, clinepassDefaultModels...)
 	case cfg.provider == "codex" && cfg.baseURL == codexURL:
 		return append([]modelInfo{}, codexDefaultModels...)
+	case cfg.provider == "supergrok" && cfg.baseURL == supergrokURL:
+		return append([]modelInfo{}, supergrokDefaultModels...)
 	}
 	return nil
 }
@@ -569,7 +587,7 @@ func modelLevels(cfg config) []string {
 	return out
 }
 
-// toolSchemas describes the tools offered to the model in this request.
+// toolSchemas describes the tools offered to the model in an OpenAI Chat Completions request.
 func toolSchemas() []map[string]any {
 	var schemas []map[string]any
 	for _, t := range offered() {
@@ -628,8 +646,8 @@ func messagesFor(history []map[string]any) []map[string]any {
 	return append([]map[string]any{{"role": "system", "content": systemPrompt()}}, history...)
 }
 
-// chatBody builds the body of one chat request; no schemas means no tools, and
-// toolChoice is sent only when it is not empty.
+// chatBody builds the body of one OpenAI Chat Completions request; no schemas means no tools,
+// and toolChoice is sent only when it is not empty.
 func chatBody(cfg config, msgs []map[string]any, schemas []map[string]any, toolChoice string) map[string]any {
 	body := map[string]any{
 		"model":    cfg.model,

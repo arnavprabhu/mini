@@ -432,7 +432,7 @@ func cmdLoginProvider(st *cmdState, p provider) bool {
 	return true
 }
 
-// cmdLoginOAuth signs in to an OAuth subscription provider.
+// cmdLoginOAuth signs in to an OAuth subscription provider (Codex Subscription or SuperGrok).
 func cmdLoginOAuth(st *cmdState, p provider) bool {
 	if extTok, extPath, ok := oauthExternalToken(p.name); ok && !oauthHasSavedToken(p.name) {
 		items := []pickItem{
@@ -490,6 +490,19 @@ func cmdLoginOAuth(st *cmdState, p provider) bool {
 				tok, err = codexExchangeCode(context.Background(), code, verifier)
 				uiWait("")
 			}
+		}
+	case "supergrok":
+		cancelled, typed := underKeys(st.keys, func(ctx context.Context) {
+			uiWait("waiting for SuperGrok sign-in")
+			defer uiWait("")
+			tok, err = grokDeviceLogin(ctx, os.Stderr)
+		})
+		if typed != "" {
+			st.initial += typed
+		}
+		if cancelled {
+			fmt.Fprintln(os.Stderr, "interrupted")
+			return false
 		}
 	default:
 		cmdErr(fmt.Errorf("provider %s does not support OAuth sign-in", p.name))

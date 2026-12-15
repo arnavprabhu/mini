@@ -94,16 +94,18 @@ saves an API key into the config file; `/logout` removes the stored credentials.
 | `opencode` | OpenCode Go | `https://opencode.ai/inference/go/openai/v1` | `MINI_API_KEY`, `[opencode] key`, `OPENCODE_API_KEY`, or `~/.config/mini/key` |
 | `clinepass` | ClinePass | `https://api.cline.bot/api/v1` | `[clinepass] key`, `CLINE_API_KEY`, or `CLINEPASS_API_KEY` |
 | `codex` | Codex Subscription | `https://chatgpt.com/backend-api/codex` | ChatGPT OAuth (`/login codex`) or `~/.codex/auth.json` |
+| `supergrok` | SuperGrok | `https://cli-chat-proxy.grok.com/v1` | xAI OAuth device flow (`/login supergrok`) or `~/.grok/auth.json` |
 | `openrouter` | OpenRouter | `https://openrouter.ai/api/v1` | `[openrouter] key` or `OPENROUTER_API_KEY` |
 | custom `[name]` | Custom Provider | your Base URL (OpenAI format only) | its `key` (optional) |
 
 For `opencode` the key comes from `MINI_API_KEY`, then `[opencode] key`, then
 `OPENCODE_API_KEY`, then a top-level `MINI_API_KEY`, then `~/.config/mini/key`.
 API-key providers (`clinepass`, `openrouter`) use their section `key` or their
-own environment variable above. Subscription providers (`codex`) use OAuth
-tokens stored in `~/.config/mini/auth.json` (mode `0600`) with automatic token
-refresh, and can also reuse existing `~/.codex/auth.json` logins. `MINI_API_KEY`
-is only ever used for `opencode` and for a server configured with `MINI_BASE_URL`.
+own environment variable above. Subscription providers (`codex`, `supergrok`)
+use OAuth tokens stored in `~/.config/mini/auth.json` (mode `0600`) with
+automatic token refresh, and can also reuse existing `~/.codex/auth.json` or
+`~/.grok/auth.json` logins. `MINI_API_KEY` is only ever used for `opencode` and
+for a server configured with `MINI_BASE_URL`.
 
 | variable | default | meaning |
 |---|---|---|

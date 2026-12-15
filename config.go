@@ -186,6 +186,7 @@ const (
 	opencodeURL   = "https://opencode.ai/inference/go/openai/v1"
 	clinepassURL  = "https://api.cline.bot/api/v1"
 	codexURL      = "https://chatgpt.com/backend-api/codex"
+	supergrokURL  = "https://cli-chat-proxy.grok.com/v1"
 	openrouterURL = "https://openrouter.ai/api/v1"
 )
 
@@ -202,6 +203,7 @@ var provBuiltins = []provider{
 	{name: "opencode", label: "OpenCode Go", url: opencodeURL, extraKeyEnv: "OPENCODE_API_KEY", needsKey: true, builtin: true},
 	{name: "clinepass", label: "ClinePass", url: clinepassURL, keyEnv: "CLINE_API_KEY", extraKeyEnv: "CLINEPASS_API_KEY", needsKey: true, builtin: true},
 	{name: "codex", label: "Codex Subscription", url: codexURL, wire: "responses", oauth: true, needsKey: true, builtin: true},
+	{name: "supergrok", label: "SuperGrok", url: supergrokURL, oauth: true, needsKey: true, builtin: true},
 	{name: "openrouter", label: "OpenRouter", url: openrouterURL, keyEnv: "OPENROUTER_API_KEY", needsKey: true, builtin: true},
 }
 
@@ -592,6 +594,8 @@ func modelDefault(provName string) string {
 		return "cline-pass/deepseek-v4.1-flash"
 	case "codex":
 		return "gpt-6.3-astra"
+	case "supergrok":
+		return "grok-4.7"
 	}
 	return ""
 }
