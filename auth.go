@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -39,9 +40,35 @@ var (
 	grokClientVersion   = "1.0.106"
 	grokDefaultInterval = 5 * time.Second
 
+	clineRefreshURL = "https://api.cline.bot/api/v1/auth/refresh"
+
 	openBrowserFn = openBrowser
 	oauthClock    = time.Now
 )
+
+// clineWorkOSPrefix is the bearer-token prefix Cline CLI uses for WorkOS OAuth tokens.
+const clineWorkOSPrefix = "workos:"
+
+// withClineWorkOSPrefix ensures a Cline OAuth access token carries the workos: prefix.
+func withClineWorkOSPrefix(tok string) string {
+	if tok == "" || strings.HasPrefix(tok, clineWorkOSPrefix) {
+		return tok
+	}
+	return clineWorkOSPrefix + tok
+}
+
+// clineOAuthKey reports whether key is a Cline OAuth token rather than a plain API key.
+func clineOAuthKey(key string) bool {
+	return strings.HasPrefix(key, clineWorkOSPrefix)
+}
+
+// providerUsesOAuthKey reports whether cfg's provider/key uses an OAuth token that can be refreshed.
+func providerUsesOAuthKey(p provider, cfg config) bool {
+	if p.oauth {
+		return true
+	}
+	return p.name == "clinepass" && (cfg.key == "" || clineOAuthKey(cfg.key))
+}
 
 // oauthToken holds the OAuth credentials for one subscription provider.
 type oauthToken struct {
@@ -143,8 +170,62 @@ func oauthExternalPath(provName string) string {
 		return filepath.Join(homeDir(), ".codex", "auth.json")
 	case "supergrok":
 		return filepath.Join(homeDir(), ".grok", "auth.json")
+	case "clinepass":
+		return filepath.Join(homeDir(), ".cline", "data", "settings", "providers.json")
 	}
 	return ""
+}
+
+// parseClineProvidersToken extracts the newest valid Cline OAuth auth entry from
+// ~/.cline/data/settings/providers.json (providers["cline-pass"] or providers["cline"]).
+func parseClineProvidersToken(b []byte) (oauthToken, bool) {
+	var file struct {
+		Providers map[string]json.RawMessage `json:"providers"`
+	}
+	if json.Unmarshal(b, &file) != nil || len(file.Providers) == 0 {
+		return oauthToken{}, false
+	}
+	var best oauthToken
+	var bestExp int64
+	found := false
+	for _, name := range []string{"cline-pass", "cline"} {
+		raw, ok := file.Providers[name]
+		if !ok {
+			continue
+		}
+		var entry struct {
+			Settings struct {
+				Auth json.RawMessage `json:"auth"`
+			} `json:"settings"`
+		}
+		if json.Unmarshal(raw, &entry) != nil || len(entry.Settings.Auth) == 0 {
+			continue
+		}
+		var auth struct {
+			AccessToken  string          `json:"accessToken"`
+			RefreshToken string          `json:"refreshToken"`
+			AccountID    string          `json:"accountId"`
+			ExpiresAt    json.RawMessage `json:"expiresAt"`
+		}
+		if json.Unmarshal(entry.Settings.Auth, &auth) != nil || auth.AccessToken == "" {
+			continue
+		}
+		exp := parseUnixExpiry(auth.ExpiresAt)
+		if exp == 0 {
+			exp = jwtExpiry(auth.AccessToken)
+		}
+		if !found || exp > bestExp {
+			best = oauthToken{
+				AccessToken:  withClineWorkOSPrefix(auth.AccessToken),
+				RefreshToken: auth.RefreshToken,
+				AccountID:    auth.AccountID,
+				ExpiresAt:    exp,
+			}
+			bestExp = exp
+			found = true
+		}
+	}
+	return best, found
 }
 
 // parseUnixExpiry parses a unix timestamp (seconds or milliseconds) or RFC3339 string.
@@ -178,6 +259,19 @@ func oauthExternalToken(provName string) (oauthToken, string, bool) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return oauthToken{}, path, false
+	}
+	if provName == "clinepass" {
+		tok, ok := parseClineProvidersToken(b)
+		if !ok {
+			return oauthToken{}, path, false
+		}
+		if tok.AccountID == "" {
+			tok.AccountID = jwtAccountID(tok.AccessToken)
+		}
+		if tok.ExpiresAt == 0 {
+			tok.ExpiresAt = jwtExpiry(strings.TrimPrefix(tok.AccessToken, clineWorkOSPrefix))
+		}
+		return tok, path, true
 	}
 	var payload struct {
 		AccessToken  string          `json:"access_token"`
@@ -269,11 +363,29 @@ func oauthExternalToken(provName string) (oauthToken, string, bool) {
 }
 
 // oauthGetToken returns the OAuth token for provName from mini's store or an external CLI store.
+// For clinepass (which only saves refreshed tokens from external CLI auth), a fresher external
+// login in ~/.cline/data/settings/providers.json takes precedence over an older saved token.
 func oauthGetToken(provName string) (oauthToken, bool) {
 	oauthMu.Lock()
 	tok, ok := oauthReadAll()[provName]
 	oauthMu.Unlock()
 	if ok && tok.AccessToken != "" {
+		if provName == "clinepass" {
+			tok.AccessToken = withClineWorkOSPrefix(tok.AccessToken)
+			if ext, _, extOK := oauthExternalToken(provName); extOK && ext.AccessToken != "" {
+				tokExp := tok.ExpiresAt
+				if tokExp == 0 {
+					tokExp = jwtExpiry(tok.AccessToken)
+				}
+				extExp := ext.ExpiresAt
+				if extExp == 0 {
+					extExp = jwtExpiry(ext.AccessToken)
+				}
+				if tokExp > 0 && extExp > tokExp {
+					return ext, true
+				}
+			}
+		}
 		return tok, true
 	}
 	ext, _, ok := oauthExternalToken(provName)
@@ -339,7 +451,11 @@ func oauthCanRefresh(provName string) bool {
 // oauthEnsureToken returns a valid access token and account ID for cfg, refreshing if needed.
 func oauthEnsureToken(ctx context.Context, cfg config, forceRefresh bool) (string, string, error) {
 	p, ok := provBuiltin(cfg.provider)
-	if !ok || !p.oauth {
+	if !ok || (!p.oauth && p.name != "clinepass") {
+		return cfg.key, "", nil
+	}
+	if p.name == "clinepass" && cfg.key != "" && !clineOAuthKey(cfg.key) {
+		// Plain ClinePass API keys are sent as-is and never refreshed or prefixed.
 		return cfg.key, "", nil
 	}
 	tok, found := oauthGetToken(cfg.provider)
@@ -369,7 +485,11 @@ func oauthEnsureToken(ctx context.Context, cfg config, forceRefresh bool) (strin
 	if acct == "" {
 		acct = jwtAccountID(tok.AccessToken, tok.IDToken)
 	}
-	return tok.AccessToken, acct, nil
+	access := tok.AccessToken
+	if p.name == "clinepass" {
+		access = withClineWorkOSPrefix(access)
+	}
+	return access, acct, nil
 }
 
 // oauthTokenResp is the standard OAuth 2.0 token response.
@@ -408,8 +528,75 @@ func oauthPostToken(ctx context.Context, endpoint string, form url.Values) (oaut
 	return tr, resp.StatusCode, nil
 }
 
+// clineRefreshToken exchanges a Cline WorkOS refresh token for a fresh access token.
+// The refresh endpoint returns accessToken without the workos: prefix used for API requests.
+func clineRefreshToken(ctx context.Context, cur oauthToken) (oauthToken, error) {
+	payload, err := json.Marshal(map[string]string{
+		"refreshToken": cur.RefreshToken,
+		"grantType":    "refresh_token",
+	})
+	if err != nil {
+		return oauthToken{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, clineRefreshURL, bytes.NewReader(payload))
+	if err != nil {
+		return oauthToken{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "mini/"+version)
+	resp, err := apiClient.Do(req)
+	if err != nil {
+		return oauthToken{}, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+	if err != nil {
+		return oauthToken{}, err
+	}
+	var cr struct {
+		Error   any    `json:"error"`
+		Message string `json:"message"`
+		Data    struct {
+			AccessToken  string          `json:"accessToken"`
+			RefreshToken string          `json:"refreshToken"`
+			ExpiresAt    json.RawMessage `json:"expiresAt"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(body, &cr)
+	if resp.StatusCode != 200 || cr.Data.AccessToken == "" {
+		msg := cr.Message
+		if cr.Error != nil {
+			if s, ok := cr.Error.(string); ok && s != "" {
+				msg = s
+			}
+		}
+		if msg == "" {
+			msg = fmt.Sprintf("HTTP %d: %s", resp.StatusCode, clip(strings.TrimSpace(string(body)), 200))
+		}
+		return oauthToken{}, fmt.Errorf("ClinePass token refresh failed: %s", msg)
+	}
+	next := oauthToken{
+		AccessToken:  withClineWorkOSPrefix(cr.Data.AccessToken),
+		RefreshToken: cr.Data.RefreshToken,
+		AccountID:    cur.AccountID,
+		IDToken:      cur.IDToken,
+		ExpiresAt:    parseUnixExpiry(cr.Data.ExpiresAt),
+	}
+	if next.RefreshToken == "" {
+		next.RefreshToken = cur.RefreshToken
+	}
+	if next.ExpiresAt == 0 {
+		next.ExpiresAt = jwtExpiry(strings.TrimPrefix(next.AccessToken, clineWorkOSPrefix))
+	}
+	return next, nil
+}
+
 // oauthRefreshToken exchanges a refresh token for a fresh access token.
 func oauthRefreshToken(ctx context.Context, provName string, cur oauthToken) (oauthToken, error) {
+	if provName == "clinepass" {
+		return clineRefreshToken(ctx, cur)
+	}
 	var endpoint, clientID string
 	switch provName {
 	case "codex":

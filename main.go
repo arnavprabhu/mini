@@ -116,6 +116,17 @@ func modelLine(m modelInfo) string {
 	return strings.Join(parts, "  ")
 }
 
+// resolveProviderModelRef applies -provider to -m/-model without double-prefixing.
+func resolveProviderModelRef(provName, modelRef string) string {
+	if modelRef == "" {
+		return provName + "/"
+	}
+	if strings.HasPrefix(modelRef, provName+"/") {
+		return modelRef
+	}
+	return provName + "/" + modelRef
+}
+
 func main() {
 	sysOutputSetup()
 	defer sysOutputRestore()
@@ -199,10 +210,8 @@ func main() {
 		}
 		if *list && modelRef == "" {
 			cfg.provider, cfg.baseURL, cfg.key = p.name, p.url, providerKey(p)
-		} else if modelRef == "" {
-			modelRef = p.name + "/"
-		} else if !strings.HasPrefix(modelRef, p.name+"/") {
-			modelRef = p.name + "/" + modelRef
+		} else {
+			modelRef = resolveProviderModelRef(p.name, modelRef)
 		}
 	}
 	if modelRef != "" {
@@ -218,7 +227,7 @@ func main() {
 		}
 	}
 	if *list {
-		if cfg.provider != "openrouter" {
+		if cfg.provider != "openrouter" && cfg.provider != "clinepass" {
 			if err := cfgKeyError(cfg); err != nil {
 				fmt.Fprintf(os.Stderr, "error: %v\n", err)
 				exitNow(1)

@@ -319,12 +319,17 @@ func providerKey(p provider) string {
 			return v
 		}
 	}
+	if p.name == "clinepass" {
+		if tok, ok := oauthGetToken(p.name); ok && tok.AccessToken != "" {
+			return withClineWorkOSPrefix(tok.AccessToken)
+		}
+	}
 	return ""
 }
 
 // providerHasSavedAuth reports whether p has credentials stored by mini (config key or auth.json token).
 func providerHasSavedAuth(p provider) bool {
-	return p.key != "" || (p.oauth && oauthHasSavedToken(p.name))
+	return p.key != "" || ((p.oauth || p.name == "clinepass") && oauthHasSavedToken(p.name))
 }
 
 // provNoKeyErr builds the missing-key/sign-in error, wrapping errNoKey.

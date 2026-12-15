@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -610,5 +611,266 @@ func TestInteractiveOAuthLoginAndLogout(t *testing.T) {
 	cmdTestWait(t, e.err, "logged out of supergrok")
 	if oauthHasSavedToken("supergrok") || st.cfg.key != "" {
 		t.Errorf("after logout: saved=%v key=%q", oauthHasSavedToken("supergrok"), st.cfg.key)
+	}
+}
+
+// writeClineProvidersAuth writes a fake ~/.cline/data/settings/providers.json for tests.
+func writeClineProvidersAuth(t *testing.T, home, content string) {
+	t.Helper()
+	dir := filepath.Join(home, ".cline", "data", "settings")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "providers.json"), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestClinePassExternalProvidersAuth(t *testing.T) {
+	t.Run("prefers latest expiresAt and preserves workos prefix", func(t *testing.T) {
+		dir := cfgTestSetup(t)
+		writeClineProvidersAuth(t, dir, `{
+  "providers": {
+    "cline-pass": {"settings": {"auth": {"accessToken": "workos:pass-old", "refreshToken": "pass-ref", "expiresAt": 1800000000000}}},
+    "cline": {"settings": {"auth": {"accessToken": "workos:cline-new", "refreshToken": "cline-ref", "expiresAt": 1900000000000}}}
+  }
+}`)
+		tok, ok := oauthGetToken("clinepass")
+		if !ok || tok.AccessToken != "workos:cline-new" || tok.RefreshToken != "cline-ref" || tok.ExpiresAt != 1900000000 {
+			t.Fatalf("clinepass external tok = %+v ok=%v", tok, ok)
+		}
+		p, _ := findProvider("clinepass")
+		if got := providerKey(p); got != "workos:cline-new" {
+			t.Errorf("providerKey = %q, want workos:cline-new", got)
+		}
+
+		// cline-pass now has the newest valid expiry; an incomplete cline entry is skipped.
+		writeClineProvidersAuth(t, dir, `{
+  "providers": {
+    "cline-pass": {"settings": {"auth": {"accessToken": "workos:pass-new", "refreshToken": "pass-ref-2", "expiresAt": 2000000000000}}},
+    "cline": {"settings": {"auth": {"refreshToken": "no-access", "expiresAt": 9999999999999}}}
+  }
+}`)
+		tok, ok = oauthGetToken("clinepass")
+		if !ok || tok.AccessToken != "workos:pass-new" || tok.RefreshToken != "pass-ref-2" || tok.ExpiresAt != 2000000000 {
+			t.Fatalf("clinepass latest cline-pass tok = %+v ok=%v", tok, ok)
+		}
+
+		// Plain API keys still win and are not given a workos: prefix.
+		t.Setenv("CLINE_API_KEY", "plain-cline-key")
+		if got := providerKey(p); got != "plain-cline-key" {
+			t.Errorf("CLINE_API_KEY providerKey = %q", got)
+		}
+		t.Setenv("CLINE_API_KEY", "")
+		t.Setenv("CLINEPASS_API_KEY", "plain-alt-key")
+		if got := providerKey(p); got != "plain-alt-key" {
+			t.Errorf("CLINEPASS_API_KEY providerKey = %q", got)
+		}
+		t.Setenv("CLINEPASS_API_KEY", "")
+		cfgTestWrite(t, "[clinepass]\nkey=plain-section-key\n")
+		p, _ = findProvider("clinepass")
+		if got := providerKey(p); got != "plain-section-key" {
+			t.Errorf("section key providerKey = %q", got)
+		}
+	})
+
+	t.Run("loadConfig reuses Cline OAuth login", func(t *testing.T) {
+		dir := cfgTestSetup(t)
+		writeClineProvidersAuth(t, dir, `{"providers":{"cline-pass":{"settings":{"auth":{"accessToken":"raw-token-without-prefix","expiresAt":1900000000000}}}}}`)
+		t.Setenv("MINI_PROVIDER", "clinepass")
+		cfg, err := loadConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.provider != "clinepass" || cfg.key != "workos:raw-token-without-prefix" {
+			t.Errorf("cfg = %+v", cfg)
+		}
+	})
+
+	t.Run("malformed and missing auth entries are ignored", func(t *testing.T) {
+		cfgTestSetup(t)
+		if _, ok := parseClineProvidersToken([]byte(`{"providers":{"cline-pass":{"settings":{"auth":{"expiresAt":123}}}}}`)); ok {
+			t.Error("auth entry without an access token accepted")
+		}
+		if _, ok := parseClineProvidersToken([]byte(`not json`)); ok {
+			t.Error("malformed providers.json accepted")
+		}
+		if _, ok := parseClineProvidersToken([]byte(`{"providers":{"other":{"settings":{"auth":{"accessToken":"x"}}}}}`)); ok {
+			t.Error("unrelated provider accepted")
+		}
+	})
+}
+
+func TestClinePassWorkOSRefreshAndPlainKeys(t *testing.T) {
+	oldURL := clineRefreshURL
+	t.Cleanup(func() { clineRefreshURL = oldURL })
+
+	t.Run("adds prefix after refresh and refreshes automatically", func(t *testing.T) {
+		cfgTestSetup(t)
+		future := time.Now().Unix() + 3600
+		var mu sync.Mutex
+		var gotBody map[string]string
+		refreshHits := atomic.Int32{}
+		refreshSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			refreshHits.Add(1)
+			if r.Method != http.MethodPost || r.Header.Get("Content-Type") != "application/json" {
+				t.Errorf("refresh request: %s %q", r.Method, r.Header.Get("Content-Type"))
+			}
+			var body map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode refresh body: %v", err)
+			}
+			mu.Lock()
+			gotBody = body
+			mu.Unlock()
+			fmt.Fprintf(w, `{"success":true,"data":{"accessToken":"new-access","refreshToken":"new-refresh","expiresAt":%d}}`, future*1000)
+		}))
+		defer refreshSrv.Close()
+		clineRefreshURL = refreshSrv.URL
+
+		if err := oauthSaveToken("clinepass", oauthToken{
+			AccessToken:  "workos:old-access",
+			RefreshToken: "old-refresh",
+			ExpiresAt:    time.Now().Add(-time.Minute).Unix(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		authCh := make(chan string, 1)
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			authCh <- r.Header.Get("Authorization")
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n")
+		}))
+		defer apiSrv.Close()
+
+		cfg := config{provider: "clinepass", baseURL: apiSrv.URL, model: "cline-pass/deepseek-v4.1-flash", effort: "off", key: "workos:old-access"}
+		text, _, _, _, _, err := streamChat(context.Background(), cfg, []map[string]any{{"role": "user", "content": "yo"}}, func(string) {}, func(string) {})
+		if err != nil || text != "hi" {
+			t.Fatalf("streamChat: text=%q err=%v", text, err)
+		}
+		if got := <-authCh; got != "Bearer workos:new-access" {
+			t.Errorf("Authorization = %q, want Bearer workos:new-access", got)
+		}
+		if refreshHits.Load() != 1 {
+			t.Errorf("refresh hits = %d, want 1", refreshHits.Load())
+		}
+		mu.Lock()
+		body := gotBody
+		mu.Unlock()
+		if body["refreshToken"] != "old-refresh" || body["grantType"] != "refresh_token" {
+			t.Errorf("refresh body = %v", body)
+		}
+		saved, ok := oauthGetToken("clinepass")
+		if !ok || saved.AccessToken != "workos:new-access" || saved.RefreshToken != "new-refresh" || saved.ExpiresAt != future {
+			t.Errorf("saved token = %+v ok=%v, want expires %d", saved, ok, future)
+		}
+	})
+
+	t.Run("preserves workos prefix if refresh response includes it", func(t *testing.T) {
+		cfgTestSetup(t)
+		refreshSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, `{"success":true,"data":{"accessToken":"workos:already-prefixed","refreshToken":"r2","expiresAt":1900000000000}}`)
+		}))
+		defer refreshSrv.Close()
+		clineRefreshURL = refreshSrv.URL
+		tok, err := oauthRefreshToken(context.Background(), "clinepass", oauthToken{AccessToken: "workos:old", RefreshToken: "ref"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tok.AccessToken != "workos:already-prefixed" || tok.RefreshToken != "r2" || tok.ExpiresAt != 1900000000 {
+			t.Errorf("refreshed tok = %+v", tok)
+		}
+	})
+
+	t.Run("plain API keys are sent unchanged and never refreshed", func(t *testing.T) {
+		dir := cfgTestSetup(t)
+		writeClineProvidersAuth(t, dir, `{"providers":{"cline":{"settings":{"auth":{"accessToken":"workos:external","refreshToken":"ext-ref","expiresAt":1900000000000}}}}}`)
+		refreshHits := atomic.Int32{}
+		refreshSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			refreshHits.Add(1)
+			http.Error(w, "should not refresh", http.StatusInternalServerError)
+		}))
+		defer refreshSrv.Close()
+		clineRefreshURL = refreshSrv.URL
+
+		authCh := make(chan string, 1)
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			authCh <- r.Header.Get("Authorization")
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n")
+		}))
+		defer apiSrv.Close()
+		cfgTestWrite(t, fmt.Sprintf("MINI_PROVIDER=clinepass\n[clinepass]\nurl=%s\n", apiSrv.URL))
+		t.Setenv("CLINE_API_KEY", "plain-api-key")
+		cfg, err := loadConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.key != "plain-api-key" {
+			t.Fatalf("cfg.key = %q, want plain-api-key", cfg.key)
+		}
+		if key, _, err := oauthEnsureToken(context.Background(), cfg, true); err != nil || key != "plain-api-key" {
+			t.Errorf("oauthEnsureToken plain key = %q err=%v", key, err)
+		}
+		if _, _, _, _, _, err := streamChat(context.Background(), cfg, []map[string]any{{"role": "user", "content": "hi"}}, func(string) {}, func(string) {}); err != nil {
+			t.Fatal(err)
+		}
+		if got := <-authCh; got != "Bearer plain-api-key" {
+			t.Errorf("Authorization = %q, want Bearer plain-api-key", got)
+		}
+		if refreshHits.Load() != 0 {
+			t.Errorf("plain key triggered %d refreshes", refreshHits.Load())
+		}
+	})
+}
+
+func TestGrokExternalMapAuth(t *testing.T) {
+	dir := cfgTestSetup(t)
+	grokDir := filepath.Join(dir, ".grok")
+	if err := os.MkdirAll(grokDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	exp := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
+	authJSON := fmt.Sprintf(`{%q:{"key":"grok-map-tok","refresh_token":"grok-map-ref","expires_at":%q}}`,
+		"https://auth.x.ai::"+grokClientID, exp.Format(time.RFC3339))
+	if err := os.WriteFile(filepath.Join(grokDir, "auth.json"), []byte(authJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tok, ok := oauthGetToken("supergrok")
+	if !ok || tok.AccessToken != "grok-map-tok" || tok.RefreshToken != "grok-map-ref" || tok.ExpiresAt != exp.Unix() {
+		t.Fatalf("supergrok map-entry tok = %+v ok=%v", tok, ok)
+	}
+}
+
+func TestClinePassFreshExternalAndLogout(t *testing.T) {
+	dir := cfgTestSetup(t)
+	if err := oauthSaveToken("clinepass", oauthToken{
+		AccessToken:  "workos:stale-saved",
+		RefreshToken: "stale-ref",
+		ExpiresAt:    1700000000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	writeClineProvidersAuth(t, dir, `{"providers":{"cline":{"settings":{"auth":{"accessToken":"workos:fresh-ext","refreshToken":"ext-ref","expiresAt":1900000000000}}}}}`)
+
+	tok, ok := oauthGetToken("clinepass")
+	if !ok || tok.AccessToken != "workos:fresh-ext" || tok.ExpiresAt != 1900000000 {
+		t.Fatalf("oauthGetToken = %+v ok=%v, want fresh external token", tok, ok)
+	}
+
+	p, ok := findProvider("clinepass")
+	if !ok {
+		t.Fatal("clinepass provider not found")
+	}
+	if !providerHasSavedAuth(p) {
+		t.Fatal("expected providerHasSavedAuth(clinepass) = true when auth.json has saved token")
+	}
+
+	cfg := config{provider: "clinepass"}
+	st := &cmdState{cfg: &cfg}
+	cmdLogoutName(st, "clinepass")
+	if oauthHasSavedToken("clinepass") {
+		t.Fatal("expected /logout clinepass to delete saved token from auth.json")
+	}
+	if st.cfg.key != "workos:fresh-ext" {
+		t.Fatalf("after logout, cfg.key = %q, want external fallback workos:fresh-ext", st.cfg.key)
 	}
 }

@@ -462,6 +462,14 @@ func listModels(ctx context.Context, cfg config) ([]modelInfo, error) {
 	for {
 		key, accountID, err := oauthEnsureToken(ctx, cfg, refreshed)
 		if err != nil {
+			if cfg.provider == "clinepass" {
+				if fb := fallbackModels(cfg); len(fb) > 0 {
+					modelCacheMu.Lock()
+					modelCache[cfg.baseURL] = fb
+					modelCacheMu.Unlock()
+					return fb, nil
+				}
+			}
 			return nil, err
 		}
 		req, err := http.NewRequestWithContext(ctx, "GET", endpoint, nil)
@@ -473,7 +481,7 @@ func listModels(ctx context.Context, cfg config) ([]modelInfo, error) {
 		if err != nil {
 			return nil, err
 		}
-		if resp.StatusCode == 401 && p.oauth && !refreshed && oauthCanRefresh(cfg.provider) {
+		if resp.StatusCode == 401 && providerUsesOAuthKey(p, cfg) && !refreshed && oauthCanRefresh(cfg.provider) {
 			resp.Body.Close()
 			refreshed = true
 			continue
@@ -964,7 +972,7 @@ func postStreamAt(ctx context.Context, cfg config, endpoint string, b []byte, pa
 		resp, err := apiClient.Do(r)
 		if err != nil {
 			lastErr = err // network error before any chunk: retry
-		} else if resp.StatusCode == 401 && p.oauth && !refreshed && oauthCanRefresh(cfg.provider) {
+		} else if resp.StatusCode == 401 && providerUsesOAuthKey(p, cfg) && !refreshed && oauthCanRefresh(cfg.provider) {
 			resp.Body.Close()
 			refreshed = true
 			attempt--
@@ -976,7 +984,8 @@ func postStreamAt(ctx context.Context, cfg config, endpoint string, b []byte, pa
 			lastErr = fmt.Errorf("HTTP %d: %s", resp.StatusCode, clip(sbody, 500))
 			if (resp.StatusCode != 429 && resp.StatusCode < 500) ||
 				strings.Contains(sbody, "usage_limit_reached") ||
-				strings.Contains(sbody, "insufficient_quota") {
+				strings.Contains(sbody, "insufficient_quota") ||
+				strings.Contains(sbody, "INFERENCE_CAP_ERROR") {
 				return "", "", "", nil, usage{}, lastErr
 			}
 		} else {

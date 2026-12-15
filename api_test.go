@@ -9,7 +9,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestParseStreamReasoningContent(t *testing.T) {
@@ -493,5 +495,32 @@ func TestThinkClamp(t *testing.T) {
 	unknownBase := config{baseURL: "http://unknown", model: "m", effort: "xhigh"}
 	if thinkClamp(&unknownBase) || unknownBase.effort != "xhigh" {
 		t.Errorf("unknown base changed: effort=%q", unknownBase.effort)
+	}
+}
+
+func TestPostStream429InferenceCapFastFail(t *testing.T) {
+	cfgTestSetup(t)
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		w.WriteHeader(http.StatusTooManyRequests)
+		w.Write([]byte(`{"error":{"code":"INFERENCE_CAP_ERROR","message":"monthly ClinePass cap reached"}}`))
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 900*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, _, _, _, _, err := postStream(ctx, config{provider: "clinepass", baseURL: srv.URL, model: "m", effort: "off", key: "plain-key"}, []byte(`{}`), func(string) {}, func(string) {})
+	if err == nil {
+		t.Fatal("expected 429 error")
+	}
+	if !strings.Contains(err.Error(), "INFERENCE_CAP_ERROR") {
+		t.Errorf("err = %v, want INFERENCE_CAP_ERROR without retry timeout", err)
+	}
+	if n := attempts.Load(); n != 1 {
+		t.Errorf("attempts = %d, want 1", n)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Errorf("fast-fail took %v, want no retry delay", elapsed)
 	}
 }

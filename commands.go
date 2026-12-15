@@ -663,7 +663,7 @@ func cmdLogoutName(st *cmdState, name string) {
 		cmdErr(err)
 		return
 	}
-	if p.oauth {
+	if p.oauth || p.name == "clinepass" {
 		hadOAuth, err := oauthDeleteToken(name)
 		if err != nil {
 			cmdErr(err)
@@ -686,7 +686,7 @@ func cmdLogoutName(st *cmdState, name string) {
 	}
 	st.cfg.key = providerKey(p)
 	if st.cfg.key != "" {
-		if p.oauth {
+		if p.oauth || p.name == "clinepass" {
 			if _, extPath, ok := oauthExternalToken(name); ok {
 				fmt.Fprintf(os.Stderr, "credentials for %s still come from %s\n", name, extPath)
 				return
