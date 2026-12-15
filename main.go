@@ -119,6 +119,23 @@ func main() {
 	sysOutputSetup()
 	defer sysOutputRestore()
 	if len(os.Args) > 1 {
+		if os.Args[1] == "update" {
+			target := ""
+			if len(os.Args) > 2 {
+				if os.Args[2] == "-h" || os.Args[2] == "--help" {
+					fmt.Fprintln(os.Stderr, "usage: mini update [version]")
+					return
+				}
+				target = os.Args[2]
+			}
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+			defer stop()
+			if err := runUpdate(ctx, target, "", os.Stdout); err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				exitNow(1)
+			}
+			return
+		}
 		if t := findTool(os.Args[1]); t != nil {
 			res, err := runToolCLI(context.Background(), *t, os.Args[2:])
 			if err != nil {

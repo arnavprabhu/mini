@@ -354,6 +354,9 @@ func interactiveLoop(cfg *config, history []map[string]any, resume bool, keys <-
 	}
 	initial := st.initial
 	st.initial = ""
+	if note := updateNotice(version); note != "" {
+		fmt.Fprintln(os.Stderr, green(note))
+	}
 	fmt.Fprintln(os.Stderr, dim(fmt.Sprintf("%s/%s · thinking %s · / for commands", cfg.provider, cfg.model, cfg.effort)))
 	input := histLoad()
 	for {

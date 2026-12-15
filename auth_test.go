@@ -35,12 +35,12 @@ func makeTestJWT(t *testing.T, claims map[string]any) string {
 
 func TestProviderHeaders(t *testing.T) {
 	cases := []struct {
-		name     string
-		cfg      config
-		key      string
-		acct     string
-		want     map[string]string
-		absent   []string
+		name   string
+		cfg    config
+		key    string
+		acct   string
+		want   map[string]string
+		absent []string
 	}{
 		{
 			name:   "opencode",
@@ -473,7 +473,7 @@ func TestCodexResponsesAPI(t *testing.T) {
 	t.Run("stream parsing and end-to-end streamChat + models", func(t *testing.T) {
 		cfgTestSetup(t)
 		jwtTok := makeTestJWT(t, map[string]any{
-			"exp": float64(time.Now().Add(time.Hour).Unix()),
+			"exp":                         float64(time.Now().Add(time.Hour).Unix()),
 			"https://api.openai.com/auth": map[string]any{"chatgpt_account_id": "acct_stream"},
 		})
 		if err := oauthSaveToken("codex", oauthToken{AccessToken: jwtTok, AccountID: "acct_stream"}); err != nil {

@@ -26,9 +26,12 @@ a new terminal afterwards.
 | `MINI_DOWNLOAD_URL` | `https://github.com/arnavprabhu/mini/releases` | where the release files come from |
 | `MINI_NO_MODIFY_PATH` | off | `1` never edits your shell start-up files |
 
-To update, run the same command again. To uninstall, delete the `mini` binary
-(and `mini.exe` on Windows) and the line that ends with `# mini` from your
-shell's start-up file.
+To update, run `mini update` (or `mini update v0.5.0` for a specific release), or
+run the install command again. When opened interactively, `mini` checks for a
+newer release (cached for 6 hours) and prints a one-line notice when one is
+available; set `MINI_NO_UPDATE_CHECK=1` to turn that check off. To uninstall,
+delete the `mini` binary (and `mini.exe` on Windows) and the line that ends with
+`# mini` from your shell's start-up file.
 
 With Go installed:
 
@@ -52,6 +55,7 @@ Windows 10 version 1511 or later.
 
     mini                     interactive session
     mini -p "prompt"         one-shot: run the agent until it finishes, then exit
+    mini update [version]    update mini to the latest (or given) release
     mini <tool> [args...]    run one tool directly and print its result
 
 On the first run with no key set, `mini` asks for a provider and a key and saves
