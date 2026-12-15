@@ -404,6 +404,7 @@ type modelListPayload struct {
 		ID              string            `json:"id"`
 		DisplayName     string            `json:"display_name"`
 		Name            string            `json:"name"`
+		Visibility      string            `json:"visibility"`
 		SupportedLevels []json.RawMessage `json:"supported_reasoning_levels"`
 	} `json:"models"`
 }
@@ -450,7 +451,11 @@ func listModels(ctx context.Context, cfg config) ([]modelInfo, error) {
 	defer cancel()
 	endpoint := cfg.baseURL + "/models"
 	if provWire(cfg.provider) == "responses" {
-		endpoint += "?client_version=0.104.0"
+		ver := codexClientVersion
+		if v := os.Getenv("MINI_CODEX_VERSION"); v != "" {
+			ver = v
+		}
+		endpoint += "?client_version=" + ver
 	}
 	p, _ := provBuiltin(cfg.provider)
 	refreshed := false
@@ -505,6 +510,7 @@ func listModels(ctx context.Context, cfg config) ([]modelInfo, error) {
 			}
 			models = append(models, info)
 		}
+		var codexVisible, codexAll []modelInfo
 		for _, m := range payload.Models {
 			id := m.Slug
 			if id == "" {
@@ -517,11 +523,20 @@ func listModels(ctx context.Context, cfg config) ([]modelInfo, error) {
 			if name == "" {
 				name = m.Name
 			}
-			models = append(models, modelInfo{
+			info := modelInfo{
 				id:     id,
 				name:   name,
 				levels: parseReasoningLevels(m.SupportedLevels),
-			})
+			}
+			codexAll = append(codexAll, info)
+			if m.Visibility != "hide" {
+				codexVisible = append(codexVisible, info)
+			}
+		}
+		if len(codexVisible) > 0 {
+			models = append(models, codexVisible...)
+		} else {
+			models = append(models, codexAll...)
 		}
 		if cfg.provider == "clinepass" {
 			var cp []modelInfo
@@ -587,28 +602,41 @@ func modelLevels(cfg config) []string {
 	return out
 }
 
+// toolParamsSchema builds the JSON Schema object for one tool's parameters.
+func toolParamsSchema(t tool) map[string]any {
+	if s := mcpToolSchema(t.name); s != nil {
+		return s
+	}
+	props := map[string]any{}
+	var req []string
+	for _, p := range t.params {
+		props[p.name] = map[string]any{"type": p.typ, "description": p.desc}
+		if p.req {
+			req = append(req, p.name)
+		}
+	}
+	return map[string]any{
+		"type":       "object",
+		"properties": props,
+		"required":   req,
+	}
+}
+
 // toolSchemas describes the tools offered to the model in an OpenAI Chat Completions request.
 func toolSchemas() []map[string]any {
+	return toolSchemasFor(offered())
+}
+
+// toolSchemasFor describes list as OpenAI Chat Completions function tool definitions.
+func toolSchemasFor(list []tool) []map[string]any {
 	var schemas []map[string]any
-	for _, t := range offered() {
-		props := map[string]any{}
-		var req []string
-		for _, p := range t.params {
-			props[p.name] = map[string]any{"type": p.typ, "description": p.desc}
-			if p.req {
-				req = append(req, p.name)
-			}
-		}
+	for _, t := range list {
 		schemas = append(schemas, map[string]any{
 			"type": "function",
 			"function": map[string]any{
 				"name":        t.name,
 				"description": t.desc,
-				"parameters": map[string]any{
-					"type":       "object",
-					"properties": props,
-					"required":   req,
-				},
+				"parameters":  toolParamsSchema(t),
 			},
 		})
 	}
@@ -617,28 +645,98 @@ func toolSchemas() []map[string]any {
 
 // responsesToolSchemas describes the tools offered to the model in a Codex Responses API request.
 func responsesToolSchemas() []map[string]any {
+	return responsesToolSchemasFor(offered())
+}
+
+// responsesToolSchemasFor describes list as Codex Responses API function tool definitions.
+func responsesToolSchemasFor(list []tool) []map[string]any {
 	var schemas []map[string]any
-	for _, t := range offered() {
-		props := map[string]any{}
-		var req []string
-		for _, p := range t.params {
-			props[p.name] = map[string]any{"type": p.typ, "description": p.desc}
-			if p.req {
-				req = append(req, p.name)
-			}
-		}
+	for _, t := range list {
 		schemas = append(schemas, map[string]any{
 			"type":        "function",
 			"name":        t.name,
 			"description": t.desc,
-			"parameters": map[string]any{
-				"type":       "object",
-				"properties": props,
-				"required":   req,
-			},
+			"parameters":  toolParamsSchema(t),
 		})
 	}
 	return schemas
+}
+
+// needsCacheControl reports whether explicit cache_control breakpoints should be added.
+// Anthropic Claude models (direct or via OpenRouter) and Gemini on OpenRouter use explicit breakpoints;
+// OpenAI/DeepSeek/Grok do automatic prefix caching and some backends reject array system content.
+func needsCacheControl(cfg config) bool {
+	m := strings.ToLower(cfg.model)
+	if strings.Contains(m, "claude") || strings.Contains(m, "anthropic") {
+		return true
+	}
+	return cfg.provider == "openrouter" && strings.Contains(m, "gemini")
+}
+
+// withCacheBreakpoint clones msg and attaches an ephemeral cache_control hint to its content.
+func withCacheBreakpoint(msg map[string]any) (map[string]any, bool) {
+	cc := map[string]any{"type": "ephemeral"}
+	switch v := msg["content"].(type) {
+	case string:
+		if v == "" {
+			return msg, false
+		}
+		cp := make(map[string]any, len(msg))
+		for k, val := range msg {
+			cp[k] = val
+		}
+		cp["content"] = []map[string]any{{
+			"type":          "text",
+			"text":          v,
+			"cache_control": cc,
+		}}
+		return cp, true
+	case []any:
+		if len(v) == 0 {
+			return msg, false
+		}
+		last, ok := v[len(v)-1].(map[string]any)
+		if !ok {
+			return msg, false
+		}
+		parts := make([]any, len(v))
+		copy(parts, v)
+		lastCopy := make(map[string]any, len(last)+1)
+		for k, val := range last {
+			lastCopy[k] = val
+		}
+		lastCopy["cache_control"] = cc
+		parts[len(parts)-1] = lastCopy
+		cp := make(map[string]any, len(msg))
+		for k, val := range msg {
+			cp[k] = val
+		}
+		cp["content"] = parts
+		return cp, true
+	}
+	return msg, false
+}
+
+// applyCacheControl adds ephemeral cache_control hints to the system prompt and the
+// rolling conversation prefix without mutating msgs.
+func applyCacheControl(cfg config, msgs []map[string]any) []map[string]any {
+	if !needsCacheControl(cfg) || len(msgs) == 0 {
+		return msgs
+	}
+	out := make([]map[string]any, len(msgs))
+	copy(out, msgs)
+	if str(out[0], "role") == "system" {
+		if cp, ok := withCacheBreakpoint(out[0]); ok {
+			out[0] = cp
+		}
+	}
+	for i := len(out) - 2; i >= 1; i-- {
+		if cp, ok := withCacheBreakpoint(out[i]); ok {
+			out[i] = cp
+			break
+		}
+	}
+	return out
 }
 
 // messagesFor returns the request messages: the system prompt, then the history.
@@ -651,7 +749,7 @@ func messagesFor(history []map[string]any) []map[string]any {
 func chatBody(cfg config, msgs []map[string]any, schemas []map[string]any, toolChoice string) map[string]any {
 	body := map[string]any{
 		"model":    cfg.model,
-		"messages": msgs,
+		"messages": applyCacheControl(cfg, msgs),
 		"stream":   true,
 		"stream_options": map[string]any{
 			"include_usage": true,
@@ -709,9 +807,34 @@ func responsesInput(msgs []map[string]any) (string, []map[string]any) {
 				inst = append(inst, content)
 			}
 		case "user":
+			var parts []map[string]any
+			switch v := m["content"].(type) {
+			case string:
+				parts = []map[string]any{{"type": "input_text", "text": v}}
+			case []any:
+				for _, item := range v {
+					pm, ok := item.(map[string]any)
+					if !ok {
+						continue
+					}
+					switch str(pm, "type") {
+					case "text":
+						parts = append(parts, map[string]any{"type": "input_text", "text": str(pm, "text")})
+					case "image_url":
+						if iu, ok := pm["image_url"].(map[string]any); ok {
+							if u := str(iu, "url"); u != "" {
+								parts = append(parts, map[string]any{"type": "input_image", "image_url": u})
+							}
+						}
+					}
+				}
+			}
+			if len(parts) == 0 {
+				parts = []map[string]any{{"type": "input_text", "text": content}}
+			}
 			input = append(input, map[string]any{
 				"role":    "user",
-				"content": []map[string]any{{"type": "input_text", "text": content}},
+				"content": parts,
 			})
 		case "assistant":
 			if content != "" {
@@ -773,14 +896,18 @@ func responsesBody(cfg config, msgs []map[string]any, schemas []map[string]any, 
 }
 
 func streamChat(ctx context.Context, cfg config, history []map[string]any, onText, onReason func(string)) (string, string, string, []call, usage, error) {
+	return streamChatWithTools(ctx, cfg, history, offered(), onText, onReason)
+}
+
+func streamChatWithTools(ctx context.Context, cfg config, history []map[string]any, list []tool, onText, onReason func(string)) (string, string, string, []call, usage, error) {
 	if provWire(cfg.provider) == "responses" {
-		b, err := json.Marshal(responsesBody(cfg, messagesFor(history), responsesToolSchemas(), ""))
+		b, err := json.Marshal(responsesBody(cfg, messagesFor(history), responsesToolSchemasFor(list), ""))
 		if err != nil {
 			return "", "", "", nil, usage{}, err
 		}
 		return postStreamAt(ctx, cfg, cfg.baseURL+"/responses", b, parseResponsesStream, onText, onReason)
 	}
-	b, err := json.Marshal(chatBody(cfg, messagesFor(history), toolSchemas(), ""))
+	b, err := json.Marshal(chatBody(cfg, messagesFor(history), toolSchemasFor(list), ""))
 	if err != nil {
 		return "", "", "", nil, usage{}, err
 	}
@@ -845,8 +972,11 @@ func postStreamAt(ctx context.Context, cfg config, endpoint string, b []byte, pa
 		} else if resp.StatusCode != 200 {
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 			resp.Body.Close()
-			lastErr = fmt.Errorf("HTTP %d: %s", resp.StatusCode, clip(string(body), 500))
-			if resp.StatusCode != 429 && resp.StatusCode < 500 {
+			sbody := string(body)
+			lastErr = fmt.Errorf("HTTP %d: %s", resp.StatusCode, clip(sbody, 500))
+			if (resp.StatusCode != 429 && resp.StatusCode < 500) ||
+				strings.Contains(sbody, "usage_limit_reached") ||
+				strings.Contains(sbody, "insufficient_quota") {
 				return "", "", "", nil, usage{}, lastErr
 			}
 		} else {

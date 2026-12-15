@@ -32,6 +32,7 @@ var cmdSpecs = []cmdSpec{
 	{"/fork", "fork from an earlier message", nil},
 	{"/clone", "copy the current session", nil},
 	{"/compact", "summarize the history now", nil},
+	{"/undo", "undo file edits from the last turn", nil},
 	{"/copy", "copy the last answer", nil},
 	{"/export", "export the session", nil},
 	{"/reload", "reload the config file", nil},
@@ -143,6 +144,8 @@ func cmdExec(st *cmdState, line string) cmdOutcome {
 		cmdClone(st)
 	case "/compact":
 		cmdCompact(st, rest)
+	case "/undo":
+		cmdUndo()
 	case "/copy":
 		cmdCopy(st)
 	case "/export":
@@ -481,8 +484,6 @@ func cmdLoginOAuth(st *cmdState, p provider) bool {
 		ln, lerr := net.Listen("tcp", codexRedirectAddr)
 		if lerr == nil {
 			cancelled, typed := underKeys(st.keys, func(ctx context.Context) {
-				uiWait("waiting for browser sign-in")
-				defer uiWait("")
 				tok, err = codexOAuthWait(ctx, ln, os.Stderr, verifier, state, authURL)
 			})
 			if typed != "" {
@@ -493,7 +494,7 @@ func cmdLoginOAuth(st *cmdState, p provider) bool {
 				return false
 			}
 		} else {
-			fmt.Fprintf(os.Stderr, "Open this URL to sign in with Codex Subscription:\n  %s\n", authURL)
+			fmt.Fprintf(os.Stderr, "Open this URL to sign in with ChatGPT Sub:\n  %s\n", authURL)
 			_ = openBrowserFn(authURL)
 			raw, ok := readLine(st.keys, os.Stdout, "paste redirect URL or code: ", "", nil, termWidth())
 			if !ok {
@@ -509,8 +510,6 @@ func cmdLoginOAuth(st *cmdState, p provider) bool {
 		}
 	case "supergrok":
 		cancelled, typed := underKeys(st.keys, func(ctx context.Context) {
-			uiWait("waiting for SuperGrok sign-in")
-			defer uiWait("")
 			tok, err = grokDeviceLogin(ctx, os.Stderr)
 		})
 		if typed != "" {
@@ -804,6 +803,26 @@ func cmdCompact(st *cmdState, instructions string) {
 	}
 }
 
+// cmdUndo reverts file edits made during the most recent turn.
+func cmdUndo() {
+	restored, removed, err := undoPop()
+	if err != nil && len(restored) == 0 && len(removed) == 0 {
+		fmt.Fprintln(os.Stderr, err.Error())
+		return
+	}
+	cwd, _ := os.Getwd()
+	home := homeDir()
+	for _, p := range restored {
+		fmt.Fprintf(os.Stderr, "restored %s\n", shortPath(p, cwd, home))
+	}
+	for _, p := range removed {
+		fmt.Fprintf(os.Stderr, "removed %s\n", shortPath(p, cwd, home))
+	}
+	if err != nil {
+		cmdErr(err)
+	}
+}
+
 // cmdCopy copies the last assistant answer to the clipboard.
 func cmdCopy(st *cmdState) {
 	text := sessLastAnswer(*st.history)
@@ -1028,6 +1047,7 @@ func cmdSkills(st *cmdState, rest string) {
 			sessionTrustChecked = true
 			sessionTrusted = true
 			resetSystemPrompt()
+			mcpInit(context.Background(), cwd, true)
 			fmt.Fprintf(os.Stderr, "trusted %s\n", trustRoot(cwd))
 			continue
 		}
@@ -1059,5 +1079,8 @@ func cmdReload(st *cmdState) {
 	showReasoning = setting("MINI_THINK", "") == "1"
 	codeMode = setting("MINI_CODE", "") == "1"
 	resetSystemPrompt()
+	if cwd, err := os.Getwd(); err == nil {
+		mcpInit(context.Background(), cwd, isProjectTrusted(cwd))
+	}
 	fmt.Fprintf(os.Stderr, "model: %s/%s · thinking: %s\n", next.provider, next.model, next.effort)
 }

@@ -24,18 +24,19 @@ import (
 
 // OAuth endpoints and client identifiers (variables so tests can point at httptest servers).
 var (
-	codexClientID     = "app_EMoamEEZ73f0CkXaXp7hrann"
-	codexAuthorizeURL = "https://auth.openai.com/oauth/authorize"
-	codexTokenURL     = "https://auth.openai.com/oauth/token"
-	codexRedirectAddr = "127.0.0.1:1455"
-	codexRedirectURI  = "http://localhost:1455/auth/callback"
-	codexOriginator   = "codex_cli_rs"
+	codexClientID      = "app_EMoamEEZ73f0CkXaXp7hrann"
+	codexAuthorizeURL  = "https://auth.openai.com/oauth/authorize"
+	codexTokenURL      = "https://auth.openai.com/oauth/token"
+	codexRedirectAddr  = "127.0.0.1:1455"
+	codexRedirectURI   = "http://localhost:1455/auth/callback"
+	codexOriginator    = "codex_cli_rs"
+	codexClientVersion = "0.177.4"
 
 	grokClientID        = "b1a00492-073a-47ea-816f-4c329264a828"
 	grokDeviceAuthURL   = "https://auth.x.ai/oauth2/device/code"
 	grokTokenURL        = "https://auth.x.ai/oauth2/token"
 	grokScope           = "openid profile email offline_access grok-cli:access api:access"
-	grokClientVersion   = "1.0.44"
+	grokClientVersion   = "1.0.106"
 	grokDefaultInterval = 5 * time.Second
 
 	openBrowserFn = openBrowser
@@ -209,6 +210,50 @@ func oauthExternalToken(provName string) (oauthToken, string, bool) {
 		tok.AccountID = payload.Tokens.AccountID
 		if exp := parseUnixExpiry(payload.Tokens.ExpiresAt); exp > 0 {
 			tok.ExpiresAt = exp
+		}
+	}
+	if tok.AccessToken == "" && provName == "supergrok" {
+		// grok CLI stores ~/.grok/auth.json as a map keyed by "<oidc_issuer>::<client_id>"
+		// with the bearer token under "key".
+		var entries map[string]struct {
+			Key          string          `json:"key"`
+			AccessToken  string          `json:"access_token"`
+			RefreshToken string          `json:"refresh_token"`
+			IDToken      string          `json:"id_token"`
+			ExpiresAt    json.RawMessage `json:"expires_at"`
+			OIDCIssuer   string          `json:"oidc_issuer"`
+			OIDCClientID string          `json:"oidc_client_id"`
+		}
+		if json.Unmarshal(b, &entries) == nil {
+			pick := func(eKey string) bool {
+				e, ok := entries[eKey]
+				if !ok {
+					return false
+				}
+				at := e.Key
+				if at == "" {
+					at = e.AccessToken
+				}
+				if at == "" {
+					return false
+				}
+				tok = oauthToken{
+					AccessToken:  at,
+					RefreshToken: e.RefreshToken,
+					IDToken:      e.IDToken,
+					ExpiresAt:    parseUnixExpiry(e.ExpiresAt),
+				}
+				return true
+			}
+			if !pick("https://auth.x.ai::" + grokClientID) {
+				for k, e := range entries {
+					if strings.HasPrefix(k, "https://auth.x.ai::") || e.OIDCIssuer == "https://auth.x.ai" {
+						if pick(k) {
+							break
+						}
+					}
+				}
+			}
 		}
 	}
 	if tok.AccessToken == "" {
@@ -562,8 +607,10 @@ func codexOAuthWait(ctx context.Context, ln net.Listener, out io.Writer, verifie
 		_ = srv.Shutdown(shutCtx)
 	}()
 
-	fmt.Fprintf(out, "Opening browser for Codex Subscription sign-in...\nIf it does not open, visit:\n  %s\n", authURL)
+	fmt.Fprintf(out, "Opening browser for ChatGPT Sub sign-in...\nIf it does not open, visit:\n  %s\n", authURL)
 	_ = openBrowserFn(authURL)
+	uiWait("waiting for browser sign-in")
+	defer uiWait("")
 
 	select {
 	case <-ctx.Done():
@@ -590,7 +637,7 @@ func codexOAuthLogin(ctx context.Context, out io.Writer, promptFn func(string) (
 		if promptFn == nil {
 			return oauthToken{}, fmt.Errorf("listen %s: %w", codexRedirectAddr, lerr)
 		}
-		fmt.Fprintf(out, "Open this URL to sign in with Codex Subscription:\n  %s\n", authURL)
+		fmt.Fprintf(out, "Open this URL to sign in with ChatGPT Sub:\n  %s\n", authURL)
 		_ = openBrowserFn(authURL)
 		raw, ok := promptFn("paste the redirect URL (or code): ")
 		if !ok {
@@ -652,6 +699,8 @@ func grokDeviceLogin(ctx context.Context, out io.Writer) (oauthToken, error) {
 	if openURL != "" {
 		_ = openBrowserFn(openURL)
 	}
+	uiWait("waiting for SuperGrok sign-in")
+	defer uiWait("")
 
 	interval := time.Duration(dc.Interval) * time.Second
 	if interval <= 0 {

@@ -16,6 +16,7 @@ import (
 
 func TestStatusText(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
+	t.Setenv("MINI_CONTEXT", "")
 	t.Chdir(t.TempDir())
 	oldMode, oldStats, oldSess := codeMode, sessionStats, sessActive
 	defer func() { codeMode, sessionStats, sessActive = oldMode, oldStats, oldSess }()
@@ -28,7 +29,7 @@ func TestStatusText(t *testing.T) {
 		"thinking: low\n" +
 		"codemode: on\n" +
 		"messages: 1\n" +
-		"context: 54.3k\n" +
+		"context: 54.3k / 200.0k (27%)\n" +
 		"session: 12.3k in (9.1k cached) · 450 out · $0.0012\n" +
 		"session: not saved yet"
 	if got != want {
@@ -38,7 +39,7 @@ func TestStatusText(t *testing.T) {
 
 func TestSlashNamesComplete(t *testing.T) {
 	for _, name := range []string{"/model", "/thinking", "/effort", "/login", "/logout", "/settings", "/skills",
-		"/new", "/clear", "/resume", "/name", "/session", "/status", "/fork", "/clone", "/compact",
+		"/new", "/clear", "/resume", "/name", "/session", "/status", "/fork", "/clone", "/compact", "/undo",
 		"/copy", "/export", "/reload", "/hotkeys", "/code", "/reasoning", "/show-thinking", "/help", "/quit", "/exit"} {
 		if !slices.Contains(slashNames, name) {
 			t.Errorf("%s is missing from slashNames", name)

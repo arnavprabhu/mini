@@ -264,7 +264,12 @@ func statusText(cfg config, history []map[string]any) string {
 	fmt.Fprintf(&b, "thinking: %s\n", cfg.effort)
 	fmt.Fprintf(&b, "codemode: %s\n", code)
 	fmt.Fprintf(&b, "messages: %d\n", len(history))
-	fmt.Fprintf(&b, "context: %s\n", fmtCount(sessionStats.last))
+	lim := contextLimit()
+	pct := 0
+	if lim > 0 && sessionStats.last > 0 {
+		pct = (sessionStats.last * 100) / lim
+	}
+	fmt.Fprintf(&b, "context: %s / %s (%d%%)\n", fmtCount(sessionStats.last), fmtCount(lim), pct)
 	fmt.Fprintf(&b, "session: %s in", fmtCount(sessionStats.prompt))
 	if sessionStats.cached > 0 {
 		fmt.Fprintf(&b, " (%s cached)", fmtCount(sessionStats.cached))
@@ -352,6 +357,9 @@ func interactiveLoop(cfg *config, history []map[string]any, resume bool, keys <-
 	if !cmdCheckTrust(st) {
 		return
 	}
+	if cwd, err := os.Getwd(); err == nil {
+		mcpInit(context.Background(), cwd, isProjectTrusted(cwd))
+	}
 	if cfgKeyError(*cfg) == nil {
 		preload := *cfg
 		go func() { _, _ = listModels(context.Background(), preload) }()
@@ -424,11 +432,17 @@ func interactiveLoop(cfg *config, history []map[string]any, resume bool, keys <-
 				fmt.Fprintln(os.Stderr, red(fmt.Sprintf("compaction failed: %v", cerr)))
 			}
 		}
-		history = append(history, map[string]any{"role": "user", "content": line})
+		msg, attached := buildUserMessage(line)
+		if len(attached) > 0 {
+			fmt.Fprintln(os.Stderr, dim("attached: "+strings.Join(attached, ", ")))
+		}
+		history = append(history, msg)
 		var err error
+		undoBeginTurn()
 		cancelled, typed := underKeys(keys, func(ctx context.Context) {
 			err = run(ctx, &history, *cfg)
 		})
+		undoCommitTurn()
 		initial = typed // text typed during the run starts the next prompt
 		needNL()
 		if cancelled {

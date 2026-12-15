@@ -202,7 +202,7 @@ type provider struct {
 var provBuiltins = []provider{
 	{name: "opencode", label: "OpenCode Go", url: opencodeURL, extraKeyEnv: "OPENCODE_API_KEY", needsKey: true, builtin: true},
 	{name: "clinepass", label: "ClinePass", url: clinepassURL, keyEnv: "CLINE_API_KEY", extraKeyEnv: "CLINEPASS_API_KEY", needsKey: true, builtin: true},
-	{name: "codex", label: "Codex Subscription", url: codexURL, wire: "responses", oauth: true, needsKey: true, builtin: true},
+	{name: "codex", label: "ChatGPT Sub", url: codexURL, wire: "responses", oauth: true, needsKey: true, builtin: true},
 	{name: "supergrok", label: "SuperGrok", url: supergrokURL, oauth: true, needsKey: true, builtin: true},
 	{name: "openrouter", label: "OpenRouter", url: openrouterURL, keyEnv: "OPENROUTER_API_KEY", needsKey: true, builtin: true},
 }
@@ -564,7 +564,7 @@ func loadConfig() (config, error) {
 }
 
 // thinkLevels lists the thinking levels mini understands.
-var thinkLevels = []string{"off", "minimal", "low", "medium", "high", "xhigh", "max"}
+var thinkLevels = []string{"off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"}
 
 // thinkNormalize treats none as another word for off.
 func thinkNormalize(level string) string {

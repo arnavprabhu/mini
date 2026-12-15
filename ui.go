@@ -345,6 +345,15 @@ func footerLine(tot usage, steps int, d time.Duration, width int) string {
 	if tot.cost > 0 {
 		fmt.Fprintf(&b, " · $%.4f", tot.cost)
 	}
+	if tot.last > 0 {
+		lim := contextLimit()
+		pct := (tot.last * 100) / lim
+		if pct >= 80 {
+			fmt.Fprintf(&b, " · ctx %d%% (near compact)", pct)
+		} else {
+			fmt.Fprintf(&b, " · ctx %d%%", pct)
+		}
+	}
 	fmt.Fprintf(&b, " · %.1fs]", d.Seconds())
 	return dim(cutWidth(b.String(), width))
 }
@@ -489,6 +498,21 @@ func callHeader(c call, width int) string {
 		extra = fmt.Sprintf(" (%d %s)", n, word)
 	case c.name == "edit":
 		summary = shortPath(str(args, "path"), cwd, home)
+	case c.name == "grep":
+		summary = str(args, "pattern")
+		if p := str(args, "path"); p != "" {
+			extra = " (" + shortPath(p, cwd, home) + ")"
+		}
+	case c.name == "glob":
+		summary = str(args, "pattern")
+		if p := str(args, "path"); p != "" {
+			extra = " (" + shortPath(p, cwd, home) + ")"
+		}
+	case c.name == "agent":
+		summary = oneLine(str(args, "prompt"))
+		if ro, _ := args["read_only"].(bool); ro {
+			extra = " (read-only)"
+		}
 	case c.name == "search":
 		summary = str(args, "query")
 	case c.name == "fetch":
@@ -712,6 +736,10 @@ func resultPreview(c call, res string, width int) string {
 		}
 	case c.name == "read":
 		out = []string{dim(fmt.Sprintf("%d lines", len(textLines(res))))}
+	case c.name == "grep", c.name == "glob":
+		out = tailPreview(lines, 5, width)
+	case c.name == "agent":
+		out = tailPreview(lines, 3, width)
 	case c.name == "bash" || c.name == "code":
 		out = tailPreview(lines, 5, width)
 	case c.name == "search":

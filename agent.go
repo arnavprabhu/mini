@@ -21,7 +21,7 @@ func codemodeSection() string {
 	b.WriteString("Codemode: you have one tool, `code`, which runs a bash script. Do as much as possible per script:\n" +
 		"chain steps, loop, filter output, and print only what you need. These commands are available inside scripts:\n")
 	for _, t := range tools {
-		if t.name == "bash" || t.name == "code" {
+		if t.name == "bash" || t.name == "code" || t.name == "agent" {
 			continue
 		}
 		var parts []string
@@ -258,8 +258,10 @@ func runCall(ctx context.Context, c call) string {
 	if err := json.Unmarshal([]byte(c.arguments), &args); err != nil {
 		return "error: arguments are not valid JSON: " + err.Error()
 	}
-	if msg := checkArgs(*t, args); msg != "" {
-		return "error: " + msg
+	if mcpToolSchema(t.name) == nil {
+		if msg := checkArgs(*t, args); msg != "" {
+			return "error: " + msg
+		}
 	}
 	if ctx.Err() != nil {
 		return "[interrupted by the user]"
@@ -302,7 +304,9 @@ func readOnlyBatch(calls []call) bool {
 		return false
 	}
 	for _, c := range calls {
-		if c.name != "read" && c.name != "search" && c.name != "fetch" {
+		switch c.name {
+		case "read", "grep", "glob", "search", "fetch":
+		default:
 			return false
 		}
 	}
@@ -387,7 +391,129 @@ func compactedLine(n int) string {
 	return fmt.Sprintf("compacted %d %s", n, word)
 }
 
+type ctxKey int
+
+const (
+	ctxKeyConfig ctxKey = iota + 1
+	ctxKeySubagent
+)
+
+// subagentTools returns the tool list available to a single-turn subagent.
+// Nested agent calls are always excluded.
+func subagentTools(readOnly bool) []tool {
+	if readOnly {
+		var out []tool
+		for _, t := range tools {
+			switch t.name {
+			case "read", "grep", "glob", "search", "fetch":
+				out = append(out, t)
+			}
+		}
+		return out
+	}
+	var out []tool
+	for _, t := range offered() {
+		if t.name == "agent" {
+			continue
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
+var subagentRunner func(context.Context, config, string, bool) (string, error)
+
+func init() {
+	subagentRunner = runSubagent
+}
+
+// toolAgent runs an isolated single-turn subagent with fresh history and returns its final answer.
+func toolAgent(ctx context.Context, a map[string]any) (string, error) {
+	if sub, _ := ctx.Value(ctxKeySubagent).(bool); sub {
+		return "", errors.New("nested subagents are not allowed")
+	}
+	cfg, ok := ctx.Value(ctxKeyConfig).(config)
+	if !ok {
+		return "", errors.New("subagent requires an active model configuration")
+	}
+	prompt := strings.TrimSpace(str(a, "prompt"))
+	if prompt == "" {
+		return "", errors.New("prompt is required")
+	}
+	readOnly, _ := a["read_only"].(bool)
+	return subagentRunner(ctx, cfg, prompt, readOnly)
+}
+
+// runSubagent executes a scoped, silent child loop with isolated history and returns its final text.
+func runSubagent(ctx context.Context, cfg config, prompt string, readOnly bool) (string, error) {
+	subTools := subagentTools(readOnly)
+	allowed := map[string]bool{}
+	for _, t := range subTools {
+		allowed[t.name] = true
+	}
+	subCtx := context.WithValue(ctx, ctxKeySubagent, true)
+	subCtx = context.WithValue(subCtx, ctxKeyConfig, cfg)
+	history := []map[string]any{{"role": "user", "content": prompt}}
+	limit := stepLimit()
+	if limit > 30 {
+		limit = 30
+	}
+	var tot usage
+	defer func() {
+		// Accumulate token/cost usage without overwriting the parent's context size.
+		sessionStats.prompt += tot.prompt
+		sessionStats.completion += tot.completion
+		sessionStats.cached += tot.cached
+		sessionStats.cost += tot.cost
+	}()
+	noop := func(string) {}
+	for step := 0; step < limit; step++ {
+		if subCtx.Err() != nil {
+			return "", subCtx.Err()
+		}
+		text, reason, reasonField, calls, u, err := streamChatWithTools(subCtx, cfg, history, subTools, noop, noop)
+		tot.add(u)
+		if err != nil {
+			return "", err
+		}
+		history = append(history, assistantMessage(text, reason, reasonField, calls))
+		if len(calls) == 0 {
+			if strings.TrimSpace(text) == "" {
+				return "(no answer)", nil
+			}
+			return text, nil
+		}
+		results := make([]string, len(calls))
+		execOne := func(c call) string {
+			if !allowed[c.name] {
+				return "error: tool " + c.name + " is not available in this subagent"
+			}
+			return runCall(subCtx, c)
+		}
+		if readOnlyBatch(calls) {
+			var wg sync.WaitGroup
+			for i := range calls {
+				wg.Add(1)
+				go func(i int) {
+					defer wg.Done()
+					results[i] = execOne(calls[i])
+				}(i)
+			}
+			wg.Wait()
+		} else {
+			for i, c := range calls {
+				results[i] = execOne(c)
+			}
+		}
+		for _, m := range toolMessages(calls, results) {
+			history = append(history, m)
+		}
+	}
+	return "", fmt.Errorf("subagent step limit (%d) reached", limit)
+}
+
 func run(ctx context.Context, history *[]map[string]any, cfg config) error {
+	ctx = context.WithValue(ctx, ctxKeyConfig, cfg)
 	var tot usage
 	steps := 0
 	start := time.Now()

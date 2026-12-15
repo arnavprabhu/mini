@@ -99,6 +99,7 @@ func flagArgError(resume bool, prompt string, piped bool) error {
 
 // exitNow restores the console before exiting: os.Exit skips deferred calls.
 func exitNow(code int) {
+	mcpCloseAll()
 	sysOutputRestore()
 	os.Exit(code)
 }
@@ -118,6 +119,7 @@ func modelLine(m modelInfo) string {
 func main() {
 	sysOutputSetup()
 	defer sysOutputRestore()
+	defer mcpCloseAll()
 	if len(os.Args) > 1 {
 		if os.Args[1] == "update" {
 			target := ""
@@ -190,11 +192,18 @@ func main() {
 		exitNow(1)
 	}
 	if *providerFlag != "" {
-		if _, ok := findProvider(*providerFlag); !ok {
+		p, ok := findProvider(*providerFlag)
+		if !ok {
 			fmt.Fprintf(os.Stderr, "error: unknown provider %s\n", *providerFlag)
 			exitNow(1)
 		}
-		modelRef = *providerFlag + "/" + modelRef
+		if *list && modelRef == "" {
+			cfg.provider, cfg.baseURL, cfg.key = p.name, p.url, providerKey(p)
+		} else if modelRef == "" {
+			modelRef = p.name + "/"
+		} else if !strings.HasPrefix(modelRef, p.name+"/") {
+			modelRef = p.name + "/" + modelRef
+		}
 	}
 	if modelRef != "" {
 		if err := selectModel(&cfg, modelRef, false); err != nil && !errors.Is(err, errNoKey) {
@@ -209,9 +218,11 @@ func main() {
 		}
 	}
 	if *list {
-		if err := cfgKeyError(cfg); err != nil {
-			fmt.Fprintf(os.Stderr, "error: %v\n", err)
-			exitNow(1)
+		if cfg.provider != "openrouter" {
+			if err := cfgKeyError(cfg); err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				exitNow(1)
+			}
 		}
 		models, err := listModels(context.Background(), cfg)
 		if err != nil {
@@ -258,7 +269,11 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	history = append(history, map[string]any{"role": "user", "content": *prompt})
+	if cwd, err := os.Getwd(); err == nil {
+		mcpInit(ctx, cwd, isProjectTrusted(cwd))
+	}
+	msg, _ := buildUserMessage(*prompt)
+	history = append(history, msg)
 	if err := run(ctx, &history, cfg); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		exitNow(1)

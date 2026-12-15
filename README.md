@@ -97,7 +97,7 @@ saves an API key into the config file; `/logout` removes the stored credentials.
 |---|---|---|---|
 | `opencode` | OpenCode Go | `https://opencode.ai/inference/go/openai/v1` | `MINI_API_KEY`, `[opencode] key`, `OPENCODE_API_KEY`, or `~/.config/mini/key` |
 | `clinepass` | ClinePass | `https://api.cline.bot/api/v1` | `[clinepass] key`, `CLINE_API_KEY`, or `CLINEPASS_API_KEY` |
-| `codex` | Codex Subscription | `https://chatgpt.com/backend-api/codex` | ChatGPT OAuth (`/login codex`) or `~/.codex/auth.json` |
+| `codex` | ChatGPT Sub | `https://chatgpt.com/backend-api/codex` | ChatGPT OAuth (`/login codex`) or `~/.codex/auth.json` |
 | `supergrok` | SuperGrok | `https://cli-chat-proxy.grok.com/v1` | xAI OAuth device flow (`/login supergrok`) or `~/.grok/auth.json` |
 | `openrouter` | OpenRouter | `https://openrouter.ai/api/v1` | `[openrouter] key` or `OPENROUTER_API_KEY` |
 | custom `[name]` | Custom Provider | your Base URL (OpenAI format only) | its `key` (optional) |
@@ -140,9 +140,26 @@ and drops those flag overrides.
 | `read` | `path*`, `[offset]`, `[limit]` | numbered lines of a file, or a directory listing |
 | `write` | `path*`, `content*` | write a file, creating parent directories |
 | `edit` | `path*`, `old*`, `new*`, `[all]` | exact string replacement, tolerant of trailing spaces |
+| `grep` | `pattern*`, `[path]`, `[glob]`, `[ignore_case]` | search file contents with regex (uses `bgrep` by blood-lang.org, then `rg`, then pure Go) |
+| `glob` | `pattern*`, `[path]` | find files matching a glob pattern (uses `bgrep`, then `rg`, then pure Go) |
 | `search` | `query*` | web search (DuckDuckGo) |
 | `fetch` | `url*` | fetch a URL as readable text |
+| `agent` | `prompt*`, `[read_only]` | run an isolated single-turn subagent and return its final answer |
 | `code` | `script*`, `[timeout]` | run a bash script (codemode) |
+
+Additional tools can be loaded from stdio MCP servers configured in
+`~/.config/mini/mcp.json` or (for trusted folders) `.mini/mcp.json`:
+
+    {
+      "mcpServers": {
+        "name": { "command": "npx", "args": ["-y", "server-pkg"], "env": {} }
+      }
+    }
+
+In prompts, `@path` attaches files, directories or images (PNG, JPEG, GIF, WebP)
+directly to your message, `@clipboard` attaches a clipboard screenshot, and Tab
+completes `@path`. Prompt caching hints (`cache_control`) are sent automatically
+for Anthropic Claude models and Gemini on OpenRouter.
 
 ## Codemode
 
@@ -168,7 +185,7 @@ under your home starts with `~/`, and a leading `cd <working directory> && ` of
 a `bash` or `code` script is left out. The preview of an `edit` is a line diff:
 only the changed lines, removed ones in red with `-`, added ones in green with
 `+`, and one line of dim context around them. The footer sums up steps, tokens,
-cached tokens and time.
+cached tokens, context usage percentage (`ctx XX%`, warning near auto-compact) and time.
 
 ## Keys (interactive editor)
 
@@ -203,6 +220,7 @@ last 1000) across sessions. `/hotkeys` prints this key list.
 | `/fork` | fork before an earlier typed message and put its text in the next prompt |
 | `/clone` | copy the session to a new id and print it |
 | `/compact [instructions]` | summarize the history now, keeping what the instructions ask for |
+| `/undo` | revert file edits made in the last turn |
 | `/copy` | copy the last answer to the clipboard |
 | `/export [path]` | write the session as Markdown, or JSON lines when the path ends in `.jsonl` |
 | `/reload` | re-read the config file and rebuild the system prompt |

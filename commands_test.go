@@ -92,11 +92,15 @@ func cmdTestState(t *testing.T, c config, h []map[string]any) (*cmdState, chan b
 		sessActive, sessClock, systemPromptCache = oldSess, oldClock, oldPrompt
 		slashMenu, slashArgs, cmdCfg = oldMenu, oldArgs, oldCfg
 		sessionTrustChecked, sessionTrusted, activeSkills = oldTrustChecked, oldTrusted, oldSkills
+		undoClear()
+		mcpCloseAll()
 	})
 	codeMode, showReasoning, sessionStats = false, false, usage{}
 	sessActive, sessClock, systemPromptCache = sessCurrent{}, time.Time{}, ""
 	slashMenu, slashArgs, cmdCfg = nil, nil, nil
 	sessionTrustChecked, sessionTrusted, activeSkills = false, false, nil
+	undoClear()
+	mcpCloseAll()
 	if wd, err := os.Getwd(); err == nil {
 		_ = trustDir(wd)
 	}

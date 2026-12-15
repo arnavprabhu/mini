@@ -405,6 +405,14 @@ func edComplete(buf []rune, pos int, listDir func(string) []string) ([]rune, int
 				cands = append(cands, name)
 			}
 		}
+	} else if strings.HasPrefix(prefix, "@") {
+		raw := prefix[1:]
+		dir, base := filepath.Split(raw)
+		for _, name := range listDir(dir) {
+			if strings.HasPrefix(name, base) {
+				cands = append(cands, "@"+dir+name)
+			}
+		}
 	} else {
 		dir, base := filepath.Split(prefix)
 		for _, name := range listDir(dir) {

@@ -199,6 +199,7 @@ func toolRead(ctx context.Context, a map[string]any) (string, error) {
 
 func toolWrite(ctx context.Context, a map[string]any) (string, error) {
 	path, content := str(a, "path"), str(a, "content")
+	undoRecord(path)
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return "", err
 	}
@@ -334,6 +335,7 @@ func toolEdit(ctx context.Context, a map[string]any) (string, error) {
 		if all {
 			out = strings.ReplaceAll(s, old, newText)
 		}
+		undoRecord(path)
 		if err := os.WriteFile(path, []byte(out), 0644); err != nil {
 			return "", err
 		}
@@ -359,6 +361,7 @@ func toolEdit(ctx context.Context, a map[string]any) (string, error) {
 			prev = i + len(oldLines)
 		}
 		out = append(out, lines[prev:]...)
+		undoRecord(path)
 		if err := os.WriteFile(path, []byte(strings.Join(out, "\n")), 0644); err != nil {
 			return "", err
 		}
@@ -513,12 +516,26 @@ var tools = []tool{
 		{"new", "string", "replacement text", true},
 		{"all", "boolean", "replace every occurrence", false},
 	}, toolEdit},
+	{"grep", "Search file contents with regex (uses bgrep when installed)", []param{
+		{"pattern", "string", "regex pattern to search for", true},
+		{"path", "string", "file or directory to search (default .)", false},
+		{"glob", "string", "optional file glob filter, e.g. *.go", false},
+		{"ignore_case", "boolean", "case-insensitive search", false},
+	}, toolGrep},
+	{"glob", "Find files matching a glob pattern (uses bgrep when installed)", []param{
+		{"pattern", "string", "glob pattern, e.g. **/*.go", true},
+		{"path", "string", "directory to search (default .)", false},
+	}, toolGlob},
 	{"search", "Search the web", []param{
 		{"query", "string", "search query", true},
 	}, toolSearch},
 	{"fetch", "Fetch a URL as readable text", []param{
 		{"url", "string", "url to fetch", true},
 	}, toolFetch},
+	{"agent", "Run an isolated single-turn subagent with its own context and return its final answer", []param{
+		{"prompt", "string", "self-contained task for the subagent", true},
+		{"read_only", "boolean", "restrict subagent to read-only tools (default false)", false},
+	}, toolAgent},
 	{"code", "Run a bash script; every mini tool is available as a command", []param{
 		{"script", "string", "bash script to run", true},
 		{"timeout", "integer", "timeout in seconds (default 120)", false},
@@ -536,6 +553,9 @@ func offered() []tool {
 			out = append(out, t)
 		}
 	}
+	if !codeMode {
+		out = append(out, mcpTools()...)
+	}
 	return out
 }
 
@@ -544,6 +564,9 @@ func findTool(name string) *tool {
 		if tools[i].name == name {
 			return &tools[i]
 		}
+	}
+	if t, _ := mcpFindTool(name); t != nil {
+		return t
 	}
 	return nil
 }

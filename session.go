@@ -387,10 +387,23 @@ func sessClone(history []map[string]any) {
 // sessSummaryPrefix starts the content of a compaction summary message.
 const sessSummaryPrefix = "Summary of the conversation so far:"
 
-// sessContent returns the string content of a message, "" when it has none.
+// sessContent returns the string content of a message (or text parts of a multimodal message).
 func sessContent(m map[string]any) string {
-	text, _ := m["content"].(string)
-	return text
+	if text, ok := m["content"].(string); ok {
+		return text
+	}
+	if parts, ok := m["content"].([]any); ok {
+		var out []string
+		for _, p := range parts {
+			if pm, ok := p.(map[string]any); ok && str(pm, "type") == "text" {
+				if t := str(pm, "text"); t != "" {
+					out = append(out, t)
+				}
+			}
+		}
+		return strings.Join(out, "\n")
+	}
+	return ""
 }
 
 // sessIsBangContent reports whether content was written by a ! shell command.
@@ -405,8 +418,8 @@ func sessIsTypedUser(m map[string]any) bool {
 	if role, _ := m["role"].(string); role != "user" {
 		return false
 	}
-	content, ok := m["content"].(string)
-	if !ok {
+	content := sessContent(m)
+	if content == "" {
 		return false
 	}
 	return !strings.HasPrefix(content, sessSummaryPrefix) && !sessIsBangContent(content)
