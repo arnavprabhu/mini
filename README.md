@@ -231,3 +231,7 @@ workflow: it tests on Linux, macOS and Windows, arm64 and x86-64, then publishes
 a GitHub release with the nine files `mini-darwin-arm64`, `mini-darwin-amd64`,
 `mini-linux-arm64`, `mini-linux-amd64`, `mini-windows-arm64.exe`,
 `mini-windows-amd64.exe`, `checksums.txt`, `install.sh` and `install.ps1`.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
