@@ -52,7 +52,7 @@ func TestGrepAndGlobFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("toolGlob: %v", err)
 	}
-	if !strings.Contains(gout, "a.go") || !strings.Contains(gout, filepath.Join("sub", "b.go")) {
+	if !strings.Contains(gout, "a.go") || !strings.Contains(gout, "sub/b.go") {
 		t.Errorf("unexpected glob output:\n%s", gout)
 	}
 	if strings.Contains(gout, "note.txt") {
