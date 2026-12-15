@@ -14,6 +14,7 @@ const (
 	mdFenceStart        // inside a fence, at the start of a line
 	mdFenceBody         // inside a fence, in a content line
 	mdFenceClose        // the closing fence line
+	mdTable             // buffering consecutive | lines of a Markdown table
 )
 
 // mdRender is a streaming Markdown renderer for answer text on a terminal.
@@ -30,19 +31,21 @@ type mdRender struct {
 	fenceChar byte // '`' or '~'
 	fenceCyan bool // the cyan style of fence content is open
 
-	width      int    // terminal width; 0 means no wrapping
-	base       string // optional base ANSI style kept across resets (e.g. dim for reasoning)
-	baseOpen   bool   // whether base style is currently open on output
-	col        int    // display column of the current output line
-	lineIndent string // leading whitespace of the current input line
-	cont       string // continuation indent of the current input line (may contain ANSI)
-	contW      int    // visible display width of cont
-	hold       string // the current word, with its escape sequences
-	holdW      int    // display width of hold
-	spaces     string // spaces held before the next word
-	lineWords  int    // words written on the current output line
-	minWords   int    // words needed on the line before a wrap is allowed
-	noWrap     bool   // the current line is never wrapped (a table)
+	width      int      // terminal width; 0 means no wrapping
+	base       string   // optional base ANSI style kept across resets (e.g. dim for reasoning)
+	baseOpen   bool     // whether base style is currently open on output
+	col        int      // display column of the current output line
+	lineIndent string   // leading whitespace of the current input line
+	cont       string   // continuation indent of the current input line (may contain ANSI)
+	contW      int      // visible display width of cont
+	hold       string   // the current word, with its escape sequences
+	holdW      int      // display width of hold
+	spaces     string   // spaces held before the next word
+	lineWords  int      // words written on the current output line
+	minWords   int      // words needed on the line before a wrap is allowed
+	noWrap     bool     // the current line is never wrapped (a table)
+	tableLines []string // buffered lines while in mdTable
+	tableNL    bool     // whether the last buffered table line ended with '\n'
 }
 
 // md renders the answer text while it streams, when stdout is a terminal.
@@ -214,28 +217,202 @@ func isTableSepLine(line string) bool {
 	return strings.Contains(trimmed, "-") && strings.Contains(trimmed, "|")
 }
 
-// renderTableSep formats a table separator line with box-drawing characters.
-func renderTableSep(line string) string {
-	trimmed := strings.TrimSpace(line)
-	var b strings.Builder
-	b.WriteString("\x1b[2m")
-	for i := 0; i < len(trimmed); i++ {
-		switch trimmed[i] {
-		case '|':
-			switch {
-			case i == 0:
-				b.WriteString("├")
-			case i == len(trimmed)-1:
-				b.WriteString("┤")
-			default:
-				b.WriteString("┼")
-			}
-		case '-', ':', ' ', '\t':
-			b.WriteString("─")
+// splitTableRow splits a Markdown table row into trimmed cell strings, honoring escaped \|.
+func splitTableRow(line string) []string {
+	s := strings.TrimSpace(line)
+	s = strings.TrimPrefix(s, "|")
+	if strings.HasSuffix(s, "|") && !strings.HasSuffix(s, `\|`) {
+		s = s[:len(s)-1]
+	}
+	var cells []string
+	var cur strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) && s[i+1] == '|' {
+			cur.WriteByte('|')
+			i++
+			continue
+		}
+		if s[i] == '|' {
+			cells = append(cells, strings.TrimSpace(cur.String()))
+			cur.Reset()
+			continue
+		}
+		cur.WriteByte(s[i])
+	}
+	cells = append(cells, strings.TrimSpace(cur.String()))
+	return cells
+}
+
+// tableAlign constants for column alignment.
+const (
+	alignLeft = iota
+	alignCenter
+	alignRight
+)
+
+// parseTableAligns reads left/center/right alignment per column from the separator row.
+func parseTableAligns(sepLine string) []int {
+	cells := splitTableRow(sepLine)
+	aligns := make([]int, len(cells))
+	for i, c := range cells {
+		c = strings.TrimSpace(c)
+		left := strings.HasPrefix(c, ":")
+		right := strings.HasSuffix(c, ":")
+		switch {
+		case left && right:
+			aligns[i] = alignCenter
+		case right:
+			aligns[i] = alignRight
+		default:
+			aligns[i] = alignLeft
 		}
 	}
-	b.WriteString("\x1b[0m")
-	return b.String()
+	return aligns
+}
+
+// ansiDisplayWidth returns the visible terminal column width of s, skipping ANSI CSI sequences.
+func ansiDisplayWidth(s string) int {
+	w := 0
+	for i := 0; i < len(s); {
+		if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '[' {
+			j := i + 2
+			for j < len(s) && !(s[j] >= 0x40 && s[j] <= 0x7e) {
+				j++
+			}
+			if j < len(s) {
+				i = j + 1
+				continue
+			}
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		w += edWidth(r)
+		i += size
+	}
+	return w
+}
+
+// renderInlineText renders a single line of inline Markdown without wrapping, preserving base style.
+func renderInlineText(s, base string, bold bool) string {
+	r := mdRender{state: mdLine, base: base}
+	wrapBold := bold && !strings.Contains(s, "**") && !strings.Contains(s, "__")
+	if wrapBold {
+		r.bold = true
+	}
+	out := r.feed(s) + r.flush()
+	if base != "" {
+		out = strings.TrimSuffix(out, "\x1b[0m")
+		if wrapBold {
+			return "\x1b[1m" + out + "\x1b[0m" + base
+		}
+		return out + base
+	}
+	if wrapBold {
+		return "\x1b[1m" + strings.TrimSuffix(out, "\x1b[0m") + "\x1b[0m"
+	}
+	return out
+}
+
+// padCell pads rendered cell text of visible width visW to colW according to align.
+func padCell(rendered string, visW, colW, align int) string {
+	pad := colW - visW
+	if pad <= 0 {
+		return rendered
+	}
+	switch align {
+	case alignRight:
+		return strings.Repeat(" ", pad) + rendered
+	case alignCenter:
+		left := pad / 2
+		return strings.Repeat(" ", left) + rendered + strings.Repeat(" ", pad-left)
+	default:
+		return rendered + strings.Repeat(" ", pad)
+	}
+}
+
+// renderTable renders a buffered Markdown table (header + separator + body rows) as a box-drawn table.
+func renderTable(lines []string, base string) string {
+	if len(lines) < 2 {
+		return strings.Join(lines, "\n")
+	}
+	aligns := parseTableAligns(lines[1])
+	rows := make([][]string, 0, len(lines)-1)
+	rows = append(rows, splitTableRow(lines[0]))
+	for _, l := range lines[2:] {
+		rows = append(rows, splitTableRow(l))
+	}
+	cols := len(aligns)
+	for _, row := range rows {
+		if len(row) > cols {
+			cols = len(row)
+		}
+	}
+	for len(aligns) < cols {
+		aligns = append(aligns, alignLeft)
+	}
+	rendered := make([][]string, len(rows))
+	widths := make([][]int, len(rows))
+	colW := make([]int, cols)
+	for c := range colW {
+		colW[c] = 1
+	}
+	for rIdx, row := range rows {
+		rendered[rIdx] = make([]string, cols)
+		widths[rIdx] = make([]int, cols)
+		for c := 0; c < cols; c++ {
+			raw := ""
+			if c < len(row) {
+				raw = row[c]
+			}
+			cell := ""
+			if raw != "" {
+				cell = renderInlineText(raw, base, rIdx == 0)
+			}
+			w := ansiDisplayWidth(cell)
+			rendered[rIdx][c] = cell
+			widths[rIdx][c] = w
+			if w > colW[c] {
+				colW[c] = w
+			}
+		}
+	}
+
+	border := func(left, mid, right string) string {
+		var sb strings.Builder
+		sb.WriteString("\x1b[2m")
+		sb.WriteString(left)
+		for c, w := range colW {
+			if c > 0 {
+				sb.WriteString(mid)
+			}
+			sb.WriteString(strings.Repeat("─", w+2))
+		}
+		sb.WriteString(right)
+		sb.WriteString("\x1b[0m")
+		if base != "" {
+			sb.WriteString(base)
+		}
+		return sb.String()
+	}
+	bar := "\x1b[2m│\x1b[0m" + base
+
+	var out []string
+	out = append(out, border("┌", "┬", "┐"))
+	for rIdx := range rows {
+		var sb strings.Builder
+		sb.WriteString(bar)
+		for c := 0; c < cols; c++ {
+			sb.WriteByte(' ')
+			sb.WriteString(padCell(rendered[rIdx][c], widths[rIdx][c], colW[c], aligns[c]))
+			sb.WriteByte(' ')
+			sb.WriteString(bar)
+		}
+		out = append(out, sb.String())
+		if rIdx == 0 {
+			out = append(out, border("├", "┼", "┤"))
+		}
+	}
+	out = append(out, border("└", "┴", "┘"))
+	return strings.Join(out, "\n")
 }
 
 // tryLink tries to parse a Markdown link [label](url) at the start of m.buf.
@@ -311,34 +488,9 @@ func (m *mdRender) run(eof bool) string {
 			}
 			c := m.buf[0]
 			if c == '|' {
-				if m.width > 0 {
-					m.noWrap = true // a table line is never wrapped
-				}
-				nl := strings.IndexByte(m.buf, '\n')
-				if nl < 0 && !eof && onlyChars(m.buf, "|-: \t") && len(m.buf) < 512 {
-					return b.String()
-				}
-				lineEnd := len(m.buf)
-				if nl >= 0 {
-					lineEnd = nl
-				}
-				if isTableSepLine(m.buf[:lineEnd]) {
-					b.WriteString(renderTableSep(m.buf[:lineEnd]))
-					if m.base != "" {
-						b.WriteString(m.base)
-					}
-					if nl >= 0 {
-						m.buf = m.buf[nl+1:]
-						b.WriteByte('\n')
-						m.col, m.lineWords = 0, 0
-						m.lineIndent, m.cont, m.contW = "", "", 0
-						m.indented, m.noWrap, m.prevWord = false, false, false
-						continue
-					}
-					m.buf = ""
-					return b.String()
-				}
-				m.state = mdLine
+				m.tableLines = nil
+				m.tableNL = false
+				m.state = mdTable
 				continue
 			}
 			if m.width > 0 && c >= '0' && c <= '9' {
@@ -681,6 +833,73 @@ func (m *mdRender) run(eof bool) string {
 			m.fenceCyan = false
 			m.buf = m.buf[i+1:]
 			m.state = mdFenceStart
+		case mdTable:
+			flushTable := func() {
+				if len(m.tableLines) >= 2 {
+					b.WriteString(renderTable(m.tableLines, m.base))
+				} else if len(m.tableLines) == 1 {
+					b.WriteString(renderInlineText(m.tableLines[0], m.base, false))
+				}
+				if m.tableNL {
+					b.WriteByte('\n')
+				}
+				m.tableLines = nil
+				m.tableNL = false
+				m.col, m.lineWords = 0, 0
+				m.lineIndent, m.cont, m.contW = "", "", 0
+				m.indented, m.noWrap, m.prevWord = false, false, false
+				m.state = mdStart
+			}
+			if m.buf == "" {
+				if eof {
+					flushTable()
+				}
+				return b.String()
+			}
+			nl := strings.IndexByte(m.buf, '\n')
+			if nl < 0 && !eof {
+				return b.String()
+			}
+			line := m.buf
+			hasNL := false
+			if nl >= 0 {
+				line = m.buf[:nl]
+				hasNL = true
+			}
+			switch {
+			case len(m.tableLines) == 0:
+				m.tableLines = append(m.tableLines, line)
+				m.tableNL = hasNL
+				if hasNL {
+					m.buf = m.buf[nl+1:]
+				} else {
+					m.buf = ""
+				}
+			case len(m.tableLines) == 1:
+				if isTableSepLine(line) {
+					m.tableLines = append(m.tableLines, line)
+					m.tableNL = hasNL
+					if hasNL {
+						m.buf = m.buf[nl+1:]
+					} else {
+						m.buf = ""
+					}
+				} else {
+					flushTable()
+				}
+			default:
+				if strings.HasPrefix(strings.TrimSpace(line), "|") {
+					m.tableLines = append(m.tableLines, line)
+					m.tableNL = hasNL
+					if hasNL {
+						m.buf = m.buf[nl+1:]
+					} else {
+						m.buf = ""
+					}
+				} else {
+					flushTable()
+				}
+			}
 		}
 	}
 }

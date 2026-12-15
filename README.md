@@ -155,7 +155,7 @@ with the directory of the `mini` binary), so a script can chain, loop and filter
 Answer text (and thinking when enabled) is rendered as streaming Markdown on a
 terminal—headings, bold, italic, strikethrough, inline code, fenced code blocks,
 links, blockquotes, horizontal rules, task lists, bullets, numbered lists and
-table dividers—and written unchanged when piped; long lines are wrapped at word
+aligned box-drawn tables—and written unchanged when piped; long lines are wrapped at word
 boundaries, and the continuation lines of a bullet, numbered item or blockquote
 line up under its text. Thinking is hidden unless you turn it on (`-v`,
 `MINI_THINK=1`, `/reasoning on`, `/show-thinking on`, or `/settings`). While the

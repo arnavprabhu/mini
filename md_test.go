@@ -41,7 +41,32 @@ var mdCases = []struct{ in, want string }{
 	{"___\n", "\x1b[2m" + strings.Repeat("─", 16) + "\x1b[0m\n"},
 	{"- [ ] todo\n- [x] done\n+ plus\n", "☐ todo\n☑ done\n• plus\n"},
 	{"~~~\ncode\n~~~\n", "\x1b[2m~~~\x1b[0m\n\x1b[36mcode\x1b[0m\n\x1b[2m~~~\x1b[0m\n"},
-	{"| a | b |\n|---|---|\n", "| a | b |\n\x1b[2m├───┼───┤\x1b[0m\n"},
+	{
+		"| a | b |\n|---|---|\n",
+		"\x1b[2m┌───┬───┐\x1b[0m\n" +
+			"\x1b[2m│\x1b[0m \x1b[1ma\x1b[0m \x1b[2m│\x1b[0m \x1b[1mb\x1b[0m \x1b[2m│\x1b[0m\n" +
+			"\x1b[2m├───┼───┤\x1b[0m\n" +
+			"\x1b[2m└───┴───┘\x1b[0m\n",
+	},
+	{
+		"| Name | Value |\n|:---|---:|\n| `mini` | **42** |\n| go | 1000 |\n\nAfter table\n",
+		"\x1b[2m┌──────┬───────┐\x1b[0m\n" +
+			"\x1b[2m│\x1b[0m \x1b[1mName\x1b[0m \x1b[2m│\x1b[0m \x1b[1mValue\x1b[0m \x1b[2m│\x1b[0m\n" +
+			"\x1b[2m├──────┼───────┤\x1b[0m\n" +
+			"\x1b[2m│\x1b[0m \x1b[36mmini\x1b[0m \x1b[2m│\x1b[0m    \x1b[1m42\x1b[0m \x1b[2m│\x1b[0m\n" +
+			"\x1b[2m│\x1b[0m go   \x1b[2m│\x1b[0m  1000 \x1b[2m│\x1b[0m\n" +
+			"\x1b[2m└──────┴───────┘\x1b[0m\n" +
+			"\nAfter table\n",
+	},
+	{
+		"| Col |\n|:---:|\n| hi |\n| center |\n",
+		"\x1b[2m┌────────┐\x1b[0m\n" +
+			"\x1b[2m│\x1b[0m  \x1b[1mCol\x1b[0m   \x1b[2m│\x1b[0m\n" +
+			"\x1b[2m├────────┤\x1b[0m\n" +
+			"\x1b[2m│\x1b[0m   hi   \x1b[2m│\x1b[0m\n" +
+			"\x1b[2m│\x1b[0m center \x1b[2m│\x1b[0m\n" +
+			"\x1b[2m└────────┘\x1b[0m\n",
+	},
 }
 
 // renderAll feeds s in one piece.
@@ -232,5 +257,27 @@ func TestMdRenderBaseStyle(t *testing.T) {
 	want := "\x1b[2m\x1b[1mstep\x1b[0m\x1b[2m and \x1b[36mcode\x1b[0m\x1b[2m\n\x1b[0m"
 	if got != want {
 		t.Errorf("dim base:\n got %q\nwant %q", got, want)
+	}
+}
+
+func TestMdTableWideCharsAndEscapedPipe(t *testing.T) {
+	in := "| Key | Desc |\n|---|---|\n| a\\|b | 日本 |\n"
+	got := renderAll(in)
+	each := renderBytes(in)
+	if got != each {
+		t.Fatalf("chunking mismatch:\nall: %q\none: %q", got, each)
+	}
+	lines := strings.Split(strings.TrimSuffix(got, "\n"), "\n")
+	if len(lines) != 5 {
+		t.Fatalf("expected 5 table lines, got %d:\n%s", len(lines), got)
+	}
+	wantW := ansiDisplayWidth(lines[0])
+	for i, l := range lines {
+		if w := ansiDisplayWidth(l); w != wantW {
+			t.Errorf("line %d width = %d, want %d: %q", i, w, wantW, l)
+		}
+	}
+	if !strings.Contains(got, "a|b") {
+		t.Errorf("escaped pipe not preserved: %q", got)
 	}
 }
