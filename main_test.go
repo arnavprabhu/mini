@@ -542,9 +542,6 @@ MINI_MODEL=file-model
 key=stored-or
 model=stored-or-model
 
-[groq]
-url=https://groq.example/v1
-
 [zeta]
 url=https://zeta.example/v1
 key=z-key
@@ -564,7 +561,7 @@ url=https://ignored.example/v1
 	if len(all) != len(provBuiltins)+2 {
 		t.Fatalf("providers returned %d, want %d", len(all), len(provBuiltins)+2)
 	}
-	for i, want := range []string{"opencode", "openai", "openrouter", "deepseek", "groq", "gemini", "ollama", "lmstudio", "llamacpp"} {
+	for i, want := range []string{"opencode", "openrouter"} {
 		if all[i].name != want {
 			t.Errorf("built-in %d = %s, want %s", i, all[i].name, want)
 		}
@@ -573,12 +570,8 @@ url=https://ignored.example/v1
 		t.Errorf("custom order = %s, %s", all[len(all)-2].name, all[len(all)-1].name)
 	}
 	p, ok := findProvider("openrouter")
-	if !ok || p.key != "stored-or" || p.model != "stored-or-model" || p.url != "https://openrouter.ai/api/v1" || p.keyEnv != "OPENROUTER_API_KEY" || !p.needsKey || !p.builtin {
+	if !ok || p.key != "stored-or" || p.model != "stored-or-model" || p.url != openrouterURL || p.keyEnv != "OPENROUTER_API_KEY" || !p.needsKey || !p.builtin {
 		t.Errorf("openrouter = %+v ok=%v", p, ok)
-	}
-	p, ok = findProvider("groq")
-	if !ok || p.url != "https://groq.example/v1" || p.keyEnv != "GROQ_API_KEY" || !p.builtin {
-		t.Errorf("groq = %+v ok=%v", p, ok)
 	}
 	p, ok = findProvider("zeta")
 	if !ok || p.url != "https://zeta.example/v1" || p.key != "z-key" || p.model != "z-model" || p.keyEnv != "" || p.needsKey || p.builtin {
@@ -589,10 +582,6 @@ url=https://ignored.example/v1
 	}
 	if _, ok := findProvider("nope"); ok {
 		t.Error("unknown provider found")
-	}
-	ollama, _ := findProvider("ollama")
-	if ollama.needsKey || ollama.keyEnv != "" {
-		t.Errorf("ollama = %+v", ollama)
 	}
 }
 

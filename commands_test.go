@@ -168,7 +168,7 @@ func cmdTestConfig(t *testing.T, text string) {
 func TestMenuAndCompletion(t *testing.T) {
 	cfg := config{provider: "opencode", baseURL: "http://models", model: "m1", effort: "high", key: "k"}
 	st, _, _ := cmdTestState(t, cfg, nil)
-	cmdTestConfig(t, "[openai]\nkey=stored\n[opencode]\nurl=http://models\n")
+	cmdTestConfig(t, "[openrouter]\nkey=stored\n[opencode]\nurl=http://models\n")
 	modelCacheMu.Lock()
 	modelCache[cfg.baseURL] = []modelInfo{{id: "m1", levels: []string{"low", "high"}}, {id: "m2"}}
 	modelCacheMu.Unlock()
@@ -202,7 +202,7 @@ func TestMenuAndCompletion(t *testing.T) {
 		t.Errorf("slashNames = %v", slashNames)
 	}
 	got := slashArgs("/model")
-	for _, want := range []string{"m1", "m2", "opencode/", "openai/", "ollama/"} {
+	for _, want := range []string{"m1", "m2", "opencode/", "openrouter/"} {
 		if !containsString(got, want) {
 			t.Errorf("/model args %v missing %s", got, want)
 		}
@@ -212,11 +212,11 @@ func TestMenuAndCompletion(t *testing.T) {
 			t.Errorf("%s args = %v, want %v", cmd, a, b)
 		}
 	}
-	if !containsString(slashArgs("/login"), "opencode") || !containsString(slashArgs("/login"), "openai") {
+	if !containsString(slashArgs("/login"), "opencode") || !containsString(slashArgs("/login"), "openrouter") {
 		t.Errorf("/login args = %v", slashArgs("/login"))
 	}
-	if got := slashArgs("/logout"); len(got) != 1 || got[0] != "openai" {
-		t.Errorf("/logout args = %v, want [openai]", got)
+	if got := slashArgs("/logout"); len(got) != 1 || got[0] != "openrouter" {
+		t.Errorf("/logout args = %v, want [openrouter]", got)
 	}
 	if slashArgs("/help") != nil || slashArgs("/export") != nil {
 		t.Error("other commands should have nil argument completion")
@@ -371,11 +371,11 @@ func TestModelCommand(t *testing.T) {
 		srv2 := cmdTestModelServer(t, cmdTestModelsJSON("o1", "o2"))
 		cfg := config{provider: "opencode", baseURL: srv1.URL, model: "m1", effort: "high", key: "k"}
 		st, keys, e := cmdTestState(t, cfg, nil)
-		cmdTestConfig(t, fmt.Sprintf("MINI_PROVIDER=opencode\nMINI_MODEL=m1\n[opencode]\nurl=%s\n[openai]\nurl=%s\n", srv1.URL, srv2.URL))
+		cmdTestConfig(t, fmt.Sprintf("MINI_PROVIDER=opencode\nMINI_MODEL=m1\n[opencode]\nurl=%s\n[openrouter]\nurl=%s\n", srv1.URL, srv2.URL))
 		done := make(chan cmdOutcome, 1)
 		go func() { done <- cmdExec(st, "/model") }()
 		cmdTestWait(t, e.out, "model for opencode")
-		if !cmdTestContains(t, e.out, "no key") || !cmdTestContains(t, e.out, "openai/") {
+		if !cmdTestContains(t, e.out, "no key") || !cmdTestContains(t, e.out, "openrouter/") {
 			t.Errorf("provider row missing no key note: %q", e.out.String())
 		}
 		cmdTestSend(keys, "\x1b[B\r")
@@ -392,23 +392,23 @@ func TestModelCommand(t *testing.T) {
 		e.err.Reset()
 		go func() { done <- cmdExec(st, "/model") }()
 		cmdTestWait(t, e.out, "model for opencode")
-		cmdTestSend(keys, "openai/\r")
-		cmdTestWait(t, e.out, "API key for openai: ")
+		cmdTestSend(keys, "openrouter/\r")
+		cmdTestWait(t, e.out, "API key for openrouter: ")
 		cmdTestSend(keys, "okey\r")
-		cmdTestWait(t, e.out, "model for openai")
+		cmdTestWait(t, e.out, "model for openrouter")
 		cmdTestSend(keys, "o2\r")
 		select {
 		case <-done:
 		case <-time.After(3 * time.Second):
 			t.Fatal("provider switch timed out")
 		}
-		cmdTestWait(t, e.err, "logged in to openai (2 models)")
-		cmdTestWait(t, e.err, "model: openai/o2")
-		if st.cfg.provider != "openai" || st.cfg.model != "o2" || st.cfg.key != "okey" || st.cfg.baseURL != srv2.URL {
+		cmdTestWait(t, e.err, "logged in to openrouter (2 models)")
+		cmdTestWait(t, e.err, "model: openrouter/o2")
+		if st.cfg.provider != "openrouter" || st.cfg.model != "o2" || st.cfg.key != "okey" || st.cfg.baseURL != srv2.URL {
 			t.Errorf("switched cfg = %+v", st.cfg)
 		}
 		conf := cfgTestRead(t)
-		if !strings.Contains(conf, "MINI_PROVIDER=openai") || !strings.Contains(conf, "key=okey") {
+		if !strings.Contains(conf, "MINI_PROVIDER=openrouter") || !strings.Contains(conf, "key=okey") {
 			t.Errorf("switched config = %q", conf)
 		}
 	})
@@ -478,7 +478,7 @@ func TestLoginCommand(t *testing.T) {
 		cmdTestSend(keys, "\rtest-key\r")
 		cmdExec(st, "/login")
 		cmdTestWait(t, e.out, "add a custom provider")
-		if !cmdTestContains(t, e.out, "no key needed") || !cmdTestContains(t, e.out, "no key") {
+		if !cmdTestContains(t, e.out, "OpenAI format only") || !cmdTestContains(t, e.out, "no key") {
 			t.Errorf("login picker notes missing: %q", e.out.String())
 		}
 		cmdTestWait(t, e.err, "logged in to opencode (2 models)")
@@ -596,11 +596,11 @@ func TestLogoutCommand(t *testing.T) {
 	})
 	t.Run("arg and env fallback", func(t *testing.T) {
 		srv := cmdTestModelServer(t, cmdTestModelsJSON("m1"))
-		st, _, e := cmdTestState(t, config{provider: "openai", baseURL: srv.URL, model: "m1", effort: "high", key: "old"}, nil)
-		cmdTestConfig(t, fmt.Sprintf("[openai]\nurl=%s\nkey=old\n", srv.URL))
-		t.Setenv("OPENAI_API_KEY", "env-key")
-		cmdExec(st, "/logout openai")
-		cmdTestWait(t, e.err, "logged out of openai")
+		st, _, e := cmdTestState(t, config{provider: "openrouter", baseURL: srv.URL, model: "m1", effort: "high", key: "old"}, nil)
+		cmdTestConfig(t, fmt.Sprintf("[openrouter]\nurl=%s\nkey=old\n", srv.URL))
+		t.Setenv("OPENROUTER_API_KEY", "env-key")
+		cmdExec(st, "/logout openrouter")
+		cmdTestWait(t, e.err, "logged out of openrouter")
 		cmdTestWait(t, e.err, "still comes from the environment")
 		if st.cfg.key != "env-key" || strings.Contains(cfgTestRead(t), "key=old") {
 			t.Errorf("cfg=%+v config=%q", st.cfg, cfgTestRead(t))
@@ -637,7 +637,7 @@ func TestCompactCopyExportReloadHotkeys(t *testing.T) {
 		if len(*st.history) != 1 || !strings.HasPrefix((*st.history)[0]["content"].(string), sessSummaryPrefix) {
 			t.Errorf("history after compact = %v", *st.history)
 		}
-		blocked, _, e2 := cmdTestState(t, config{provider: "openai", baseURL: "http://127.0.0.1:1", model: "m", effort: "high"},
+		blocked, _, e2 := cmdTestState(t, config{provider: "openrouter", baseURL: "http://127.0.0.1:1", model: "m", effort: "high"},
 			[]map[string]any{{"role": "user", "content": "keep"}})
 		cmdExec(blocked, "/compact")
 		cmdTestWait(t, e2.err, "no API key")

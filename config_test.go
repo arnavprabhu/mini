@@ -19,7 +19,7 @@ func cfgTestSetup(t *testing.T) string {
 	t.Cleanup(func() { settings = nil })
 	for _, name := range []string{
 		"MINI_PROVIDER", "MINI_BASE_URL", "MINI_MODEL", "MINI_EFFORT", "MINI_API_KEY",
-		"OPENCODE_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "DEEPSEEK_API_KEY", "GROQ_API_KEY", "GEMINI_API_KEY",
+		"OPENCODE_API_KEY", "OPENROUTER_API_KEY",
 	} {
 		t.Setenv(name, "")
 	}
@@ -118,18 +118,17 @@ MINI_API_KEY=file-top-key
 key=section-key
 model=stored-model
 `)
-		t.Setenv("MINI_PROVIDER", "groq")
+		t.Setenv("MINI_PROVIDER", "openrouter")
 		t.Setenv("MINI_BASE_URL", "https://env-base/v1")
 		t.Setenv("MINI_MODEL", "env-model")
 		t.Setenv("MINI_EFFORT", "max")
 		t.Setenv("MINI_API_KEY", "env-key")
-		t.Setenv("GROQ_API_KEY", "groq-env-key")
 		cfg, err := loadConfig()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if cfg.provider != "groq" || cfg.baseURL != "https://env-base/v1" ||
-			cfg.model != "env-model" || cfg.effort != "max" || cfg.key != "groq-env-key" {
+		if cfg.provider != "openrouter" || cfg.baseURL != "https://env-base/v1" ||
+			cfg.model != "env-model" || cfg.effort != "max" || cfg.key != "section-key" {
 			t.Errorf("cfg = %+v", cfg)
 		}
 	})
@@ -153,17 +152,17 @@ model=stored-model
 	})
 	t.Run("provider env key", func(t *testing.T) {
 		cfgTestSetup(t)
-		cfgTestWrite(t, `MINI_PROVIDER=openai
+		cfgTestWrite(t, `MINI_PROVIDER=openrouter
 
-[openai]
+[openrouter]
 model=gpt-x
 `)
-		t.Setenv("OPENAI_API_KEY", "sk-env-key")
+		t.Setenv("OPENROUTER_API_KEY", "sk-env-key")
 		cfg, err := loadConfig()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if cfg.provider != "openai" || cfg.baseURL != "https://api.openai.com/v1" ||
+		if cfg.provider != "openrouter" || cfg.baseURL != openrouterURL ||
 			cfg.model != "gpt-x" || cfg.key != "sk-env-key" {
 			t.Errorf("cfg = %+v", cfg)
 		}
@@ -231,16 +230,16 @@ func TestLoadConfigLegacy(t *testing.T) {
 	})
 	t.Run("missing key called out", func(t *testing.T) {
 		cfgTestSetup(t)
-		t.Setenv("MINI_PROVIDER", "openai")
+		t.Setenv("MINI_PROVIDER", "openrouter")
 		cfg, err := loadConfig()
 		if !errors.Is(err, errNoKey) {
 			t.Fatalf("err = %v, want errNoKey", err)
 		}
-		want := "no API key for openai: run mini and use /login, or set OPENAI_API_KEY"
+		want := "no API key for openrouter: run mini and use /login, or set OPENROUTER_API_KEY"
 		if err.Error() != want {
 			t.Errorf("err = %q, want %q", err, want)
 		}
-		if cfg.provider != "openai" || cfg.baseURL != "https://api.openai.com/v1" || cfg.key != "" {
+		if cfg.provider != "openrouter" || cfg.baseURL != openrouterURL || cfg.key != "" {
 			t.Errorf("cfg = %+v", cfg)
 		}
 	})
@@ -335,28 +334,28 @@ model=other-model
 	}
 	cfgTestMode(t)
 
-	if err := saveProvider(provider{name: "openai", url: "https://api.openai.com/v1", key: "sk-test", model: "gpt-x", builtin: true}); err != nil {
+	if err := saveProvider(provider{name: "openrouter", url: openrouterURL, key: "sk-test", model: "gpt-x", builtin: true}); err != nil {
 		t.Fatal(err)
 	}
 	got = cfgTestRead(t)
-	start := strings.Index(got, "[openai]")
+	start := strings.Index(got, "[openrouter]")
 	if start < 0 {
-		t.Fatalf("openai section missing:\n%s", got)
+		t.Fatalf("openrouter section missing:\n%s", got)
 	}
 	sec := got[start:]
 	if strings.Contains(sec, "url=") {
 		t.Errorf("built-in default url written:\n%s", got)
 	}
 	if !strings.Contains(sec, "key=sk-test") || !strings.Contains(sec, "model=gpt-x") {
-		t.Errorf("openai fields missing:\n%s", got)
+		t.Errorf("openrouter fields missing:\n%s", got)
 	}
 
-	if err := saveProvider(provider{name: "openai", url: "https://alt.openai/v1", key: "sk-test", model: "gpt-y", builtin: true}); err != nil {
+	if err := saveProvider(provider{name: "openrouter", url: "https://alt.openrouter/v1", key: "sk-test", model: "gpt-y", builtin: true}); err != nil {
 		t.Fatal(err)
 	}
 	got = cfgTestRead(t)
-	if !strings.Contains(got, "url=https://alt.openai/v1") || !strings.Contains(got, "model=gpt-y") {
-		t.Errorf("updated openai section wrong:\n%s", got)
+	if !strings.Contains(got, "url=https://alt.openrouter/v1") || !strings.Contains(got, "model=gpt-y") {
+		t.Errorf("updated openrouter section wrong:\n%s", got)
 	}
 
 	if err := saveProvider(provider{name: "small"}); err == nil {
@@ -654,13 +653,13 @@ func TestSelectModelAllOrNothing(t *testing.T) {
 	cfgTestSetup(t)
 	cfgTestWrite(t, "# keep\nMINI_MODEL=old\n")
 	modelCacheMu.Lock()
-	modelCache["https://api.openai.com/v1"] = []modelInfo{{id: "gpt-x", levels: []string{"low", "high"}}}
+	modelCache[openrouterURL] = []modelInfo{{id: "gpt-x", levels: []string{"low", "high"}}}
 	modelCacheMu.Unlock()
-	t.Setenv("OPENAI_API_KEY", "oa-key")
-	before := config{provider: "opencode", baseURL: "https://opencode.ai/inference/go/openai/v1", model: "old", effort: "xhigh", key: "k"}
+	t.Setenv("OPENROUTER_API_KEY", "or-key")
+	before := config{provider: "opencode", baseURL: opencodeURL, model: "old", effort: "xhigh", key: "k"}
 	cfg := before
 	fileBefore := cfgTestRead(t)
-	if err := selectModel(&cfg, "openai/gpt-x:max", true); err == nil {
+	if err := selectModel(&cfg, "openrouter/gpt-x:max", true); err == nil {
 		t.Fatal("disallowed level accepted")
 	}
 	if cfg != before {
@@ -674,18 +673,18 @@ func TestSelectModelAllOrNothing(t *testing.T) {
 func TestSelectModelClampsAndSavesLevel(t *testing.T) {
 	cfgTestSetup(t)
 	modelCacheMu.Lock()
-	modelCache["https://api.openai.com/v1"] = []modelInfo{{id: "gpt-x", levels: []string{"low", "high", "max"}}}
+	modelCache[openrouterURL] = []modelInfo{{id: "gpt-x", levels: []string{"low", "high", "max"}}}
 	modelCacheMu.Unlock()
-	t.Setenv("OPENAI_API_KEY", "oa-key")
+	t.Setenv("OPENROUTER_API_KEY", "or-key")
 	cfg := config{provider: "opencode", baseURL: "u", model: "old", effort: "xhigh", key: "k"}
-	if err := selectModel(&cfg, "openai/gpt-x", true); err != nil {
+	if err := selectModel(&cfg, "openrouter/gpt-x", true); err != nil {
 		t.Fatal(err)
 	}
-	if cfg.provider != "openai" || cfg.model != "gpt-x" || cfg.effort != "high" {
+	if cfg.provider != "openrouter" || cfg.model != "gpt-x" || cfg.effort != "high" {
 		t.Errorf("cfg = %+v", cfg)
 	}
 	got := cfgTestRead(t)
-	for _, want := range []string{"MINI_PROVIDER=openai", "MINI_MODEL=gpt-x", "MINI_EFFORT=high", "model=gpt-x"} {
+	for _, want := range []string{"MINI_PROVIDER=openrouter", "MINI_MODEL=gpt-x", "MINI_EFFORT=high", "model=gpt-x"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in:\n%s", want, got)
 		}

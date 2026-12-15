@@ -366,7 +366,7 @@ func cmdLogin(st *cmdState, arg string) {
 		}
 		items = append(items, pickItem{p.name, head + " · " + status})
 	}
-	items = append(items, pickItem{"add a custom provider", "name, base URL and optional key"})
+	items = append(items, pickItem{"add a custom provider", "Base URL + optional API key (OpenAI format only)"})
 	idx, ok := pickOne(st.keys, os.Stdout, "provider login", items, current, termWidth())
 	if !ok {
 		return

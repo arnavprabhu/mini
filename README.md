@@ -85,21 +85,14 @@ the default. Provider sections follow the top settings:
     model=<model-id>
 
 A `[provider]` section has `url`, `key` and `model`. Built-in providers are
-below; any other section with a `url` is a custom provider. `/login` saves a
-key into the config file and `/logout` removes the stored key.
+below; any other section with a `url` is a custom OpenAI-compatible provider.
+`/login` saves a key into the config file and `/logout` removes the stored key.
 
-| provider | base URL | key |
-|---|---|---|
-| `opencode` | `https://opencode.ai/inference/go/openai/v1` | `MINI_API_KEY`, `[opencode] key`, `OPENCODE_API_KEY`, or `~/.config/mini/key` |
-| `openai` | `https://api.openai.com/v1` | `[openai] key` or `OPENAI_API_KEY` |
-| `openrouter` | `https://openrouter.ai/api/v1` | `[openrouter] key` or `OPENROUTER_API_KEY` |
-| `deepseek` | `https://api.deepseek.com/v1` | `[deepseek] key` or `DEEPSEEK_API_KEY` |
-| `groq` | `https://api.groq.com/openai/v1` | `[groq] key` or `GROQ_API_KEY` |
-| `gemini` | `https://generativelanguage.googleapis.com/v1beta/openai` | `[gemini] key` or `GEMINI_API_KEY` |
-| `ollama` | `http://localhost:11434/v1` | none needed |
-| `lmstudio` | `http://localhost:1234/v1` | none needed |
-| `llamacpp` | `http://localhost:8080/v1` | none needed |
-| custom `[name]` | its `url` | its `key` (optional) |
+| provider | name | base URL | auth |
+|---|---|---|---|
+| `opencode` | OpenCode Go | `https://opencode.ai/inference/go/openai/v1` | `MINI_API_KEY`, `[opencode] key`, `OPENCODE_API_KEY`, or `~/.config/mini/key` |
+| `openrouter` | OpenRouter | `https://openrouter.ai/api/v1` | `[openrouter] key` or `OPENROUTER_API_KEY` |
+| custom `[name]` | Custom Provider | your Base URL (OpenAI format only) | its `key` (optional) |
 
 For `opencode` (OpenCode Go) the key comes from `MINI_API_KEY`, then `[opencode] key`,
 then `OPENCODE_API_KEY`, then a top-level `MINI_API_KEY`, then `~/.config/mini/key`. Other providers use their

@@ -108,12 +108,12 @@ func TestSelectModel(t *testing.T) {
 	})
 	t.Run("level suffix", func(t *testing.T) {
 		cfgTestSetup(t)
-		t.Setenv("OPENAI_API_KEY", "oa-key")
+		t.Setenv("OPENROUTER_API_KEY", "or-key")
 		cfg := config{provider: "opencode", baseURL: "u", model: "old", effort: "low", key: "k"}
-		if err := selectModel(&cfg, "openai/gpt-5:high", false); err != nil {
+		if err := selectModel(&cfg, "openrouter/gpt-5:high", false); err != nil {
 			t.Fatal(err)
 		}
-		if cfg.provider != "openai" || cfg.model != "gpt-5" || cfg.effort != "high" || cfg.key != "oa-key" {
+		if cfg.provider != "openrouter" || cfg.model != "gpt-5" || cfg.effort != "high" || cfg.key != "or-key" {
 			t.Errorf("cfg = %+v", cfg)
 		}
 	})
@@ -170,7 +170,7 @@ func TestSelectModel(t *testing.T) {
 		cfgTestSetup(t)
 		before := config{provider: "opencode", baseURL: "u", model: "old", effort: "high", key: "k"}
 		cfg := before
-		err := selectModel(&cfg, "openai/", false)
+		err := selectModel(&cfg, "openrouter/", false)
 		if err == nil || !strings.Contains(err.Error(), "pick a model") {
 			t.Fatalf("err = %v, want pick a model", err)
 		}
@@ -201,7 +201,8 @@ url=https://llm.example.com/v1
 key=abc
 model=big-model
 
-[ollama]
+[local]
+url=http://localhost:11434/v1
 model=llama3
 `)
 		cfg := config{provider: "opencode", baseURL: "u", model: "old", effort: "high", key: "k"}
@@ -212,12 +213,12 @@ model=llama3
 			cfg.model != "big-model" || cfg.key != "abc" || cfg.effort != "low" {
 			t.Errorf("work cfg = %+v", cfg)
 		}
-		if err := selectModel(&cfg, "ollama/", false); err != nil {
+		if err := selectModel(&cfg, "local/", false); err != nil {
 			t.Fatal(err)
 		}
-		if cfg.provider != "ollama" || cfg.baseURL != "http://localhost:11434/v1" ||
+		if cfg.provider != "local" || cfg.baseURL != "http://localhost:11434/v1" ||
 			cfg.model != "llama3" || cfg.key != "" {
-			t.Errorf("ollama cfg = %+v", cfg)
+			t.Errorf("local cfg = %+v", cfg)
 		}
 	})
 	t.Run("stored key beats environment", func(t *testing.T) {

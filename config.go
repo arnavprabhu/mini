@@ -194,17 +194,10 @@ type provider struct {
 	needsKey, builtin            bool
 }
 
-// provBuiltins lists the built-in providers in their display order.
+// provBuiltins lists the built-in first-class providers in their display order.
 var provBuiltins = []provider{
 	{name: "opencode", label: "OpenCode Go", url: opencodeURL, extraKeyEnv: "OPENCODE_API_KEY", needsKey: true, builtin: true},
-	{name: "openai", url: "https://api.openai.com/v1", keyEnv: "OPENAI_API_KEY", needsKey: true, builtin: true},
 	{name: "openrouter", label: "OpenRouter", url: openrouterURL, keyEnv: "OPENROUTER_API_KEY", needsKey: true, builtin: true},
-	{name: "deepseek", url: "https://api.deepseek.com/v1", keyEnv: "DEEPSEEK_API_KEY", needsKey: true, builtin: true},
-	{name: "groq", url: "https://api.groq.com/openai/v1", keyEnv: "GROQ_API_KEY", needsKey: true, builtin: true},
-	{name: "gemini", url: "https://generativelanguage.googleapis.com/v1beta/openai", keyEnv: "GEMINI_API_KEY", needsKey: true, builtin: true},
-	{name: "ollama", url: "http://localhost:11434/v1", needsKey: false, builtin: true},
-	{name: "lmstudio", url: "http://localhost:1234/v1", needsKey: false, builtin: true},
-	{name: "llamacpp", url: "http://localhost:8080/v1", needsKey: false, builtin: true},
 }
 
 // provValidName reports whether name is a valid lower-case provider section name.
