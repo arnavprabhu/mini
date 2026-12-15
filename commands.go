@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,8 +21,8 @@ type cmdSpec struct {
 var cmdSpecs = []cmdSpec{
 	{"/model", "select a model", nil},
 	{"/thinking", "set the thinking level", []string{"/effort"}},
-	{"/login", "save a provider API key", nil},
-	{"/logout", "remove a saved provider key", nil},
+	{"/login", "sign in to a provider or add a custom one", nil},
+	{"/logout", "remove saved provider credentials", nil},
 	{"/settings", "change settings", nil},
 	{"/new", "start a new session", []string{"/clear"}},
 	{"/resume", "resume a saved session", nil},
@@ -298,7 +299,11 @@ func cmdModelPick(st *cmdState, active config) bool {
 				note = p.label
 			}
 			if p.needsKey && providerKey(p) == "" {
-				note += " · no key"
+				if p.oauth {
+					note += " · not signed in"
+				} else {
+					note += " · no key"
+				}
 			}
 			items = append(items, pickItem{p.name + "/", note})
 		}
@@ -315,13 +320,19 @@ func cmdModelPick(st *cmdState, active config) bool {
 		}
 		p := others[idx-len(models)]
 		if p.needsKey && providerKey(p) == "" {
-			key, ok := readSecret(st.keys, os.Stdout, "API key for "+p.name+": ")
-			if !ok || strings.TrimSpace(key) == "" {
-				return false
-			}
-			p.key = strings.TrimSpace(key)
-			if !cmdLoginSave(st, p) {
-				return false
+			if p.oauth {
+				if !cmdLoginOAuth(st, p) {
+					return false
+				}
+			} else {
+				key, ok := readSecret(st.keys, os.Stdout, "API key for "+p.name+": ")
+				if !ok || strings.TrimSpace(key) == "" {
+					return false
+				}
+				p.key = strings.TrimSpace(key)
+				if !cmdLoginSave(st, p) {
+					return false
+				}
 			}
 		}
 		if np, ok := findProvider(p.name); ok {
@@ -358,11 +369,20 @@ func cmdLogin(st *cmdState, arg string) {
 		if p.label != "" {
 			head = p.label
 		}
-		status := "no key needed"
-		if providerKey(p) != "" {
-			status = "key set"
-		} else if p.needsKey {
-			status = "no key"
+		var status string
+		if p.oauth {
+			if providerKey(p) != "" {
+				status = "OAuth · signed in"
+			} else {
+				status = "OAuth · not signed in"
+			}
+		} else {
+			status = "no key needed"
+			if providerKey(p) != "" {
+				status = "key set"
+			} else if p.needsKey {
+				status = "no key"
+			}
 		}
 		items = append(items, pickItem{p.name, head + " · " + status})
 	}
@@ -378,8 +398,18 @@ func cmdLogin(st *cmdState, arg string) {
 	cmdLoginProvider(st, all[idx])
 }
 
-// cmdLoginProvider asks for a provider's key, saves it, checks it and makes it current.
+// cmdLoginProvider authenticates with p (OAuth or API key), checks it and makes it current.
 func cmdLoginProvider(st *cmdState, p provider) bool {
+	if p.oauth {
+		if !cmdLoginOAuth(st, p) {
+			return false
+		}
+		if np, ok := findProvider(p.name); ok {
+			p = np
+		}
+		cmdMakeCurrent(st, p)
+		return true
+	}
 	prompt := "API key for " + p.name + ": "
 	if !p.needsKey {
 		prompt = "API key for " + p.name + " (optional, Enter to skip): "
@@ -400,6 +430,94 @@ func cmdLoginProvider(st *cmdState, p provider) bool {
 	}
 	cmdMakeCurrent(st, p)
 	return true
+}
+
+// cmdLoginOAuth signs in to an OAuth subscription provider.
+func cmdLoginOAuth(st *cmdState, p provider) bool {
+	if extTok, extPath, ok := oauthExternalToken(p.name); ok && !oauthHasSavedToken(p.name) {
+		items := []pickItem{
+			{"use existing CLI login", extPath},
+			{"sign in with browser", "OAuth sign-in for " + p.label},
+		}
+		idx, picked := pickOne(st.keys, os.Stdout, p.label+" sign-in", items, 0, termWidth())
+		if !picked {
+			return false
+		}
+		if idx == 0 {
+			if err := oauthSaveToken(p.name, extTok); err != nil {
+				cmdErr(err)
+				return false
+			}
+			cmdOAuthVerify(st, p)
+			return true
+		}
+	}
+	var tok oauthToken
+	var err error
+	switch p.name {
+	case "codex":
+		verifier, challenge, state, perr := pkcePair()
+		if perr != nil {
+			cmdErr(perr)
+			return false
+		}
+		authURL := codexBuildAuthURL(challenge, state)
+		ln, lerr := net.Listen("tcp", codexRedirectAddr)
+		if lerr == nil {
+			cancelled, typed := underKeys(st.keys, func(ctx context.Context) {
+				uiWait("waiting for browser sign-in")
+				defer uiWait("")
+				tok, err = codexOAuthWait(ctx, ln, os.Stderr, verifier, state, authURL)
+			})
+			if typed != "" {
+				st.initial += typed
+			}
+			if cancelled {
+				fmt.Fprintln(os.Stderr, "interrupted")
+				return false
+			}
+		} else {
+			fmt.Fprintf(os.Stderr, "Open this URL to sign in with Codex Subscription:\n  %s\n", authURL)
+			_ = openBrowserFn(authURL)
+			raw, ok := readLine(st.keys, os.Stdout, "paste redirect URL or code: ", "", nil, termWidth())
+			if !ok {
+				return false
+			}
+			var code string
+			code, err = parseAuthCallback(raw, state)
+			if err == nil {
+				uiWait("exchanging token")
+				tok, err = codexExchangeCode(context.Background(), code, verifier)
+				uiWait("")
+			}
+		}
+	default:
+		cmdErr(fmt.Errorf("provider %s does not support OAuth sign-in", p.name))
+		return false
+	}
+	if err != nil {
+		cmdErr(err)
+		return false
+	}
+	if err := oauthSaveToken(p.name, tok); err != nil {
+		cmdErr(err)
+		return false
+	}
+	cmdOAuthVerify(st, p)
+	return true
+}
+
+// cmdOAuthVerify checks a newly saved OAuth token by listing models and prints the outcome.
+func cmdOAuthVerify(st *cmdState, p provider) {
+	c := config{provider: p.name, baseURL: p.url, key: providerKey(p)}
+	uiWait("checking login")
+	models, err := listModels(context.Background(), c)
+	uiWait("")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, red(fmt.Sprintf("error: %v; credentials were saved; /logout %s removes them", err, p.name)))
+		return
+	}
+	fmt.Fprintf(os.Stderr, "logged in to %s (%d models)\n", p.name, len(models))
 }
 
 // cmdLoginSave saves a provider, checks its key by listing models, and reports the result.
@@ -481,7 +599,7 @@ func cmdLogout(st *cmdState, arg string) {
 	var names []string
 	current := -1
 	for _, p := range providers() {
-		if p.key == "" {
+		if !providerHasSavedAuth(p) {
 			continue
 		}
 		if p.name == st.cfg.provider {
@@ -495,7 +613,7 @@ func cmdLogout(st *cmdState, arg string) {
 		names = append(names, p.name)
 	}
 	if len(items) == 0 {
-		fmt.Fprintln(os.Stderr, "no saved provider keys")
+		fmt.Fprintln(os.Stderr, "no saved provider credentials")
 		return
 	}
 	idx, ok := pickOne(st.keys, os.Stdout, "log out of a provider", items, current, termWidth())
@@ -505,7 +623,7 @@ func cmdLogout(st *cmdState, arg string) {
 	cmdLogoutName(st, names[idx])
 }
 
-// cmdLogoutName removes a provider's stored key and updates the current key if needed.
+// cmdLogoutName removes a provider's stored key/OAuth token and updates the current key if needed.
 func cmdLogoutName(st *cmdState, name string) {
 	p, ok := findProvider(name)
 	if !ok {
@@ -517,10 +635,18 @@ func cmdLogoutName(st *cmdState, name string) {
 		cmdErr(err)
 		return
 	}
+	if p.oauth {
+		hadOAuth, err := oauthDeleteToken(name)
+		if err != nil {
+			cmdErr(err)
+			return
+		}
+		had = had || hadOAuth
+	}
 	if had {
 		fmt.Fprintf(os.Stderr, "logged out of %s\n", name)
 	} else {
-		fmt.Fprintf(os.Stderr, "no saved key for %s\n", name)
+		fmt.Fprintf(os.Stderr, "no saved credentials for %s\n", name)
 	}
 	if name != st.cfg.provider {
 		return
@@ -532,6 +658,12 @@ func cmdLogoutName(st *cmdState, name string) {
 	}
 	st.cfg.key = providerKey(p)
 	if st.cfg.key != "" {
+		if p.oauth {
+			if _, extPath, ok := oauthExternalToken(name); ok {
+				fmt.Fprintf(os.Stderr, "credentials for %s still come from %s\n", name, extPath)
+				return
+			}
+		}
 		fmt.Fprintf(os.Stderr, "key for %s still comes from the environment or ~/.config/mini/key\n", name)
 	}
 }
@@ -588,7 +720,11 @@ func cmdSettings(st *cmdState) {
 		}
 		loginNote := st.cfg.provider
 		if p, ok := findProvider(st.cfg.provider); ok && p.needsKey && st.cfg.key == "" {
-			loginNote += " · no key"
+			if p.oauth {
+				loginNote += " · not signed in"
+			} else {
+				loginNote += " · no key"
+			}
 		}
 		items := []pickItem{
 			{"model", st.cfg.provider + "/" + st.cfg.model},

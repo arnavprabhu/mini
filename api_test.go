@@ -498,7 +498,7 @@ func TestThinkClamp(t *testing.T) {
 
 func TestOpenRouterHeaders(t *testing.T) {
 	req, _ := http.NewRequest("POST", openrouterURL+"/chat/completions", nil)
-	applyProviderHeaders(req, config{provider: "openrouter", session: "s1"}, "or-key")
+	applyProviderHeaders(req, config{provider: "openrouter", session: "s1"}, "or-key", "")
 	if req.Header.Get("Authorization") != "Bearer or-key" ||
 		req.Header.Get("X-Title") != "mini" ||
 		req.Header.Get("HTTP-Referer") != "https://github.com/arnavprabhu/mini" ||

@@ -86,19 +86,24 @@ the default. Provider sections follow the top settings:
 
 A `[provider]` section has `url`, `key` and `model`. Built-in providers are
 below; any other section with a `url` is a custom OpenAI-compatible provider.
-`/login` saves a key into the config file and `/logout` removes the stored key.
+`/login` signs in via OAuth (storing tokens in `~/.config/mini/auth.json`) or
+saves an API key into the config file; `/logout` removes the stored credentials.
 
 | provider | name | base URL | auth |
 |---|---|---|---|
 | `opencode` | OpenCode Go | `https://opencode.ai/inference/go/openai/v1` | `MINI_API_KEY`, `[opencode] key`, `OPENCODE_API_KEY`, or `~/.config/mini/key` |
 | `clinepass` | ClinePass | `https://api.cline.bot/api/v1` | `[clinepass] key`, `CLINE_API_KEY`, or `CLINEPASS_API_KEY` |
+| `codex` | Codex Subscription | `https://chatgpt.com/backend-api/codex` | ChatGPT OAuth (`/login codex`) or `~/.codex/auth.json` |
 | `openrouter` | OpenRouter | `https://openrouter.ai/api/v1` | `[openrouter] key` or `OPENROUTER_API_KEY` |
 | custom `[name]` | Custom Provider | your Base URL (OpenAI format only) | its `key` (optional) |
 
-For `opencode` (OpenCode Go) the key comes from `MINI_API_KEY`, then `[opencode] key`,
-then `OPENCODE_API_KEY`, then a top-level `MINI_API_KEY`, then `~/.config/mini/key`. Other providers use their
-section `key` or their own environment variable above. `MINI_API_KEY` is only
-ever used for `opencode` and for a server configured with `MINI_BASE_URL`.
+For `opencode` the key comes from `MINI_API_KEY`, then `[opencode] key`, then
+`OPENCODE_API_KEY`, then a top-level `MINI_API_KEY`, then `~/.config/mini/key`.
+API-key providers (`clinepass`, `openrouter`) use their section `key` or their
+own environment variable above. Subscription providers (`codex`) use OAuth
+tokens stored in `~/.config/mini/auth.json` (mode `0600`) with automatic token
+refresh, and can also reuse existing `~/.codex/auth.json` logins. `MINI_API_KEY`
+is only ever used for `opencode` and for a server configured with `MINI_BASE_URL`.
 
 | variable | default | meaning |
 |---|---|---|
@@ -177,8 +182,8 @@ last 1000) across sessions. `/hotkeys` prints this key list.
 |---|---|
 | `/model [ref]` | choose a model from a picker or set `model`, `provider/model` or `provider/model:level` |
 | `/thinking [level]`, `/effort [level]` | choose or set the thinking level |
-| `/login [provider]` | pick a provider and save its API key, or add a custom provider |
-| `/logout [provider]` | remove a provider's stored key; the key file is never deleted |
+| `/login [provider]` | pick a provider to sign in (OAuth or API key), or add a custom OpenAI-compatible provider |
+| `/logout [provider]` | remove a provider's stored key or OAuth token; external key/auth files are never deleted |
 | `/settings` | change model, thinking level, provider login, codemode and reasoning display |
 | `/new`, `/clear` | start a new session; the old session file stays on disk |
 | `/resume` | load a saved session from this directory |

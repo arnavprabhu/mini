@@ -19,7 +19,7 @@ func cfgTestSetup(t *testing.T) string {
 	t.Cleanup(func() { settings = nil })
 	for _, name := range []string{
 		"MINI_PROVIDER", "MINI_BASE_URL", "MINI_MODEL", "MINI_EFFORT", "MINI_API_KEY",
-		"OPENCODE_API_KEY", "CLINE_API_KEY", "CLINEPASS_API_KEY", "OPENROUTER_API_KEY",
+		"OPENCODE_API_KEY", "CLINE_API_KEY", "CLINEPASS_API_KEY", "OPENROUTER_API_KEY", "CODEX_HOME",
 	} {
 		t.Setenv(name, "")
 	}

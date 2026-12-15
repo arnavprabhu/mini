@@ -215,7 +215,7 @@ func cmdSlashArgs(command string) []string {
 	case "/logout":
 		out := []string{}
 		for _, p := range providers() {
-			if p.key != "" {
+			if providerHasSavedAuth(p) {
 				out = append(out, p.name)
 			}
 		}
@@ -229,9 +229,13 @@ func cmdErr(err error) {
 	fmt.Fprintln(os.Stderr, red("error: "+err.Error()))
 }
 
-// cmdWelcome prints the two-line first-run notice when no API key is set.
+// cmdWelcome prints the two-line first-run notice when no credentials are set.
 func cmdWelcome(cfg config) {
-	fmt.Fprintf(os.Stderr, "no API key is set for %s\n", cfg.provider)
+	if p, ok := findProvider(cfg.provider); ok && p.oauth {
+		fmt.Fprintf(os.Stderr, "not signed in to %s\n", cfg.provider)
+	} else {
+		fmt.Fprintf(os.Stderr, "no API key is set for %s\n", cfg.provider)
+	}
 	fmt.Fprintln(os.Stderr, "pick a provider to log in, or press Esc to continue")
 }
 

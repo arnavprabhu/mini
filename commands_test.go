@@ -202,7 +202,7 @@ func TestMenuAndCompletion(t *testing.T) {
 		t.Errorf("slashNames = %v", slashNames)
 	}
 	got := slashArgs("/model")
-	for _, want := range []string{"m1", "m2", "opencode/", "clinepass/", "openrouter/"} {
+	for _, want := range []string{"m1", "m2", "opencode/", "clinepass/", "codex/", "openrouter/"} {
 		if !containsString(got, want) {
 			t.Errorf("/model args %v missing %s", got, want)
 		}
@@ -212,7 +212,7 @@ func TestMenuAndCompletion(t *testing.T) {
 			t.Errorf("%s args = %v, want %v", cmd, a, b)
 		}
 	}
-	for _, want := range []string{"opencode", "clinepass", "openrouter"} {
+	for _, want := range []string{"opencode", "clinepass", "codex", "openrouter"} {
 		if !containsString(slashArgs("/login"), want) {
 			t.Errorf("/login args = %v missing %s", slashArgs("/login"), want)
 		}
@@ -480,7 +480,7 @@ func TestLoginCommand(t *testing.T) {
 		cmdTestSend(keys, "\rtest-key\r")
 		cmdExec(st, "/login")
 		cmdTestWait(t, e.out, "add a custom provider")
-		if !cmdTestContains(t, e.out, "OpenAI format only") || !cmdTestContains(t, e.out, "no key") {
+		if !cmdTestContains(t, e.out, "OAuth · not signed in") || !cmdTestContains(t, e.out, "no key") {
 			t.Errorf("login picker notes missing: %q", e.out.String())
 		}
 		cmdTestWait(t, e.err, "logged in to opencode (2 models)")
@@ -608,7 +608,7 @@ func TestLogoutCommand(t *testing.T) {
 			t.Errorf("cfg=%+v config=%q", st.cfg, cfgTestRead(t))
 		}
 		cmdExec(st, "/logout")
-		cmdTestWait(t, e.err, "no saved provider keys")
+		cmdTestWait(t, e.err, "no saved provider credentials")
 		cmdExec(st, "/logout nope")
 		cmdTestWait(t, e.err, "unknown provider nope")
 	})

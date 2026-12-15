@@ -185,6 +185,7 @@ func cfgKeyFile() string {
 const (
 	opencodeURL   = "https://opencode.ai/inference/go/openai/v1"
 	clinepassURL  = "https://api.cline.bot/api/v1"
+	codexURL      = "https://chatgpt.com/backend-api/codex"
 	openrouterURL = "https://openrouter.ai/api/v1"
 )
 
@@ -192,14 +193,24 @@ const (
 type provider struct {
 	name, label, url, key, model string // key and model as stored in the config file
 	keyEnv, extraKeyEnv          string // environment variables to try, "" when none
-	needsKey, builtin            bool
+	wire                         string // "" / "chat" (OpenAI Chat Completions) or "responses" (Codex Responses API)
+	oauth, needsKey, builtin     bool
 }
 
 // provBuiltins lists the built-in first-class providers in their display order.
 var provBuiltins = []provider{
 	{name: "opencode", label: "OpenCode Go", url: opencodeURL, extraKeyEnv: "OPENCODE_API_KEY", needsKey: true, builtin: true},
 	{name: "clinepass", label: "ClinePass", url: clinepassURL, keyEnv: "CLINE_API_KEY", extraKeyEnv: "CLINEPASS_API_KEY", needsKey: true, builtin: true},
+	{name: "codex", label: "Codex Subscription", url: codexURL, wire: "responses", oauth: true, needsKey: true, builtin: true},
 	{name: "openrouter", label: "OpenRouter", url: openrouterURL, keyEnv: "OPENROUTER_API_KEY", needsKey: true, builtin: true},
+}
+
+// provWire returns the wire protocol of provName: "responses" for Codex, else "chat" (OpenAI format).
+func provWire(provName string) string {
+	if p, ok := provBuiltin(provName); ok && p.wire != "" {
+		return p.wire
+	}
+	return "chat"
 }
 
 // provValidName reports whether name is a valid lower-case provider section name.
@@ -265,8 +276,17 @@ func findProvider(name string) (provider, bool) {
 	return provider{}, false
 }
 
-// providerKey resolves a provider's key from its environment, section or key file.
+// providerKey resolves a provider's API key or OAuth access token.
 func providerKey(p provider) string {
+	if p.oauth {
+		if p.key != "" {
+			return p.key
+		}
+		if tok, ok := oauthGetToken(p.name); ok && tok.AccessToken != "" {
+			return tok.AccessToken
+		}
+		return ""
+	}
 	if p.name == "opencode" || p.name == "custom" {
 		if v := os.Getenv("MINI_API_KEY"); v != "" {
 			return v
@@ -300,8 +320,16 @@ func providerKey(p provider) string {
 	return ""
 }
 
-// provNoKeyErr builds the missing-key error, wrapping errNoKey.
+// providerHasSavedAuth reports whether p has credentials stored by mini (config key or auth.json token).
+func providerHasSavedAuth(p provider) bool {
+	return p.key != "" || (p.oauth && oauthHasSavedToken(p.name))
+}
+
+// provNoKeyErr builds the missing-key/sign-in error, wrapping errNoKey.
 func provNoKeyErr(p provider) error {
+	if p.oauth {
+		return fmt.Errorf("%w for %s: run mini and use /login %s to sign in", errNoKey, p.name, p.name)
+	}
 	name := p.keyEnv
 	if name == "" {
 		name = "MINI_API_KEY"
@@ -562,6 +590,8 @@ func modelDefault(provName string) string {
 		return "deepseek-v4.1-flash"
 	case "clinepass":
 		return "cline-pass/deepseek-v4.1-flash"
+	case "codex":
+		return "gpt-6.3-astra"
 	}
 	return ""
 }

@@ -24,7 +24,7 @@ type usage struct {
 }
 
 // applyProviderHeaders sets authorization and provider-specific headers on r.
-func applyProviderHeaders(r *http.Request, cfg config, key string) {
+func applyProviderHeaders(r *http.Request, cfg config, key, accountID string) {
 	if key != "" {
 		r.Header.Set("Authorization", "Bearer "+key)
 	}
@@ -38,6 +38,15 @@ func applyProviderHeaders(r *http.Request, cfg config, key string) {
 	case "clinepass":
 		r.Header.Set("X-Title", "mini")
 		r.Header.Set("X-Response-Format", "openai")
+	case "codex":
+		if accountID != "" {
+			r.Header.Set("ChatGPT-Account-Id", accountID)
+		}
+		r.Header.Set("OpenAI-Beta", "responses=experimental")
+		r.Header.Set("originator", codexOriginator)
+		if cfg.session != "" {
+			r.Header.Set("session_id", cfg.session)
+		}
 	case "openrouter":
 		r.Header.Set("X-Title", "mini")
 		r.Header.Set("HTTP-Referer", "https://github.com/arnavprabhu/mini")
@@ -147,6 +156,181 @@ func parseStream(r io.Reader, onText, onReason func(string)) (text, reason, reas
 	return text, reason, reasonField, tcs, u, nil
 }
 
+// parseResponsesStream consumes OpenAI/Codex Responses API server-sent events.
+func parseResponsesStream(r io.Reader, onText, onReason func(string)) (text, reason, reasonField string, calls []call, u usage, err error) {
+	var tcs []call
+	byItem := map[string]int{}
+	byIdx := map[int]int{}
+	ensureCall := func(itemID string, outIdx int) *call {
+		if itemID != "" {
+			if i, ok := byItem[itemID]; ok {
+				return &tcs[i]
+			}
+		}
+		if outIdx >= 0 {
+			if i, ok := byIdx[outIdx]; ok {
+				if itemID != "" {
+					byItem[itemID] = i
+				}
+				return &tcs[i]
+			}
+		}
+		i := len(tcs)
+		tcs = append(tcs, call{})
+		if itemID != "" {
+			byItem[itemID] = i
+		}
+		if outIdx >= 0 {
+			byIdx[outIdx] = i
+		}
+		return &tcs[i]
+	}
+
+	br := bufio.NewReader(r)
+	for {
+		line, rerr := br.ReadString('\n')
+		if rerr != nil && !errors.Is(rerr, io.EOF) {
+			return text, reason, reasonField, nil, u, rerr
+		}
+		if !strings.HasPrefix(line, "data:") {
+			if rerr != nil {
+				break
+			}
+			continue
+		}
+		payload := strings.TrimSpace(line[5:])
+		if payload == "" {
+			if rerr != nil {
+				break
+			}
+			continue
+		}
+		if payload == "[DONE]" {
+			break
+		}
+		var ev struct {
+			Type        string `json:"type"`
+			Delta       string `json:"delta"`
+			ItemID      string `json:"item_id"`
+			OutputIndex *int   `json:"output_index"`
+			Arguments   string `json:"arguments"`
+			Message     string `json:"message"`
+			Item        *struct {
+				ID        string `json:"id"`
+				Type      string `json:"type"`
+				CallID    string `json:"call_id"`
+				Name      string `json:"name"`
+				Arguments string `json:"arguments"`
+			} `json:"item"`
+			Response *struct {
+				Usage *struct {
+					InputTokens        int `json:"input_tokens"`
+					OutputTokens       int `json:"output_tokens"`
+					InputTokensDetails *struct {
+						CachedTokens int `json:"cached_tokens"`
+					} `json:"input_tokens_details"`
+				} `json:"usage"`
+				Error *struct {
+					Message string `json:"message"`
+				} `json:"error"`
+			} `json:"response"`
+			Error *struct {
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(payload), &ev); err != nil {
+			return text, reason, reasonField, nil, u, err
+		}
+		outIdx := -1
+		if ev.OutputIndex != nil {
+			outIdx = *ev.OutputIndex
+		}
+		switch ev.Type {
+		case "response.output_text.delta":
+			if ev.Delta != "" {
+				text += ev.Delta
+				onText(ev.Delta)
+			}
+		case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
+			if ev.Delta != "" {
+				reason += ev.Delta
+				reasonField = "reasoning"
+				onReason(ev.Delta)
+			}
+		case "response.output_item.added":
+			if ev.Item != nil && ev.Item.Type == "function_call" {
+				c := ensureCall(ev.Item.ID, outIdx)
+				if ev.Item.CallID != "" {
+					c.id = ev.Item.CallID
+				} else if c.id == "" {
+					c.id = ev.Item.ID
+				}
+				if ev.Item.Name != "" {
+					c.name = ev.Item.Name
+				}
+				if ev.Item.Arguments != "" && c.arguments == "" {
+					c.arguments = ev.Item.Arguments
+				}
+			}
+		case "response.function_call_arguments.delta":
+			if ev.Delta != "" {
+				c := ensureCall(ev.ItemID, outIdx)
+				c.arguments += ev.Delta
+			}
+		case "response.function_call_arguments.done":
+			if ev.Arguments != "" {
+				c := ensureCall(ev.ItemID, outIdx)
+				if c.arguments == "" {
+					c.arguments = ev.Arguments
+				}
+			}
+		case "response.output_item.done":
+			if ev.Item != nil && ev.Item.Type == "function_call" {
+				c := ensureCall(ev.Item.ID, outIdx)
+				if ev.Item.CallID != "" {
+					c.id = ev.Item.CallID
+				} else if c.id == "" {
+					c.id = ev.Item.ID
+				}
+				if ev.Item.Name != "" {
+					c.name = ev.Item.Name
+				}
+				if ev.Item.Arguments != "" && c.arguments == "" {
+					c.arguments = ev.Item.Arguments
+				}
+			}
+		case "response.completed", "response.incomplete":
+			if ev.Response != nil && ev.Response.Usage != nil {
+				u.prompt = ev.Response.Usage.InputTokens
+				u.completion = ev.Response.Usage.OutputTokens
+				u.last = ev.Response.Usage.InputTokens
+				if ev.Response.Usage.InputTokensDetails != nil {
+					u.cached = ev.Response.Usage.InputTokensDetails.CachedTokens
+				}
+			}
+		case "response.failed":
+			msg := "response failed"
+			if ev.Response != nil && ev.Response.Error != nil && ev.Response.Error.Message != "" {
+				msg = ev.Response.Error.Message
+			}
+			return text, reason, reasonField, nil, u, errors.New(msg)
+		case "error":
+			msg := ev.Message
+			if msg == "" && ev.Error != nil {
+				msg = ev.Error.Message
+			}
+			if msg == "" {
+				msg = "stream error"
+			}
+			return text, reason, reasonField, nil, u, errors.New(msg)
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	return text, reason, reasonField, tcs, u, nil
+}
+
 // apiClient is shared so connections stay alive; no timeout, cancellation comes from the context.
 var apiClient = &http.Client{}
 
@@ -179,16 +363,16 @@ var clinepassDefaultModels = []modelInfo{
 	{id: "cline-pass/muse-spark-1.3-contributor", name: "Muse Spark 1.3 Contributor"},
 }
 
-// fallbackModels returns the built-in catalog when a provider's default URL does not list models.
-func fallbackModels(cfg config) []modelInfo {
-	switch {
-	case cfg.provider == "clinepass" && cfg.baseURL == clinepassURL:
-		return append([]modelInfo{}, clinepassDefaultModels...)
-	}
-	return nil
+var codexDefaultModels = []modelInfo{
+	{id: "gpt-6.3-astra", name: "GPT-6.3 Astra", levels: []string{"low", "medium", "high", "xhigh", "max"}},
+	{id: "gpt-6.2-sol", name: "GPT-6.2 Sol", levels: []string{"low", "medium", "high", "xhigh", "max"}},
+	{id: "gpt-6.1-terra", name: "GPT-6.1 Terra", levels: []string{"low", "medium", "high", "xhigh", "max"}},
+	{id: "gpt-6-luna", name: "GPT-6 Luna", levels: []string{"low", "medium", "high", "max"}},
+	{id: "gpt-5.4", name: "GPT-5.4", levels: []string{"low", "medium", "high", "xhigh"}},
+	{id: "gpt-5.3-codex", name: "GPT-5.3 Codex", levels: []string{"low", "medium", "high", "xhigh"}},
 }
 
-// modelListPayload is the OpenAI /models response, including OpenCode's extra fields.
+// modelListPayload decodes OpenAI /models (including OpenCode's extra fields) and Codex /models.
 type modelListPayload struct {
 	Data []struct {
 		ID           string `json:"id"`
@@ -199,74 +383,150 @@ type modelListPayload struct {
 			} `json:"reasoning"`
 		} `json:"capabilities"`
 	} `json:"data"`
+	Models []struct {
+		Slug            string            `json:"slug"`
+		ID              string            `json:"id"`
+		DisplayName     string            `json:"display_name"`
+		Name            string            `json:"name"`
+		SupportedLevels []json.RawMessage `json:"supported_reasoning_levels"`
+	} `json:"models"`
 }
 
-// listModels fetches GET <baseURL>/models and caches the successful result per base URL.
+// parseReasoningLevels extracts reasoning level strings from either strings or {"effort": "..."} objects.
+func parseReasoningLevels(raw []json.RawMessage) []string {
+	var out []string
+	for _, item := range raw {
+		var s string
+		if json.Unmarshal(item, &s) == nil {
+			if s = strings.TrimSpace(s); s != "" {
+				out = append(out, s)
+			}
+			continue
+		}
+		var obj struct {
+			Effort string `json:"effort"`
+		}
+		if json.Unmarshal(item, &obj) == nil {
+			if s = strings.TrimSpace(obj.Effort); s != "" {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
+// fallbackModels returns the built-in catalog when a provider's default URL does not list models.
+func fallbackModels(cfg config) []modelInfo {
+	switch {
+	case cfg.provider == "clinepass" && cfg.baseURL == clinepassURL:
+		return append([]modelInfo{}, clinepassDefaultModels...)
+	case cfg.provider == "codex" && cfg.baseURL == codexURL:
+		return append([]modelInfo{}, codexDefaultModels...)
+	}
+	return nil
+}
+
+// listModels fetches the provider's model list and caches the successful result per base URL.
 func listModels(ctx context.Context, cfg config) ([]modelInfo, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, "GET", cfg.baseURL+"/models", nil)
-	if err != nil {
-		return nil, err
+	endpoint := cfg.baseURL + "/models"
+	if provWire(cfg.provider) == "responses" {
+		endpoint += "?client_version=0.104.0"
 	}
-		applyProviderHeaders(req, cfg, cfg.key)
-	resp, err := apiClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == 404 {
-		if fb := fallbackModels(cfg); len(fb) > 0 {
-			modelCacheMu.Lock()
-			modelCache[cfg.baseURL] = fb
-			modelCacheMu.Unlock()
-			return fb, nil
+	p, _ := provBuiltin(cfg.provider)
+	refreshed := false
+	for {
+		key, accountID, err := oauthEnsureToken(ctx, cfg, refreshed)
+		if err != nil {
+			return nil, err
 		}
-	}
-	if resp.StatusCode != 200 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 200))
-		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(b))
-	}
-	var payload modelListPayload
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return nil, err
-	}
-	models := make([]modelInfo, 0, len(payload.Data))
-	for _, m := range payload.Data {
-		if m.ID == "" {
+		req, err := http.NewRequestWithContext(ctx, "GET", endpoint, nil)
+		if err != nil {
+			return nil, err
+		}
+		applyProviderHeaders(req, cfg, key, accountID)
+		resp, err := apiClient.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode == 401 && p.oauth && !refreshed && oauthCanRefresh(cfg.provider) {
+			resp.Body.Close()
+			refreshed = true
 			continue
 		}
-		info := modelInfo{id: m.ID, name: m.Name}
-		if m.Capabilities != nil && m.Capabilities.Reasoning != nil {
-			for _, l := range m.Capabilities.Reasoning.Effort {
-				if l = strings.TrimSpace(l); l != "" {
-					info.levels = append(info.levels, l)
+		defer resp.Body.Close()
+		if resp.StatusCode == 404 {
+			if fb := fallbackModels(cfg); len(fb) > 0 {
+				modelCacheMu.Lock()
+				modelCache[cfg.baseURL] = fb
+				modelCacheMu.Unlock()
+				return fb, nil
+			}
+		}
+		if resp.StatusCode != 200 {
+			b, _ := io.ReadAll(io.LimitReader(resp.Body, 200))
+			return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(b))
+		}
+		var payload modelListPayload
+		if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+			return nil, err
+		}
+		models := make([]modelInfo, 0, len(payload.Data)+len(payload.Models))
+		for _, m := range payload.Data {
+			if m.ID == "" {
+				continue
+			}
+			info := modelInfo{id: m.ID, name: m.Name}
+			if m.Capabilities != nil && m.Capabilities.Reasoning != nil {
+				for _, l := range m.Capabilities.Reasoning.Effort {
+					if l = strings.TrimSpace(l); l != "" {
+						info.levels = append(info.levels, l)
+					}
 				}
 			}
+			models = append(models, info)
 		}
-		models = append(models, info)
-	}
-	if cfg.provider == "clinepass" {
-		var cp []modelInfo
-		for _, m := range models {
-			if strings.HasPrefix(m.id, "cline-pass/") {
-				cp = append(cp, m)
+		for _, m := range payload.Models {
+			id := m.Slug
+			if id == "" {
+				id = m.ID
+			}
+			if id == "" {
+				continue
+			}
+			name := m.DisplayName
+			if name == "" {
+				name = m.Name
+			}
+			models = append(models, modelInfo{
+				id:     id,
+				name:   name,
+				levels: parseReasoningLevels(m.SupportedLevels),
+			})
+		}
+		if cfg.provider == "clinepass" {
+			var cp []modelInfo
+			for _, m := range models {
+				if strings.HasPrefix(m.id, "cline-pass/") {
+					cp = append(cp, m)
+				}
+			}
+			if len(cp) > 0 {
+				models = cp
+			} else if fb := fallbackModels(cfg); len(fb) > 0 {
+				models = fb
+			}
+		} else if len(models) == 0 {
+			if fb := fallbackModels(cfg); len(fb) > 0 {
+				models = fb
 			}
 		}
-		if len(cp) > 0 {
-			models = cp
-		} else if fb := fallbackModels(cfg); len(fb) > 0 {
-			models = fb
-		}
-	} else if len(models) == 0 {
-		if fb := fallbackModels(cfg); len(fb) > 0 {
-			models = fb
-		}
+		modelCacheMu.Lock()
+		modelCache[cfg.baseURL] = models
+		modelCacheMu.Unlock()
+		return models, nil
 	}
-	modelCacheMu.Lock()
-	modelCache[cfg.baseURL] = models
-	modelCacheMu.Unlock()
-	return models, nil
 }
 
 // modelCachedIDs returns the cached model ids for cfg's base URL in server order.
@@ -337,6 +597,32 @@ func toolSchemas() []map[string]any {
 	return schemas
 }
 
+// responsesToolSchemas describes the tools offered to the model in a Codex Responses API request.
+func responsesToolSchemas() []map[string]any {
+	var schemas []map[string]any
+	for _, t := range offered() {
+		props := map[string]any{}
+		var req []string
+		for _, p := range t.params {
+			props[p.name] = map[string]any{"type": p.typ, "description": p.desc}
+			if p.req {
+				req = append(req, p.name)
+			}
+		}
+		schemas = append(schemas, map[string]any{
+			"type":        "function",
+			"name":        t.name,
+			"description": t.desc,
+			"parameters": map[string]any{
+				"type":       "object",
+				"properties": props,
+				"required":   req,
+			},
+		})
+	}
+	return schemas
+}
+
 // messagesFor returns the request messages: the system prompt, then the history.
 func messagesFor(history []map[string]any) []map[string]any {
 	return append([]map[string]any{{"role": "system", "content": systemPrompt()}}, history...)
@@ -365,7 +651,117 @@ func chatBody(cfg config, msgs []map[string]any, schemas []map[string]any, toolC
 	return body
 }
 
+// responsesExtractCalls extracts tool calls from a history assistant message (in-memory or JSON-loaded).
+func responsesExtractCalls(v any) []call {
+	var raw []map[string]any
+	switch xs := v.(type) {
+	case []map[string]any:
+		raw = xs
+	case []any:
+		for _, item := range xs {
+			if m, ok := item.(map[string]any); ok {
+				raw = append(raw, m)
+			}
+		}
+	}
+	var out []call
+	for _, m := range raw {
+		c := call{id: str(m, "id")}
+		if fn, ok := m["function"].(map[string]any); ok {
+			c.name = str(fn, "name")
+			c.arguments = str(fn, "arguments")
+		}
+		if c.name != "" {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// responsesInput translates chat messages into Codex Responses API instructions and input items.
+func responsesInput(msgs []map[string]any) (string, []map[string]any) {
+	var inst []string
+	var input []map[string]any
+	for _, m := range msgs {
+		role := str(m, "role")
+		content := str(m, "content")
+		switch role {
+		case "system":
+			if content != "" {
+				inst = append(inst, content)
+			}
+		case "user":
+			input = append(input, map[string]any{
+				"role":    "user",
+				"content": []map[string]any{{"type": "input_text", "text": content}},
+			})
+		case "assistant":
+			if content != "" {
+				input = append(input, map[string]any{
+					"type":    "message",
+					"role":    "assistant",
+					"content": []map[string]any{{"type": "output_text", "text": content}},
+				})
+			}
+			for _, tc := range responsesExtractCalls(m["tool_calls"]) {
+				input = append(input, map[string]any{
+					"type":      "function_call",
+					"call_id":   tc.id,
+					"name":      tc.name,
+					"arguments": tc.arguments,
+				})
+			}
+		case "tool":
+			input = append(input, map[string]any{
+				"type":    "function_call_output",
+				"call_id": str(m, "tool_call_id"),
+				"output":  content,
+			})
+		}
+	}
+	return strings.Join(inst, "\n\n"), input
+}
+
+// responsesBody builds the body of one Codex Responses API request.
+func responsesBody(cfg config, msgs []map[string]any, schemas []map[string]any, toolChoice string) map[string]any {
+	instructions, input := responsesInput(msgs)
+	if instructions == "" {
+		instructions = systemPrompt()
+	}
+	body := map[string]any{
+		"model":               cfg.model,
+		"instructions":        instructions,
+		"input":               input,
+		"stream":              true,
+		"store":               false,
+		"parallel_tool_calls": true,
+	}
+	if len(schemas) > 0 {
+		body["tools"] = schemas
+	}
+	if toolChoice != "" {
+		body["tool_choice"] = toolChoice
+	} else if len(schemas) > 0 {
+		body["tool_choice"] = "auto"
+	}
+	if cfg.effort != "none" && cfg.effort != "off" {
+		body["reasoning"] = map[string]any{
+			"effort":  cfg.effort,
+			"summary": "auto",
+		}
+		body["include"] = []string{"reasoning.encrypted_content"}
+	}
+	return body
+}
+
 func streamChat(ctx context.Context, cfg config, history []map[string]any, onText, onReason func(string)) (string, string, string, []call, usage, error) {
+	if provWire(cfg.provider) == "responses" {
+		b, err := json.Marshal(responsesBody(cfg, messagesFor(history), responsesToolSchemas(), ""))
+		if err != nil {
+			return "", "", "", nil, usage{}, err
+		}
+		return postStreamAt(ctx, cfg, cfg.baseURL+"/responses", b, parseResponsesStream, onText, onReason)
+	}
 	b, err := json.Marshal(chatBody(cfg, messagesFor(history), toolSchemas(), ""))
 	if err != nil {
 		return "", "", "", nil, usage{}, err
@@ -377,6 +773,14 @@ func streamChat(ctx context.Context, cfg config, history []map[string]any, onTex
 // returns the answer text. It keeps the request prefix identical to a normal
 // request, so the provider can serve it from its cache.
 func complete(ctx context.Context, cfg config, msgs []map[string]any) (string, usage, error) {
+	if provWire(cfg.provider) == "responses" {
+		b, err := json.Marshal(responsesBody(cfg, msgs, responsesToolSchemas(), "none"))
+		if err != nil {
+			return "", usage{}, err
+		}
+		text, _, _, _, u, err := postStreamAt(ctx, cfg, cfg.baseURL+"/responses", b, parseResponsesStream, func(string) {}, func(string) {})
+		return text, u, err
+	}
 	b, err := json.Marshal(chatBody(cfg, msgs, toolSchemas(), "none"))
 	if err != nil {
 		return "", usage{}, err
@@ -385,29 +789,50 @@ func complete(ctx context.Context, cfg config, msgs []map[string]any) (string, u
 	return text, u, err
 }
 
-// postStream sends one marshalled request and parses the streamed reply,
-// retrying network errors and retryable HTTP statuses with a growing delay.
+// postStream sends one marshalled OpenAI Chat Completions request and parses the streamed reply.
 func postStream(ctx context.Context, cfg config, b []byte, onText, onReason func(string)) (string, string, string, []call, usage, error) {
+	return postStreamAt(ctx, cfg, cfg.baseURL+"/chat/completions", b, parseStream, onText, onReason)
+}
+
+type streamParser func(io.Reader, func(string), func(string)) (string, string, string, []call, usage, error)
+
+// postStreamAt sends one marshalled request to endpoint and parses the streamed reply,
+// refreshing OAuth tokens on 401 and retrying network errors and retryable HTTP statuses.
+func postStreamAt(ctx context.Context, cfg config, endpoint string, b []byte, parse streamParser, onText, onReason func(string)) (string, string, string, []call, usage, error) {
+	p, _ := provBuiltin(cfg.provider)
 	var lastErr error
+	refreshed := false
 	for attempt := 0; ; attempt++ {
-		r, err := http.NewRequestWithContext(ctx, "POST", cfg.baseURL+"/chat/completions", bytes.NewReader(b))
+		key, accountID, err := oauthEnsureToken(ctx, cfg, refreshed)
 		if err != nil {
 			return "", "", "", nil, usage{}, err
 		}
-		applyProviderHeaders(r, cfg, cfg.key)
+		r, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewReader(b))
+		if err != nil {
+			return "", "", "", nil, usage{}, err
+		}
+		applyProviderHeaders(r, cfg, key, accountID)
 		r.Header.Set("Content-Type", "application/json")
+		if provWire(cfg.provider) == "responses" {
+			r.Header.Set("Accept", "text/event-stream")
+		}
 		resp, err := apiClient.Do(r)
 		if err != nil {
 			lastErr = err // network error before any chunk: retry
-		} else if resp.StatusCode != 200 {
-			b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		} else if resp.StatusCode == 401 && p.oauth && !refreshed && oauthCanRefresh(cfg.provider) {
 			resp.Body.Close()
-			lastErr = fmt.Errorf("HTTP %d: %s", resp.StatusCode, clip(string(b), 500))
+			refreshed = true
+			attempt--
+			continue
+		} else if resp.StatusCode != 200 {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			resp.Body.Close()
+			lastErr = fmt.Errorf("HTTP %d: %s", resp.StatusCode, clip(string(body), 500))
 			if resp.StatusCode != 429 && resp.StatusCode < 500 {
 				return "", "", "", nil, usage{}, lastErr
 			}
 		} else {
-			text, reason, reasonField, calls, u, err := parseStream(resp.Body, onText, onReason)
+			text, reason, reasonField, calls, u, err := parse(resp.Body, onText, onReason)
 			resp.Body.Close()
 			return text, reason, reasonField, calls, u, err
 		}

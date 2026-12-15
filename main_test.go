@@ -564,7 +564,7 @@ url=https://ignored.example/v1
 	if len(all) != len(provBuiltins)+2 {
 		t.Fatalf("providers returned %d, want %d", len(all), len(provBuiltins)+2)
 	}
-	for i, want := range []string{"opencode", "clinepass", "openrouter"} {
+	for i, want := range []string{"opencode", "clinepass", "codex", "openrouter"} {
 		if all[i].name != want {
 			t.Errorf("built-in %d = %s, want %s", i, all[i].name, want)
 		}
@@ -579,6 +579,10 @@ url=https://ignored.example/v1
 	p, ok = findProvider("clinepass")
 	if !ok || p.url != "https://cline.example/v1" || p.keyEnv != "CLINE_API_KEY" || !p.builtin {
 		t.Errorf("clinepass = %+v ok=%v", p, ok)
+	}
+	p, ok = findProvider("codex")
+	if !ok || p.url != codexURL || !p.oauth || p.wire != "responses" || !p.needsKey || !p.builtin {
+		t.Errorf("codex = %+v ok=%v", p, ok)
 	}
 	p, ok = findProvider("zeta")
 	if !ok || p.url != "https://zeta.example/v1" || p.key != "z-key" || p.model != "z-model" || p.keyEnv != "" || p.needsKey || p.builtin {
