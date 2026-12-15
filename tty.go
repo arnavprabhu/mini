@@ -206,6 +206,8 @@ func cmdSlashArgs(command string) []string {
 		return out
 	case "/thinking", "/effort":
 		return modelLevels(*cmdCfg)
+	case "/reasoning", "/show-thinking":
+		return []string{"on", "off"}
 	case "/login":
 		out := []string{}
 		for _, p := range providers() {

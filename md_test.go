@@ -29,6 +29,19 @@ var mdCases = []struct{ in, want string }{
 		"\x1b[2m```go\x1b[0m\n\x1b[36mfmt.Println(1)\x1b[0m\n\x1b[2m```\x1b[0m\n",
 	},
 	{"after a fence\n", "after a fence\n"},
+	{"a *italic* and _also_ word\n", "a \x1b[3mitalic\x1b[0m and \x1b[3malso\x1b[0m word\n"},
+	{"keep snake_case_name intact\n", "keep snake_case_name intact\n"},
+	{"__bold__ and ***both***\n", "\x1b[1mbold\x1b[0m and \x1b[1m\x1b[3mboth\x1b[0m\n"},
+	{"~~removed~~ text\n", "\x1b[9mremoved\x1b[0m text\n"},
+	{"`code *not italic* ~~not strike~~`\n", "\x1b[36mcode *not italic* ~~not strike~~\x1b[0m\n"},
+	{"see [mini](https://github.com/arnavprabhu/mini) now\n", "see \x1b[4mmini\x1b[0m \x1b[2m(https://github.com/arnavprabhu/mini)\x1b[0m now\n"},
+	{"> quoted line\n", "\x1b[2m│\x1b[0m quoted line\n"},
+	{"---\n", "\x1b[2m" + strings.Repeat("─", 16) + "\x1b[0m\n"},
+	{"***\n", "\x1b[2m" + strings.Repeat("─", 16) + "\x1b[0m\n"},
+	{"___\n", "\x1b[2m" + strings.Repeat("─", 16) + "\x1b[0m\n"},
+	{"- [ ] todo\n- [x] done\n+ plus\n", "☐ todo\n☑ done\n• plus\n"},
+	{"~~~\ncode\n~~~\n", "\x1b[2m~~~\x1b[0m\n\x1b[36mcode\x1b[0m\n\x1b[2m~~~\x1b[0m\n"},
+	{"| a | b |\n|---|---|\n", "| a | b |\n\x1b[2m├───┼───┤\x1b[0m\n"},
 }
 
 // renderAll feeds s in one piece.
@@ -150,6 +163,16 @@ var mdWrapCases = []struct {
 		"hello\nworld\nmore text\nwithout\nnewline",
 		10,
 	},
+	{
+		"> a long blockquote line that wraps cleanly under the bar\n",
+		"\x1b[2m│\x1b[0m a long blockquote\n\x1b[2m│\x1b[0m line that wraps\n\x1b[2m│\x1b[0m cleanly under the\n\x1b[2m│\x1b[0m bar\n",
+		20,
+	},
+	{
+		"---\n",
+		"\x1b[2m" + strings.Repeat("─", 20) + "\x1b[0m\n",
+		20,
+	},
 }
 
 // renderWidth feeds s in one piece at a width.
@@ -200,5 +223,14 @@ func TestMdRenderFlush(t *testing.T) {
 	}
 	if got := m.feed("plain"); got != "plain" {
 		t.Errorf("renderer not reset after flush: %q", got)
+	}
+}
+
+func TestMdRenderBaseStyle(t *testing.T) {
+	m := mdRender{base: "\x1b[2m"}
+	got := m.feed("**step** and `code`\n") + m.flush()
+	want := "\x1b[2m\x1b[1mstep\x1b[0m\x1b[2m and \x1b[36mcode\x1b[0m\x1b[2m\n\x1b[0m"
+	if got != want {
+		t.Errorf("dim base:\n got %q\nwant %q", got, want)
 	}
 }

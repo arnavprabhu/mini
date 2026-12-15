@@ -714,8 +714,26 @@ func TestCompactCopyExportReloadHotkeys(t *testing.T) {
 		}
 		cmdExec(st, "/reasoning")
 		cmdTestWait(t, e.err, "reasoning on")
+		if !showReasoning || !strings.Contains(cfgTestRead(t), "MINI_THINK=1") {
+			t.Errorf("reasoning did not turn on and persist: show=%v cfg=%q", showReasoning, cfgTestRead(t))
+		}
+		e.err.Reset()
+		cmdExec(st, "/reasoning off")
+		cmdTestWait(t, e.err, "reasoning off")
+		if showReasoning || !strings.Contains(cfgTestRead(t), "MINI_THINK=0") {
+			t.Errorf("reasoning off did not disable and persist: show=%v cfg=%q", showReasoning, cfgTestRead(t))
+		}
+		e.err.Reset()
+		cmdExec(st, "/show-thinking on")
+		cmdTestWait(t, e.err, "reasoning on")
+		if !showReasoning || !strings.Contains(cfgTestRead(t), "MINI_THINK=1") {
+			t.Errorf("/show-thinking on failed: show=%v cfg=%q", showReasoning, cfgTestRead(t))
+		}
+		e.err.Reset()
+		cmdExec(st, "/reasoning bogus")
+		cmdTestWait(t, e.err, "use /reasoning [on|off]")
 		if !showReasoning {
-			t.Error("reasoning did not turn on")
+			t.Error("invalid /reasoning arg changed state")
 		}
 		if out := cmdExec(st, "/quit"); !out.quit {
 			t.Error("/quit did not quit")

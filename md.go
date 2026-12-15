@@ -23,13 +23,20 @@ type mdRender struct {
 	state     int
 	indented  bool // the current line started with indentation
 	bold      bool
+	italic    bool
+	strike    bool
 	code      bool
+	prevWord  bool // previous emitted byte was ASCII alphanumeric (for _ word boundaries)
+	fenceChar byte // '`' or '~'
 	fenceCyan bool // the cyan style of fence content is open
 
 	width      int    // terminal width; 0 means no wrapping
+	base       string // optional base ANSI style kept across resets (e.g. dim for reasoning)
+	baseOpen   bool   // whether base style is currently open on output
 	col        int    // display column of the current output line
 	lineIndent string // leading whitespace of the current input line
-	cont       string // continuation indent of the current input line
+	cont       string // continuation indent of the current input line (may contain ANSI)
+	contW      int    // visible display width of cont
 	hold       string // the current word, with its escape sequences
 	holdW      int    // display width of hold
 	spaces     string // spaces held before the next word
@@ -40,6 +47,9 @@ type mdRender struct {
 
 // md renders the answer text while it streams, when stdout is a terminal.
 var md mdRender
+
+// mdReason renders streamed thinking/reasoning text in dim Markdown when stderr is a terminal.
+var mdReason mdRender
 
 // feed adds a chunk and returns the text that can be printed now.
 func (m *mdRender) feed(chunk string) string {
@@ -55,7 +65,7 @@ func (m *mdRender) flush() string {
 		m.endWord(&b)
 		b.WriteString(m.spaces)
 	}
-	if m.bold || m.code || m.fenceCyan {
+	if m.bold || m.italic || m.strike || m.code || m.fenceCyan || m.baseOpen {
 		b.WriteString("\x1b[0m")
 	}
 	*m = mdRender{}
@@ -71,10 +81,15 @@ func textWidth(s string) int {
 	return n
 }
 
+// isWordByte reports whether b is an ASCII letter or digit.
+func isWordByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
 // raw writes an escape sequence now, or holds it with the current word so the
 // order of text and styles stays the same.
 func (m *mdRender) raw(b *strings.Builder, s string) {
-	if m.width > 0 && (m.hold != "" || m.spaces != "") {
+	if m.width > 0 && !m.noWrap && (m.hold != "" || m.spaces != "") {
 		m.hold += s
 		return
 	}
@@ -84,6 +99,7 @@ func (m *mdRender) raw(b *strings.Builder, s string) {
 // text takes one visible rune: spaces wait for the next word, and a word is
 // held until it ends so a wrap can be decided before it is written.
 func (m *mdRender) text(b *strings.Builder, s string, r rune) {
+	m.prevWord = len(s) == 1 && isWordByte(s[0])
 	if m.width <= 0 || m.noWrap {
 		b.WriteString(s)
 		return
@@ -97,6 +113,13 @@ func (m *mdRender) text(b *strings.Builder, s string, r rune) {
 	m.holdW += edWidth(r)
 }
 
+// writePlain feeds plain text string s through m.text rune by rune.
+func (m *mdRender) writePlain(b *strings.Builder, s string) {
+	for _, r := range s {
+		m.text(b, string(r), r)
+	}
+}
+
 // endWord writes the held word, first wrapping to a new line when it does not fit.
 func (m *mdRender) endWord(b *strings.Builder) {
 	if m.hold == "" {
@@ -107,7 +130,7 @@ func (m *mdRender) endWord(b *strings.Builder) {
 		m.spaces, w = "", 0
 		b.WriteByte('\n')
 		b.WriteString(m.cont)
-		m.col = textWidth(m.cont)
+		m.col = m.contW
 		m.lineWords = 0
 		m.minWords = 1 // a continuation line has no marker to keep together
 	}
@@ -127,14 +150,18 @@ func (m *mdRender) lineEnd(b *strings.Builder) {
 		b.WriteString(m.spaces)
 		m.spaces = ""
 	}
-	if m.bold || m.code {
+	if m.bold || m.italic || m.strike || m.code {
 		b.WriteString("\x1b[0m")
-		m.bold, m.code = false, false
+		if m.base != "" {
+			b.WriteString(m.base)
+			m.baseOpen = true
+		}
+		m.bold, m.italic, m.strike, m.code = false, false, false, false
 	}
 	b.WriteByte('\n')
 	m.col, m.lineWords = 0, 0
-	m.lineIndent, m.cont = "", ""
-	m.indented, m.noWrap = false, false
+	m.lineIndent, m.cont, m.contW = "", "", 0
+	m.indented, m.noWrap, m.prevWord = false, false, false
 }
 
 // textRune takes one rune from the buffer as text. It reports false when the
@@ -153,9 +180,119 @@ func (m *mdRender) textRune(b *strings.Builder, eof bool) bool {
 	return true
 }
 
+// isRuleLine checks whether s (a complete line without \n) is a horizontal rule of ch (3+ of ch, only ch/spaces).
+func isRuleLine(s string, ch byte) bool {
+	count := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case ch:
+			count++
+		case ' ', '\t':
+		default:
+			return false
+		}
+	}
+	return count >= 3
+}
+
+// onlyChars reports whether every byte in s is one of allowed.
+func onlyChars(s, allowed string) bool {
+	for i := 0; i < len(s); i++ {
+		if strings.IndexByte(allowed, s[i]) < 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// isTableSepLine reports whether line is a Markdown table separator like |---|---|.
+func isTableSepLine(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	if len(trimmed) < 3 || !onlyChars(trimmed, "|-: \t") {
+		return false
+	}
+	return strings.Contains(trimmed, "-") && strings.Contains(trimmed, "|")
+}
+
+// renderTableSep formats a table separator line with box-drawing characters.
+func renderTableSep(line string) string {
+	trimmed := strings.TrimSpace(line)
+	var b strings.Builder
+	b.WriteString("\x1b[2m")
+	for i := 0; i < len(trimmed); i++ {
+		switch trimmed[i] {
+		case '|':
+			switch {
+			case i == 0:
+				b.WriteString("├")
+			case i == len(trimmed)-1:
+				b.WriteString("┤")
+			default:
+				b.WriteString("┼")
+			}
+		case '-', ':', ' ', '\t':
+			b.WriteString("─")
+		}
+	}
+	b.WriteString("\x1b[0m")
+	return b.String()
+}
+
+// tryLink tries to parse a Markdown link [label](url) at the start of m.buf.
+// Returns (handled, needMore).
+func (m *mdRender) tryLink(b *strings.Builder, eof bool) (bool, bool) {
+	nl := strings.IndexByte(m.buf, '\n')
+	limit := len(m.buf)
+	if nl >= 0 {
+		limit = nl
+	}
+	line := m.buf[:limit]
+	closeBr := strings.IndexByte(line, ']')
+	if closeBr < 0 {
+		if nl < 0 && !eof && len(line) < 512 {
+			return false, true
+		}
+		return false, false
+	}
+	if closeBr+1 >= len(line) {
+		if nl < 0 && !eof {
+			return false, true
+		}
+		return false, false
+	}
+	if line[closeBr+1] != '(' {
+		return false, false
+	}
+	closePar := strings.IndexByte(line[closeBr+2:], ')')
+	if closePar < 0 {
+		if nl < 0 && !eof && len(line) < 512 {
+			return false, true
+		}
+		return false, false
+	}
+	label := line[1:closeBr]
+	href := line[closeBr+2 : closeBr+2+closePar]
+	if label == "" || href == "" || strings.ContainsAny(href, " \t") {
+		return false, false
+	}
+	m.raw(b, "\x1b[4m")
+	m.writePlain(b, label)
+	m.restyle(b)
+	m.text(b, " ", ' ')
+	m.raw(b, "\x1b[2m")
+	m.writePlain(b, "("+href+")")
+	m.restyle(b)
+	m.buf = m.buf[closeBr+2+closePar+1:]
+	return true, false
+}
+
 // run renders as much of the buffer as is unambiguous; eof means the input ends.
 func (m *mdRender) run(eof bool) string {
 	var b strings.Builder
+	if m.base != "" && !m.baseOpen && m.buf != "" {
+		b.WriteString(m.base)
+		m.baseOpen = true
+	}
 	for {
 		switch m.state {
 		case mdStart:
@@ -167,13 +304,42 @@ func (m *mdRender) run(eof bool) string {
 				m.indented = true
 			}
 			m.cont = m.lineIndent
+			m.contW = textWidth(m.cont)
 			m.minWords = 1
 			if m.buf == "" {
 				return b.String()
 			}
 			c := m.buf[0]
-			if m.width > 0 && c == '|' {
-				m.noWrap = true // a table line is never wrapped
+			if c == '|' {
+				if m.width > 0 {
+					m.noWrap = true // a table line is never wrapped
+				}
+				nl := strings.IndexByte(m.buf, '\n')
+				if nl < 0 && !eof && onlyChars(m.buf, "|-: \t") && len(m.buf) < 512 {
+					return b.String()
+				}
+				lineEnd := len(m.buf)
+				if nl >= 0 {
+					lineEnd = nl
+				}
+				if isTableSepLine(m.buf[:lineEnd]) {
+					b.WriteString(renderTableSep(m.buf[:lineEnd]))
+					if m.base != "" {
+						b.WriteString(m.base)
+					}
+					if nl >= 0 {
+						m.buf = m.buf[nl+1:]
+						b.WriteByte('\n')
+						m.col, m.lineWords = 0, 0
+						m.lineIndent, m.cont, m.contW = "", "", 0
+						m.indented, m.noWrap, m.prevWord = false, false, false
+						continue
+					}
+					m.buf = ""
+					return b.String()
+				}
+				m.state = mdLine
+				continue
 			}
 			if m.width > 0 && c >= '0' && c <= '9' {
 				// Hold a run of digits: it may be the marker of a numbered item.
@@ -191,6 +357,7 @@ func (m *mdRender) run(eof bool) string {
 					}
 					if n+1 < len(m.buf) && m.buf[n+1] == ' ' {
 						m.cont = m.lineIndent + strings.Repeat(" ", n+2)
+						m.contW = textWidth(m.cont)
 						m.minWords = 2 // the marker and the first word stay together
 					}
 				}
@@ -218,24 +385,89 @@ func (m *mdRender) run(eof bool) string {
 				b.WriteString("\x1b[1m")
 				m.buf = m.buf[n+1:]
 				m.state = mdHeading
-			case c == '-' || c == '*':
+			case c == '>':
 				if len(m.buf) < 2 && !eof {
 					return b.String()
 				}
 				if len(m.buf) >= 2 && m.buf[1] == ' ' {
-					b.WriteString("• ")
+					b.WriteString("\x1b[2m│\x1b[0m" + m.base + " ")
 					m.col += 2
-					m.cont = m.lineIndent + "  "
+					m.cont = m.lineIndent + "\x1b[2m│\x1b[0m" + m.base + " "
+					m.contW = textWidth(m.lineIndent) + 2
 					m.buf = m.buf[2:]
+				} else if len(m.buf) >= 2 && m.buf[1] == '\n' {
+					b.WriteString("\x1b[2m│\x1b[0m" + m.base)
+					m.col++
+					m.buf = m.buf[1:]
 				}
 				m.state = mdLine
-			case c == '`' && !m.indented:
+			case c == '-' || c == '*' || c == '_' || c == '+':
+				// Check for horizontal rule (---, ***, ___) before bullets/emphasis.
+				if !m.indented && (c == '-' || c == '*' || c == '_') {
+					nl := strings.IndexByte(m.buf, '\n')
+					if nl < 0 && !eof && onlyChars(m.buf, string(c)+" \t") && len(m.buf) < 128 {
+						return b.String()
+					}
+					lineEnd := len(m.buf)
+					if nl >= 0 {
+						lineEnd = nl
+					}
+					if isRuleLine(m.buf[:lineEnd], c) {
+						rw := m.width
+						if rw <= 0 {
+							rw = 16
+						} else if rw > 60 {
+							rw = 60
+						}
+						b.WriteString("\x1b[2m" + strings.Repeat("─", rw) + "\x1b[0m" + m.base)
+						if nl >= 0 {
+							m.buf = m.buf[nl+1:]
+							b.WriteByte('\n')
+							m.col, m.lineWords = 0, 0
+							m.lineIndent, m.cont, m.contW = "", "", 0
+							m.indented, m.noWrap, m.prevWord = false, false, false
+							continue
+						}
+						m.buf = ""
+						return b.String()
+					}
+				}
+				if c == '_' {
+					m.state = mdLine
+					continue
+				}
+				if len(m.buf) < 2 && !eof {
+					return b.String()
+				}
+				if len(m.buf) >= 2 && m.buf[1] == ' ' {
+					rest := m.buf[2:]
+					if len(rest) < 4 && !eof && (strings.HasPrefix("[ ] ", rest) || strings.HasPrefix("[x] ", rest) || strings.HasPrefix("[X] ", rest)) {
+						return b.String()
+					}
+					switch {
+					case strings.HasPrefix(rest, "[ ] "):
+						b.WriteString("☐ ")
+						m.buf = m.buf[6:]
+					case strings.HasPrefix(rest, "[x] ") || strings.HasPrefix(rest, "[X] "):
+						b.WriteString("☑ ")
+						m.buf = m.buf[6:]
+					default:
+						b.WriteString("• ")
+						m.buf = m.buf[2:]
+					}
+					m.col += 2
+					m.cont = m.lineIndent + "  "
+					m.contW = textWidth(m.cont)
+				}
+				m.state = mdLine
+			case (c == '`' || c == '~') && !m.indented:
 				n := 0
-				for n < len(m.buf) && m.buf[n] == '`' {
+				for n < len(m.buf) && m.buf[n] == c {
 					n++
 				}
 				switch {
 				case n >= 3:
+					m.fenceChar = c
 					m.state = mdFenceOpen
 				case n == len(m.buf) && !eof:
 					return b.String()
@@ -249,21 +481,97 @@ func (m *mdRender) run(eof bool) string {
 			if m.buf == "" {
 				return b.String()
 			}
+			if m.code {
+				switch m.buf[0] {
+				case '\n':
+					m.lineEnd(&b)
+					m.buf = m.buf[1:]
+					m.state = mdStart
+				case '`':
+					m.buf = m.buf[1:]
+					m.toggle(&b, &m.code, "\x1b[36m")
+				default:
+					if !m.textRune(&b, eof) {
+						return b.String()
+					}
+				}
+				continue
+			}
 			switch m.buf[0] {
 			case '\n':
 				m.lineEnd(&b)
 				m.buf = m.buf[1:]
 				m.state = mdStart
 			case '*':
+				if len(m.buf) < 3 && !eof && onlyChars(m.buf, "*") {
+					return b.String()
+				}
+				switch {
+				case strings.HasPrefix(m.buf, "***"):
+					m.buf = m.buf[3:]
+					wasOff := !m.bold && !m.italic
+					m.bold = !m.bold
+					m.italic = !m.italic
+					if wasOff {
+						m.raw(&b, "\x1b[1m\x1b[3m")
+					} else {
+						m.restyle(&b)
+					}
+				case strings.HasPrefix(m.buf, "**"):
+					m.buf = m.buf[2:]
+					m.toggle(&b, &m.bold, "\x1b[1m")
+				default:
+					if m.italic {
+						m.buf = m.buf[1:]
+						m.toggle(&b, &m.italic, "\x1b[3m")
+					} else if len(m.buf) >= 2 && m.buf[1] != ' ' && m.buf[1] != '\t' && m.buf[1] != '\n' {
+						m.buf = m.buf[1:]
+						m.toggle(&b, &m.italic, "\x1b[3m")
+					} else {
+						m.buf = m.buf[1:]
+						m.text(&b, "*", '*')
+					}
+				}
+			case '_':
 				if len(m.buf) < 2 && !eof {
 					return b.String()
 				}
-				if len(m.buf) >= 2 && m.buf[1] == '*' {
-					m.buf = m.buf[2:]
-					m.toggle(&b, &m.bold, "\x1b[1m")
+				if strings.HasPrefix(m.buf, "__") {
+					if m.prevWord && !m.bold {
+						m.buf = m.buf[2:]
+						m.writePlain(&b, "__")
+					} else {
+						m.buf = m.buf[2:]
+						m.toggle(&b, &m.bold, "\x1b[1m")
+					}
+				} else if m.italic {
+					if len(m.buf) < 2 && !eof {
+						return b.String()
+					}
+					if len(m.buf) >= 2 && isWordByte(m.buf[1]) {
+						m.buf = m.buf[1:]
+						m.text(&b, "_", '_')
+					} else {
+						m.buf = m.buf[1:]
+						m.toggle(&b, &m.italic, "\x1b[3m")
+					}
+				} else if !m.prevWord && len(m.buf) >= 2 && m.buf[1] != ' ' && m.buf[1] != '\t' && m.buf[1] != '\n' && m.buf[1] != '_' {
+					m.buf = m.buf[1:]
+					m.toggle(&b, &m.italic, "\x1b[3m")
 				} else {
 					m.buf = m.buf[1:]
-					m.text(&b, "*", '*')
+					m.text(&b, "_", '_')
+				}
+			case '~':
+				if len(m.buf) < 2 && !eof {
+					return b.String()
+				}
+				if strings.HasPrefix(m.buf, "~~") {
+					m.buf = m.buf[2:]
+					m.toggle(&b, &m.strike, "\x1b[9m")
+				} else {
+					m.buf = m.buf[1:]
+					m.text(&b, "~", '~')
 				}
 			case '`':
 				if len(m.buf) < 2 && !eof {
@@ -271,14 +579,25 @@ func (m *mdRender) run(eof bool) string {
 				}
 				m.buf = m.buf[1:]
 				m.toggle(&b, &m.code, "\x1b[36m")
+			case '[':
+				handled, needMore := m.tryLink(&b, eof)
+				if needMore {
+					return b.String()
+				}
+				if !handled {
+					m.buf = m.buf[1:]
+					m.text(&b, "[", '[')
+				}
 			default:
-				if m.width > 0 {
+				if m.width > 0 && !m.noWrap {
 					if !m.textRune(&b, eof) {
 						return b.String()
 					}
 					break
 				}
-				b.WriteByte(m.buf[0])
+				ch := m.buf[0]
+				m.prevWord = isWordByte(ch)
+				b.WriteByte(ch)
 				m.buf = m.buf[1:]
 			}
 		case mdHeading:
@@ -318,7 +637,7 @@ func (m *mdRender) run(eof bool) string {
 			} else {
 				m.buf = ""
 			}
-			b.WriteString("\x1b[2m" + line + "\x1b[0m")
+			b.WriteString("\x1b[2m" + line + "\x1b[0m" + m.base)
 			if i >= 0 {
 				b.WriteByte('\n')
 			}
@@ -327,15 +646,21 @@ func (m *mdRender) run(eof bool) string {
 			} else {
 				m.state = mdStart
 				m.indented = false
+				m.fenceChar = 0
 			}
 		case mdFenceStart:
 			if m.buf == "" {
 				return b.String()
 			}
-			if len(m.buf) < 3 && strings.HasPrefix("```", m.buf) && !eof {
+			fc := m.fenceChar
+			if fc == 0 {
+				fc = '`'
+			}
+			fence := strings.Repeat(string(fc), 3)
+			if len(m.buf) < 3 && strings.HasPrefix(fence, m.buf) && !eof {
 				return b.String()
 			}
-			if strings.HasPrefix(m.buf, "```") {
+			if strings.HasPrefix(m.buf, fence) {
 				m.state = mdFenceClose
 			} else {
 				m.state = mdFenceBody
@@ -352,11 +677,31 @@ func (m *mdRender) run(eof bool) string {
 				return b.String()
 			}
 			b.WriteString(m.buf[:i])
-			b.WriteString("\x1b[0m\n")
+			b.WriteString("\x1b[0m" + m.base + "\n")
 			m.fenceCyan = false
 			m.buf = m.buf[i+1:]
 			m.state = mdFenceStart
 		}
+	}
+}
+
+// restyle resets ANSI and re-emits every currently active inline style.
+func (m *mdRender) restyle(b *strings.Builder) {
+	m.raw(b, "\x1b[0m")
+	if m.base != "" {
+		m.raw(b, m.base)
+	}
+	if m.bold {
+		m.raw(b, "\x1b[1m")
+	}
+	if m.italic {
+		m.raw(b, "\x1b[3m")
+	}
+	if m.strike {
+		m.raw(b, "\x1b[9m")
+	}
+	if m.code {
+		m.raw(b, "\x1b[36m")
 	}
 }
 
@@ -367,11 +712,5 @@ func (m *mdRender) toggle(b *strings.Builder, on *bool, seq string) {
 		m.raw(b, seq)
 		return
 	}
-	m.raw(b, "\x1b[0m")
-	if m.bold {
-		m.raw(b, "\x1b[1m")
-	}
-	if m.code {
-		m.raw(b, "\x1b[36m")
-	}
+	m.restyle(b)
 }

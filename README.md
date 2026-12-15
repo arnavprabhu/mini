@@ -152,10 +152,14 @@ with the directory of the `mini` binary), so a script can chain, loop and filter
 
 ## Display
 
-Answer text is rendered as Markdown on a terminal and written unchanged when
-piped; long lines are wrapped at word boundaries, and the continuation lines of
-a bullet or numbered item line up under its text. Reasoning is hidden unless
-you turn it on (`-v`, `MINI_THINK=1` or `/reasoning`). While the model works, a
+Answer text (and thinking when enabled) is rendered as streaming Markdown on a
+terminal—headings, bold, italic, strikethrough, inline code, fenced code blocks,
+links, blockquotes, horizontal rules, task lists, bullets, numbered lists and
+table dividers—and written unchanged when piped; long lines are wrapped at word
+boundaries, and the continuation lines of a bullet, numbered item or blockquote
+line up under its text. Thinking is hidden unless you turn it on (`-v`,
+`MINI_THINK=1`, `/reasoning on`, `/show-thinking on`, or `/settings`). While the
+model works, a
 spinner status line shows what it is doing; text typed during a run is shown at
 its end and becomes the start of the next prompt, and Backspace corrects it. Tool calls get a header with their
 arguments and a short preview of the result. In the header, a path inside the
@@ -203,7 +207,7 @@ last 1000) across sessions. `/hotkeys` prints this key list.
 | `/reload` | re-read the config file and rebuild the system prompt |
 | `/hotkeys` | print the editor's keys |
 | `/code` | toggle codemode |
-| `/reasoning` | toggle showing the model's reasoning |
+| `/reasoning [on\|off]`, `/show-thinking [on\|off]` | enable, disable or toggle showing model thinking (saved to config) |
 | `/help` | list commands and their notes |
 | `/quit`, `/exit` | quit mini |
 

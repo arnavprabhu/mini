@@ -183,7 +183,13 @@ func uiText(s string) {
 	defer uiMu.Unlock()
 	stopStatusLocked() // the first answer text ends the status line
 	if reasoning {
-		fmt.Fprint(os.Stderr, "\x1b[0m")
+		if stderrTTY {
+			if out := mdReason.flush(); out != "" {
+				fmt.Fprint(os.Stderr, out)
+			}
+		} else {
+			fmt.Fprint(os.Stderr, "\x1b[0m")
+		}
 		reasoning = false
 		endedNL = false
 		needNLLocked()
@@ -215,11 +221,21 @@ func uiReason(s string) {
 	clearStatusLocked() // reasoning does not end the status line
 	if !reasoning {
 		needNLLocked()
-		fmt.Fprint(os.Stderr, "\x1b[2m")
+		if stderrTTY {
+			mdReason = mdRender{width: uiWidth(), base: "\x1b[2m"}
+		} else {
+			fmt.Fprint(os.Stderr, "\x1b[2m")
+		}
 		reasoning = true
 	}
-	fmt.Fprint(os.Stderr, s)
-	endedNL = strings.HasSuffix(s, "\n")
+	out := s
+	if stderrTTY {
+		out = mdReason.feed(s)
+	}
+	if out != "" {
+		fmt.Fprint(os.Stderr, out)
+		endedNL = strings.HasSuffix(out, "\n")
+	}
 }
 
 // uiStepEnd ends one streamed model response; final means it had no tool calls.
@@ -228,7 +244,13 @@ func uiStepEnd(final bool) {
 	defer uiMu.Unlock()
 	stopStatusLocked()
 	if reasoning {
-		fmt.Fprint(os.Stderr, "\x1b[0m")
+		if stderrTTY {
+			if out := mdReason.flush(); out != "" {
+				fmt.Fprint(os.Stderr, out)
+			}
+		} else {
+			fmt.Fprint(os.Stderr, "\x1b[0m")
+		}
 		reasoning = false
 		endedNL = false
 	}

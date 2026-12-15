@@ -36,7 +36,7 @@ var cmdSpecs = []cmdSpec{
 	{"/reload", "reload the config file", nil},
 	{"/hotkeys", "show the editor keys", nil},
 	{"/code", "toggle codemode", nil},
-	{"/reasoning", "toggle showing reasoning", nil},
+	{"/reasoning", "show or hide model thinking", []string{"/show-thinking"}},
 	{"/help", "list commands and notes", nil},
 	{"/quit", "quit mini", []string{"/exit"}},
 }
@@ -115,7 +115,7 @@ func cmdExec(st *cmdState, line string) cmdOutcome {
 	case "/code":
 		cmdCode()
 	case "/reasoning":
-		cmdReasoning()
+		cmdReasoning(rest)
 	case "/thinking":
 		cmdThinking(st, rest)
 	case "/model":
@@ -172,12 +172,25 @@ func cmdCode() {
 	fmt.Fprintf(os.Stderr, "codemode %s\n", state)
 }
 
-// cmdReasoning toggles showing the model's reasoning.
-func cmdReasoning() {
-	showReasoning = !showReasoning
-	state := "off"
+// cmdReasoning enables, disables, or toggles showing the model's thinking, and saves MINI_THINK.
+func cmdReasoning(arg string) {
+	switch strings.ToLower(strings.TrimSpace(arg)) {
+	case "":
+		showReasoning = !showReasoning
+	case "on", "1", "true", "enable":
+		showReasoning = true
+	case "off", "0", "false", "disable":
+		showReasoning = false
+	default:
+		cmdErr(errors.New("use /reasoning [on|off]"))
+		return
+	}
+	val, state := "0", "off"
 	if showReasoning {
-		state = "on"
+		val, state = "1", "on"
+	}
+	if err := saveSetting("MINI_THINK", val); err != nil {
+		cmdErr(err)
 	}
 	fmt.Fprintf(os.Stderr, "reasoning %s\n", state)
 }
@@ -744,7 +757,7 @@ func cmdSettings(st *cmdState) {
 			{"thinking level", st.cfg.effort},
 			{"provider login", loginNote},
 			{"codemode", code},
-			{"show reasoning", reason},
+			{"show thinking", reason + " · reasoning"},
 		}
 		idx, ok := pickOne(st.keys, os.Stdout, "settings", items, sel, termWidth())
 		if !ok {
@@ -761,7 +774,7 @@ func cmdSettings(st *cmdState) {
 		case 3:
 			cmdCode()
 		case 4:
-			cmdReasoning()
+			cmdReasoning("")
 		}
 	}
 }
@@ -828,6 +841,8 @@ func cmdReload(st *cmdState) {
 	}
 	next.session = st.cfg.session
 	*st.cfg = next
+	showReasoning = setting("MINI_THINK", "") == "1"
+	codeMode = setting("MINI_CODE", "") == "1"
 	resetSystemPrompt()
 	fmt.Fprintf(os.Stderr, "model: %s/%s · thinking: %s\n", next.provider, next.model, next.effort)
 }
