@@ -73,7 +73,7 @@ pub struct PickOpts {
 }
 
 /// Whether the picker is still running, confirmed an entry or was cancelled.
-@derive(Eq)
+@derive(Eq, Copy)
 pub enum PickStatus {
     Active,
     Confirmed,
@@ -115,7 +115,7 @@ pub enum PickKey {
 }
 
 /// What the caller should do after a pure picker step.
-@derive(Eq)
+@derive(Eq, Copy)
 pub enum PickAction {
     // Ignored key: do not repaint.
     None,
@@ -156,7 +156,7 @@ pub struct SecretState {
 }
 
 /// What the secret prompt loop does after a step.
-@derive(Eq)
+@derive(Eq, Copy)
 pub enum SecretAction {
     Continue,
     Finish,

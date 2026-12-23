@@ -1,8 +1,9 @@
 <img src="assets/header.svg" alt="mini" width="100%">
 
-A small terminal coding agent: a few Go files, standard library only, one static
-binary. It runs shell commands and edits files in your working directory
-**without asking for confirmation**; run it in a directory you trust.
+A small terminal coding agent written in [Blood](https://github.com/anomalyco/blood):
+zero garbage collector, one native binary. It runs shell commands and edits files
+in your working directory **without asking for confirmation**; run it in a
+directory you trust.
 
 ## Install
 
@@ -33,9 +34,9 @@ available; set `MINI_NO_UPDATE_CHECK=1` to turn that check off. To uninstall,
 delete the `mini` binary (and `mini.exe` on Windows) and the line that ends with
 `# mini` from your shell's start-up file.
 
-With Go installed:
+With [Blood](https://github.com/anomalyco/blood) installed:
 
-    go install github.com/arnavprabhu/mini@latest
+    blood build -o ~/.local/bin/mini
 
 ## Windows
 
@@ -46,10 +47,15 @@ for `opencode`. Commands run through Git Bash when it is installed; otherwise
 tool. Use a terminal with ANSI support: Windows Terminal, or any console on
 Windows 10 version 1511 or later.
 
-## Build
+## Build & Test
 
-    go build -o mini .
-    go build -ldflags "-s -w" -o mini .   # smaller binary
+Requires [Blood](https://github.com/anomalyco/blood) (`v0.0.19+`) and Clang 16+.
+
+    blood pkg fetch
+    blood check
+    blood test
+    blood build -o mini
+    strip mini               # smaller binary
 
 ## Usage
 
@@ -144,8 +150,8 @@ and drops those flag overrides.
 | `read` | `path*`, `[offset]`, `[limit]` | numbered lines of a file, or a directory listing |
 | `write` | `path*`, `content*` | write a file, creating parent directories |
 | `edit` | `path*`, `old*`, `new*`, `[all]` | exact string replacement, tolerant of trailing spaces |
-| `grep` | `pattern*`, `[path]`, `[glob]`, `[ignore_case]` | search file contents with regex (uses `bgrep` by blood-lang.org, then `rg`, then pure Go) |
-| `glob` | `pattern*`, `[path]` | find files matching a glob pattern (uses `bgrep`, then `rg`, then pure Go) |
+| `grep` | `pattern*`, `[path]`, `[glob]`, `[ignore_case]` | search file contents with regex (uses `bgrep` by blood-lang.org, then `rg`, then pure Blood `regex`) |
+| `glob` | `pattern*`, `[path]` | find files matching a glob pattern (uses `bgrep`, then `rg`, then pure Blood) |
 | `search` | `query*` | web search (DuckDuckGo) |
 | `fetch` | `url*` | fetch a URL as readable text |
 | `agent` | `prompt*`, `[read_only]` | run an isolated single-turn subagent and return its final answer |

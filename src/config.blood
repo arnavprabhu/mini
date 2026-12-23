@@ -293,7 +293,7 @@ pub fn providers() -> Vec<Provider> needs { std.sys.Env, std.sys.Fs } {
     let keys = d.sections.keys_view()
     for i in 0..keys.len() {
         let name: str = keys[i].clone()
-        if d.sections.get_cloned(name) is .Some(s) {
+        if d.sections.get_view(name) is .Some(s) {
             if s.url != "" && prov_builtin(name).is_none() {
                 names.push(name)
             }

@@ -1,0 +1,579 @@
+namespace mini
+
+// Port of tty_test.go plus deterministic interactive-loop coverage.
+
+// ============================================================================
+// Test helpers
+// ============================================================================
+
+priv fn tty_t_user(content: str) -> std.json.Value {
+    j_obj([("role", j_str("user")), ("content", j_str(content))])
+}
+
+priv fn tty_t_assistant(content: str) -> std.json.Value {
+    j_obj([("role", j_str("assistant")), ("content", j_str(content))])
+}
+
+priv fn tty_t_write_config(content: str) -> () needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let p = cfg_path()
+    std.sys.Fs.make_dir_all(path_dir(p.clone()))?
+    std.sys.Fs.write(p, std.bytes.of_str(content))?
+}
+
+priv fn tty_t_read_config() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(cfg_path())?
+}
+
+priv fn tty_t_models_json(ids: Vec<str>) -> str {
+    let out = "{\"data\":["
+    for i in 0..ids.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push("{\"id\":\"${ids[i]}\",\"name\":\"${ids[i]} model\",\"capabilities\":{\"reasoning\":{\"effort\":[\"low\",\"high\"]}}}")
+    }
+    out.push("]}")
+    out
+}
+
+priv fn tty_t_model(id: str, levels: Vec<str>) -> ModelInfo {
+    ModelInfo { id: id.clone(), name: "", levels: levels.clone() }
+}
+
+priv fn tty_t_contains(xs: Vec<str>, want: str) -> bool {
+    for x in xs {
+        if x == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn tty_t_req_body(req: http.ClientRequest) -> str {
+    match req.body {
+        http.ClientBody.Text { data } => data.clone(),
+        http.ClientBody.Json { data } => data.clone(),
+        http.ClientBody.Bytes { data } => std.text.from_utf8_lossy(data.view_of()),
+        http.ClientBody.Empty => "",
+    }
+}
+
+priv fn tty_t_load_saved() -> Vec<std.json.Value> needs { std.sys.Env, std.sys.Fs } {
+    let loader = SessionState {}
+    load_latest_session(mut loader)
+}
+
+priv fn tty_t_load_config_any() -> Config needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let cfg = Config {}
+    let _ = try {
+        load_config_into(mut cfg, Option.None)?
+        ()
+    } catch {
+        _ => ()
+    }
+    cfg
+}
+
+priv fn tty_t_setup_env() needs { std.sys.Env, std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("HOME", "/home/u")
+    std.sys.Env.Test.set("MINI_TRUST", "1")
+    std.sys.Env.Test.set("MINI_NO_UPDATE_CHECK", "1")
+}
+
+// ============================================================================
+// Status, slash names, slash effort/reasoning
+// ============================================================================
+
+test "tty TestStatusText" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        tty_t_setup_env()
+        std.sys.Env.Test.set("MINI_CONTEXT", "")
+        let app = AppState {
+            code_mode: true,
+            stats: Usage { input: 12345, output: 450, cached: 9100, last_input: 54321 },
+            cfg: Config { provider: "opencode", model: "m1", effort: "low" },
+        }
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = [tty_t_user("hi")]
+        let got = status_text(app, sess, history)
+        let want = "model: m1\nprovider: opencode\nthinking: low\ncodemode: on\nmessages: 1\ncontext: 54.3k / 200.0k (27%)\nsession: 12.3k in (9.1k cached) · 450 out\nsession: not saved yet"
+        assert got == want
+    }
+}
+
+test "tty TestSlashNamesComplete" {
+    let names = cmd_all_names()
+    for name in ["/model", "/thinking", "/effort", "/login", "/logout", "/settings", "/skills",
+        "/new", "/clear", "/resume", "/name", "/session", "/status", "/fork", "/clone", "/compact",
+        "/undo", "/copy", "/export", "/reload", "/hotkeys", "/code", "/reasoning", "/show-thinking",
+        "/help", "/quit", "/exit"] {
+        assert tty_t_contains(names.clone(), name)
+    }
+    assert !tty_t_contains(names, "/think")
+}
+
+test "tty TestSlashEffortAndThink" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Net.Live,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        tty_t_setup_env()
+        let app = AppState {
+            cfg: Config {
+                provider: "opencode",
+                base_url: "http://models",
+                model: "m",
+                effort: "high",
+                key: "k",
+            },
+        }
+        app.model_cache.insert("http://models", [tty_t_model("m", ["low", "high"])])
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = []
+
+        let out = cmd_exec(mut app, mut sess, mut history, "/effort low")
+        assert out is .Handled
+        assert app.cfg.effort == "low"
+
+        std.sys.Stdio.Capture.feed_text("\x1b")
+        let _ = cmd_exec(mut app, mut sess, mut history, "/effort")
+        assert app.cfg.effort == "low"
+
+        let before = app.ui.show_reasoning
+        let _ = cmd_exec(mut app, mut sess, mut history, "/reasoning")
+        assert app.ui.show_reasoning != before
+
+        let before2 = app.ui.show_reasoning
+        let _ = cmd_exec(mut app, mut sess, mut history, "/think")
+        assert app.ui.show_reasoning == before2
+    }
+}
+
+// ============================================================================
+// ! shell escape and session saving
+// ============================================================================
+
+test "tty TestBangCommand" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+    } {
+        tty_t_setup_env()
+        let app = AppState {}
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = []
+        bang_command(mut app, mut sess, mut history, "!echo hello")
+        assert history.len() == 1u64
+        assert j_get_str(history[0], "role") == "user"
+        assert j_get_str(history[0], "content") == "I ran `echo hello`:\nhello\n"
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("hello")
+        bang_command(mut app, mut sess, mut history, "!  ")
+        assert history.len() == 1u64
+    }
+}
+
+test "tty TestBangCommandInterrupted" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.tasks.Tasks.Deterministic,
+    } {
+        tty_t_setup_env()
+        let app = AppState {}
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = []
+        let cs = std.tasks.CancelSource.new()
+        cs.cancel()
+        let tok = cs.token()
+        bang_command_with_cancel(mut app, mut sess, mut history, "!sleep 5", Option.Some(tok))
+        cs.close()
+        assert history.len() == 1u64
+        let content = j_get_str(history[0], "content")
+        assert content.contains("[interrupted by the user]")
+        assert !content.contains("[exit -1]")
+    }
+}
+
+test "tty TestSessionSavedAfterActions" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+    } {
+        tty_t_setup_env()
+        let app = AppState {
+            cfg: Config {
+                provider: "opencode",
+                base_url: "http://local.test",
+                model: "m",
+                effort: "none",
+                key: "k",
+            },
+        }
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = []
+
+        bang_command(mut app, mut sess, mut history, "!echo saved-marker")
+        let got = tty_t_load_saved()
+        assert got.len() == 1u64
+        assert j_get_str(got[0], "content").contains("saved-marker")
+
+        http.ClientStubCtrl.on_post(
+            "/chat/completions",
+            200u16,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"the summary\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n",
+        )
+        history = [tty_t_user("do it")]
+        compact_and_save(mut app, mut sess, mut history)?
+        let got2 = tty_t_load_saved()
+        assert got2.len() == 1u64
+        assert j_get_str(got2[0], "content").starts_with("Summary of the conversation so far:\nthe summary")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("compacted 1 message")
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/chat/completions", 400u16, "boom")
+        history = [tty_t_user("unchanged")]
+        let failed = false
+        try {
+            compact_and_save(mut app, mut sess, mut history)?
+        } catch {
+            _ => failed = true
+        }
+        assert failed
+        let got3 = tty_t_load_saved()
+        assert got3.len() == 1u64
+        assert j_get_str(got3[0], "content").starts_with("Summary of the conversation")
+
+        let out = cmd_exec(mut app, mut sess, mut history, "/new")
+        assert out is .Handled
+        let got4 = tty_t_load_saved()
+        assert got4.len() == 1u64
+        assert j_get_str(got4[0], "content").starts_with("Summary of the conversation")
+    }
+}
+
+// ============================================================================
+// Key parsing and universal key watcher
+// ============================================================================
+
+test "tty TestKeyText" {
+    let names = ["plain", "utf8", "arrow", "enter", "paste", "ctrl-c", "lone esc",
+        "alt key", "backspace", "backspace ctrl-h", "backspace utf8", "backspace empty",
+        "backspace mixed", "incomplete csi"]
+    let inputs = ["abc", "héllo 日本", "a\x1b[Db", "a\rb\n", "x\x1b[200~one\r\ntwo\x1b[201~y",
+        "abc\x03def", "abc\x1b", "a\x1bb", "abc\x7f", "abc\x08", "é\x7f", "\x7f", "a\x7fb", "a\x1b["]
+    let wants = ["abc", "héllo 日本", "ab", "ab", "xone\ntwoy", "abc", "abc", "a", "ab", "ab", "", "", "b", "a"]
+    let stops = [false, false, false, false, false, true, true, false, false, false, false, false, false, false]
+    for i in 0..names.len() {
+        let (got, stop) = key_text(std.bytes.of_str(inputs[i]))
+        assert got == wants[i]
+        assert stop == stops[i]
+    }
+}
+
+test "tty TestWatchCancelCollectsText" {
+    let (typed, cancelled) = watch_keys(std.bytes.of_str("hi\x1b[A"), true)
+    assert typed == "hi"
+    assert cancelled
+    let (typed2, cancelled2) = watch_keys(std.bytes.of_str("hello"), false)
+    assert typed2 == "hello"
+    assert !cancelled2
+    let (typed3, cancelled3) = watch_keys(std.bytes.of_str("abc\x03def"), false)
+    assert typed3 == "abc"
+    assert cancelled3
+    let (typed4, cancelled4) = watch_keys(std.bytes.of_str("abc\x1b"), true)
+    assert typed4 == "abc"
+    assert cancelled4
+    let (typed5, cancelled5) = watch_keys(std.bytes.of_str("x\x1b[200~one\r\ntwo\x1b[201~y"), false)
+    assert typed5 == "xone\ntwoy"
+    assert !cancelled5
+    let (typed6, cancelled6) = watch_keys(std.bytes.of_str("a\x1b"), false)
+    assert typed6 == "a"
+    assert !cancelled6
+    assert paste_text(std.bytes.of_str("a\r\nb\rc")) == "a\nb\nc"
+}
+
+// ============================================================================
+// Deterministic interactive flow
+// ============================================================================
+
+test "tty TestInteractiveFirstRun" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Net.Live,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+    } {
+        tty_t_setup_env()
+        http.ClientStubCtrl.on_get("/models", 200u16, tty_t_models_json(["deepseek-v4.1-flash", "other-model"]))
+        http.ClientStubCtrl.on_post(
+            "/chat/completions",
+            200u16,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hello back\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n",
+        )
+        tty_t_write_config("[opencode]\nurl=http://local.test\n")?
+        let cfg = tty_t_load_config_any()
+        assert cfg_key_error(cfg.clone()) is .Some(_)
+        let app = AppState { cfg }
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = []
+        std.sys.Stdio.Capture.feed_text("\rtest-key\r")
+        let input = TtyInput.from_text("hello\r\x04")
+        interactive_entry_with(mut app, mut sess, mut history, false, mut input, 80u64, false)
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("no API key is set for opencode")
+        assert err.contains("press Esc to continue")
+        assert err.contains("logged in to opencode (2 models)")
+        assert err.contains("opencode/deepseek-v4.1-flash · thinking high · / for commands")
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("hello back")
+        let reqs = http.ClientStubCtrl.requests()
+        let saw_post = false
+        let chat_body = ""
+        for r in reqs {
+            if r.method is http.Method.Post && r.url.ends_with("/chat/completions") {
+                assert r.headers.get("Authorization") == .Some("Bearer test-key")
+                chat_body = tty_t_req_body(r)
+                saw_post = true
+            }
+        }
+        assert saw_post
+        assert chat_body.contains("\"model\":\"deepseek-v4.1-flash\"")
+        let conf = tty_t_read_config()?
+        assert conf.contains("key=test-key")
+        assert conf.contains("MINI_MODEL=deepseek-v4.1-flash")
+        let saved = tty_t_load_saved()
+        assert saved.len() == 2u64
+        assert j_get_str(saved[0], "content") == "hello"
+        assert j_get_str(saved[1], "content") == "hello back"
+    }
+}
+
+test "tty TestInteractiveBlockedModelCall" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Net.Live,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+    } {
+        tty_t_setup_env()
+        tty_t_write_config("[opencode]\nurl=http://local.test\n")?
+        let cfg = tty_t_load_config_any()
+        let app = AppState { cfg }
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = []
+        std.sys.Stdio.Capture.feed_text("\x1b")
+        let input = TtyInput.from_text("blocked message\r\x15\x04")
+        interactive_entry_with(mut app, mut sess, mut history, false, mut input, 80u64, false)
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("no API key is set for opencode")
+        assert err.contains("opencode/deepseek-v4.1-flash · thinking high · / for commands")
+        assert err.contains("error:")
+        assert err.contains("no API key for opencode")
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("blocked message")
+        let reqs = http.ClientStubCtrl.requests()
+        for r in reqs {
+            assert r.method is http.Method.Get
+        }
+        assert tty_t_load_saved().is_empty()
+        assert app.cfg.key == ""
+    }
+}
+
+test "tty TestInteractiveNoKeyDoesNotPreload" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Net.Live,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+    } {
+        tty_t_setup_env()
+        tty_t_write_config("[opencode]\nurl=http://local.test\nmodel=m1\n")?
+        let cfg = tty_t_load_config_any()
+        let app = AppState { cfg }
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = []
+        std.sys.Stdio.Capture.feed_text("\x1b")
+        let input = TtyInput.from_text("\x04")
+        interactive_entry_with(mut app, mut sess, mut history, false, mut input, 80u64, false)
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("no API key is set for opencode")
+        assert err.contains("opencode/m1 · thinking high · / for commands")
+        assert http.ClientStubCtrl.requests().is_empty()
+    }
+}
+
+test "tty TestInteractivePreloadModels" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Net.Live,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+    } {
+        tty_t_setup_env()
+        http.ClientStubCtrl.on_get("/models", 200u16, tty_t_models_json(["m1"]))
+        tty_t_write_config("[opencode]\nurl=http://local.test\nkey=k\nmodel=m1\n")?
+        let cfg = tty_t_load_config_any()
+        let app = AppState { cfg }
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = []
+        let input = TtyInput.from_text("\x04")
+        interactive_entry_with(mut app, mut sess, mut history, false, mut input, 80u64, false)
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("opencode/m1 · thinking high · / for commands")
+        assert !err.contains("error:")
+        assert !std.sys.Stdio.Capture.stdout_text()?.contains("model for")
+        assert !http.ClientStubCtrl.requests().is_empty()
+        let ids = model_cached_ids(app.cfg.clone(), app.model_cache.clone())
+        assert tty_t_contains(ids, "m1")
+    }
+}
+
+test "tty TestReadLineMenuEnterShowsLabel" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Env.Empty } {
+        let menu: Vec<EditorMenuItem> = [
+            EditorMenuItem { label: "/model", note: "select a model" },
+            EditorMenuItem { label: "/thinking", note: "set thinking level" },
+        ]
+        let names = cmd_all_names()
+        let specs: Vec<EditorArgSpec> = []
+        let (res, out) = read_line_from_bytes(
+            std.bytes.of_str("/mo\r"),
+            "› ",
+            "",
+            [],
+            80u64,
+            menu,
+            names,
+            specs,
+        )
+        match res {
+            .Submit(line) => assert line == "/model",
+            _ => assert false,
+        }
+        assert out.contains("\x1b[1m› \x1b[0m/model")
+    }
+}
+
+// ============================================================================
+// Interactive compact and other helper flows
+// ============================================================================
+
+test "tty interactive loop handles compact and quit" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Net.Live,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+    } {
+        tty_t_setup_env()
+        http.ClientStubCtrl.on_get("/models", 200u16, tty_t_models_json(["m"]))
+        http.ClientStubCtrl.on_post(
+            "/chat/completions",
+            200u16,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"short summary\"}}]}\n\ndata: [DONE]\n\n",
+        )
+        tty_t_write_config("[opencode]\nurl=http://local.test\nkey=k\nmodel=m\n")?
+        let cfg = tty_t_load_config_any()
+        let app = AppState { cfg }
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = [tty_t_user("first"), tty_t_assistant("second")]
+        let input = TtyInput.from_text("/compact keep notes\r/quit\r")
+        interactive_entry_with(mut app, mut sess, mut history, false, mut input, 80u64, false)
+        assert history.len() == 1u64
+        assert j_get_str(history[0], "content").starts_with("Summary of the conversation so far:\nshort summary")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("compacted 2 messages")
+        let saved = tty_t_load_saved()
+        assert saved.len() == 1u64
+        assert j_get_str(saved[0], "content").starts_with("Summary of the conversation so far:")
+        let reqs = http.ClientStubCtrl.requests()
+        let found = false
+        for r in reqs {
+            if r.method is http.Method.Post {
+                let body = tty_t_req_body(r)
+                if body.contains("keep notes") {
+                    found = true
+                }
+            }
+        }
+        assert found
+    }
+}
+
+test "tty interactive step reload resets prompt cache" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Net.Live,
+        std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic,
+    } {
+        tty_t_setup_env()
+        tty_t_write_config("[opencode]\nurl=http://local.test\nkey=k\nmodel=m\n")?
+        let cfg = tty_t_load_config_any()
+        let app = AppState { cfg, system_prompt_cache: .Some("cached") }
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = []
+        let mgr = McpManager {}
+        let input_history: Vec<str> = []
+        let outcome = interactive_step(
+            mut app,
+            mut sess,
+            mut history,
+            mut mgr,
+            mut input_history,
+            "/reload",
+            false,
+        )
+        assert outcome is .Continue { initial: "" }
+        assert app.system_prompt_cache is .None
+        mcp_close_all(move mgr)
+    }
+}
+

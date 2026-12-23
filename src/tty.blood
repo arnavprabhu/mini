@@ -1,0 +1,935 @@
+namespace mini
+
+// ============================================================================
+// Interactive TTY loop, key watcher, bang escape and compaction helpers.
+// Port of tty.go.
+// ============================================================================
+
+/// Returns whether the byte could continue a UTF-8 scalar.
+priv fn tty_is_cont(b: u8) -> bool {
+    (b & 0xC0u8) == 0x80u8
+}
+
+/// Number of bytes in the last UTF-8 scalar of b, or 1 for invalid input.
+priv fn tty_last_rune_len(b: [u8]) -> u64 {
+    let n = b.len()
+    if n == 0 {
+        return 0
+    }
+    let start = n - 1
+    let mut_i = start
+    while mut_i > 0 && n - mut_i < 4 && tty_is_cont(b[mut_i]) {
+        mut_i -= 1
+    }
+    let lead = b[mut_i]
+    let want: u64 = if lead < 0x80u8 {
+        1
+    } else if lead >= 0xC2u8 && lead <= 0xDFu8 {
+        2
+    } else if lead >= 0xE0u8 && lead <= 0xEFu8 {
+        3
+    } else if lead >= 0xF0u8 && lead <= 0xF4u8 {
+        4
+    } else {
+        1
+    }
+    if want == 0 || want != n - mut_i {
+        return 1
+    }
+    for i in mut_i + 1..n {
+        if !tty_is_cont(b[i]) {
+            return 1
+        }
+    }
+    want
+}
+
+priv fn tty_bytes_to_str(b: [u8]) -> str {
+    std.text.from_utf8_lossy(b)
+}
+
+/// Normalizes CRLF and CR line endings to LF, like pasteText.
+pub fn paste_text(p: [u8]) -> str {
+    let s = tty_bytes_to_str(p)
+    let s = std.text.replace(s, "\r\n", "\n")
+    std.text.replace(s, "\r", "\n")
+}
+
+priv fn tty_find_bytes(hay: [u8], from: u64, needle: str) -> Option<u64> {
+    let n = hay.len()
+    let m = needle.len()
+    if m == 0 || from + m > n {
+        return .None
+    }
+    let i = from
+    while i + m <= n {
+        let same = true
+        for k in 0..m {
+            if hay[i + k] != needle.byte(k) {
+                same = false
+                break
+            }
+        }
+        if same {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Turns raw key bytes typed during a run into the next prompt's initial text.
+/// Control bytes and escape sequences are dropped; bracketed paste keeps its
+/// text. cancelled reports Ctrl-C or a lone Esc.
+pub fn key_text(raw: [u8]) -> (str, bool) {
+    let b: Vec<u8> = []
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let c = raw[i]
+        if c == 0x03u8 {
+            return (tty_bytes_to_str(b), true)
+        }
+        if c == 0x1bu8 {
+            if i + 1 == n {
+                return (tty_bytes_to_str(b), true) // lone Esc
+            }
+            let next = i + 1
+            if raw[next] != '[' {
+                i = next + 1 // Alt+key: dropped
+                continue
+            }
+            let j = next + 1
+            while j < n && !(raw[j] >= 0x40u8 && raw[j] <= 0x7eu8) {
+                j += 1
+            }
+            if j == n {
+                return (tty_bytes_to_str(b), false) // incomplete escape sequence
+            }
+            if raw[j] == '~' && tty_bytes_to_str(raw[next + 1..j]) == "200" {
+                let rest_start = j + 1
+                match tty_find_bytes(raw, rest_start, "\x1b[201~") {
+                    .Some(end) => {
+                        let pasted = paste_text(raw[rest_start..end])
+                        b.push_str(pasted)
+                        i = end + 6
+                    }
+                    .None => {
+                        let pasted = paste_text(raw[rest_start..n])
+                        b.push_str(pasted)
+                        return (tty_bytes_to_str(b), false)
+                    }
+                }
+            } else {
+                i = j + 1
+            }
+            continue
+        }
+        if c == '\r' || c == '\n' {
+            i += 1
+            continue
+        }
+        if c == 0x7fu8 || c == 0x08u8 {
+            let len = tty_last_rune_len(b)
+            if len > 0 && len <= b.len() {
+                b.truncate(b.len() - len)
+            }
+            i += 1
+            continue
+        }
+        if c < 0x20u8 {
+            i += 1
+            continue
+        }
+        b.push(c)
+        i += 1
+    }
+    (tty_bytes_to_str(b), false)
+}
+
+/// Fixed-size key-watcher result used by tests and live watching.
+pub struct TtyWatchState {
+    pub raw: Vec<u8> = [],
+    pub stop: bool = false,
+    pub eof: bool = false,
+}
+
+/// Applies the key watcher to a complete byte sequence. source_closed models
+/// the key channel closing (which cancels the run); otherwise ending the bytes
+/// means the run completed normally.
+pub fn watch_keys(raw: [u8], source_closed: bool) -> (str, bool) {
+    let used: Vec<u8> = []
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let b = raw[i]
+        used.push(b)
+        i += 1
+        if b == 0x03u8 {
+            let (text, _) = key_text(used)
+            return (text, true)
+        }
+        if b == 0x1bu8 {
+            if i >= n {
+                if source_closed {
+                    let (text, _) = key_text(used)
+                    return (text, true)
+                }
+                let (text, _) = key_text(used)
+                return (text, false)
+            }
+            let b2 = raw[i]
+            used.push(b2)
+            i += 1
+            if b2 == '[' {
+                while i < n {
+                    let c = raw[i]
+                    used.push(c)
+                    i += 1
+                    if c >= 0x40u8 && c <= 0x7eu8 {
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let (text, _) = key_text(used)
+    if source_closed {
+        return (text, true)
+    }
+    (text, false)
+}
+
+priv fn tty_write_out(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(s)? } catch {
+        std.sys.IoError { .. } => ()
+    }
+}
+
+priv fn tty_print_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+/// Runs a ! line as a shell command, shows its output and stores it in history.
+pub fn bang_command(
+    mut app: AppState,
+    mut sess: SessionState,
+    mut history: Vec<std.json.Value>,
+    line: str,
+) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio,
+} {
+    bang_command_impl(mut app, mut sess, mut history, line, false, false)
+}
+
+/// bang_command with an optional cancellation token, describing which shell
+/// input is desired during a key-watched run.
+pub fn bang_command_with_cancel(
+    mut app: AppState,
+    mut sess: SessionState,
+    mut history: Vec<std.json.Value>,
+    line: str,
+    cancel: Option<std.tasks.CancelToken>,
+) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let cmd: view str = line[1..line.len()]
+    let trimmed = std.text.trim(cmd)
+    if trimmed.is_empty() {
+        return
+    }
+    let stop_before = cancel is .Some(tok) && tok.is_cancelled()
+    let out = if stop_before {
+        "[interrupted by the user]"
+    } else {
+        try { shell(trimmed.clone(), 120i64)? } catch {
+            e => "error: ${e.text()}",
+        }
+    }
+    let stopped = cancel is .Some(tok) && tok.is_cancelled()
+    let final_out = if stopped { "[interrupted by the user]" } else { out.clone() }
+    ui_out(mut app.ui, final_out.clone())
+    history.push(j_obj([
+        ("role", j_str("user")),
+        ("content", j_str("I ran `${trimmed}`:\n${clip(final_out.clone(), 30000i64)}")),
+    ]))
+    save_session(mut sess, history.clone())
+}
+
+priv fn bang_command_impl(
+    mut app: AppState,
+    mut sess: SessionState,
+    mut history: Vec<std.json.Value>,
+    line: str,
+    stop_before: bool,
+    _stop_after: bool,
+) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio,
+} {
+    let cmd: view str = line[1..line.len()]
+    let trimmed = std.text.trim(cmd)
+    if trimmed.is_empty() {
+        return
+    }
+    let out = if stop_before {
+        "[interrupted by the user]"
+    } else {
+        try { shell(trimmed.clone(), 120i64)? } catch {
+            e => "error: ${e.text()}",
+        }
+    }
+    ui_out(mut app.ui, out.clone())
+    history.push(j_obj([
+        ("role", j_str("user")),
+        ("content", j_str("I ran `${trimmed}`:\n${clip(out.clone(), 30000i64)}")),
+    ]))
+    save_session(mut sess, history.clone())
+}
+
+/// Compacts the history without extra instructions and saves the session.
+pub fn compact_and_save(
+    mut app: AppState,
+    mut sess: SessionState,
+    mut history: Vec<std.json.Value>,
+) -> () needs {
+    http.Client,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+} fails { MiniError } {
+    compact_and_save_with(mut app, mut sess, mut history, "")?
+}
+
+/// Compacts the history with instructions and, on success, saves the session.
+/// compact_with prints compacted_line itself.
+pub fn compact_and_save_with(
+    mut app: AppState,
+    mut sess: SessionState,
+    mut history: Vec<std.json.Value>,
+    instructions: str,
+) -> () needs {
+    http.Client,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+} fails { MiniError } {
+    compact_with(mut app, mut history, instructions)?
+    save_session(mut sess, history.clone())
+}
+
+// ============================================================================
+// Interactive input source and setup
+// ============================================================================
+
+/// Scripted or live byte source for read_line. from_text is used by tests.
+pub struct TtyInput {
+    pub buf: Vec<u8> = [],
+    pub pos: u64 = 0,
+    pub eof: bool = true,
+    pub live: bool = false,
+}
+
+pub fn TtyInput.from_text(s: str) -> TtyInput {
+    TtyInput { buf: std.bytes.of_str(s), pos: 0, eof: true, live: false }
+}
+
+pub fn TtyInput.live() -> TtyInput {
+    TtyInput { buf: Vec.new<u8>(), pos: 0, eof: false, live: true }
+}
+
+priv fn tty_input_poll(mut input: TtyInput) -> EditorPoll needs { std.sys.Stdio } {
+    if input.pos < input.buf.len() {
+        let b = input.buf[input.pos]
+        input.pos += 1
+        return EditorPoll.Byte(b)
+    }
+    if input.live {
+        let chunk = std.bytes.Bytes.with_capacity(1)
+        let n = try { std.sys.Stdio.read_in_max(mut chunk, 1u64)? } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n > 0 && chunk.len() > 0 {
+            return EditorPoll.Byte(chunk.byte(0))
+        }
+    }
+    EditorPoll.Eof
+}
+
+@derive(Eq)
+pub enum TtyStep {
+    Quit,
+    Continue { initial: str },
+}
+
+priv fn tty_arg_specs(names: Vec<str>, app: AppState) -> Vec<EditorArgSpec> needs {
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    let specs: Vec<EditorArgSpec> = []
+    for n in names {
+        let args = cmd_slash_args(n.clone(), app.clone())
+        if !args.is_empty() {
+            specs.push(EditorArgSpec { command: n.clone(), args })
+        }
+    }
+    specs
+}
+
+priv fn tty_need_nl(mut app: AppState) needs { std.sys.Stdio } {
+    if !app.ui.ended_nl {
+        let _ = try { std.sys.Stdio.write_err_bytes("\n")? } catch {
+            std.sys.IoError { .. } => ()
+        }
+        app.ui.ended_nl = true
+    }
+}
+
+priv fn tty_run_agent_plain(
+    mut app: AppState,
+    mut mcp: McpManager,
+    mut history: Vec<std.json.Value>,
+) -> Option<MiniError> needs {
+    http.Client,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let outcome: Result<(), MiniError> = try {
+        run_agent_with_cancel(mut app, mut mcp, mut history, Option.None)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e)
+    }
+    match outcome {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+priv fn tty_watch_live_loop(
+    st: std.sync.Shared<std.sync.Mutex<TtyWatchState>>,
+    source: std.tasks.CancelSource,
+) needs { std.sys.Stdio, std.sys.Net, std.sys.Clock } {
+    let running = true
+    while running {
+        let stop_now = std.sync.Shared.with_mutex<TtyWatchState, bool>(
+            st,
+            |mut s: TtyWatchState| -> bool { s.stop },
+        )
+        if stop_now {
+            break
+        }
+        let fd = std.os.from_raw(0)
+        let avail: u64 = try { std.sys.Net.readable(fd)? } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        let _ = std.os.into_raw(move fd)
+        if avail > 0 {
+            let chunk = std.bytes.Bytes.with_capacity(avail)
+            let n = try { std.sys.Stdio.read_in_max(mut chunk, avail)? } catch {
+                std.sys.IoError { .. } => 0u64
+            }
+            if n == 0 || chunk.len() == 0 {
+                std.sync.Shared.with_mutex<TtyWatchState, ()>(
+                    st,
+                    |mut s: TtyWatchState| { s.eof = true },
+                )
+                break
+            }
+            std.sync.Shared.with_mutex<TtyWatchState, ()>(
+                st,
+                |mut s: TtyWatchState| {
+                    for i in 0..chunk.len() {
+                        s.raw.push(chunk.byte(i))
+                    }
+                },
+            )
+            let raw_now = std.sync.Shared.with_mutex<TtyWatchState, Vec<u8>>(
+                st,
+                |mut s: TtyWatchState| -> Vec<u8> { s.raw.clone() },
+            )
+            let (_, stop_key) = key_text(raw_now)
+            if stop_key {
+                source.cancel()
+            }
+        } else {
+            std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000i64 })
+        }
+    }
+}
+
+priv fn tty_watch_stop(st: std.sync.Shared<std.sync.Mutex<TtyWatchState>>) {
+    std.sync.Shared.with_mutex<TtyWatchState, ()>(
+        st,
+        |mut s: TtyWatchState| { s.stop = true },
+    )
+}
+
+priv fn tty_watch_read(
+    st: std.sync.Shared<std.sync.Mutex<TtyWatchState>>,
+) -> (Vec<u8>, bool) {
+    std.sync.Shared.with_mutex<TtyWatchState, (Vec<u8>, bool)>(
+        st,
+        |mut s: TtyWatchState| -> (Vec<u8>, bool) { (s.raw.clone(), s.eof) },
+    )
+}
+
+priv fn tty_run_agent_watched(
+    mut app: AppState,
+    mut mcp: McpManager,
+    mut history: Vec<std.json.Value>,
+) -> (bool, str, Option<MiniError>) needs {
+    http.Client,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.tasks.Tasks,
+} {
+    let st = std.sync.Shared.new_mutex<TtyWatchState>(TtyWatchState {})
+    let source = std.tasks.CancelSource.new()
+    let token = source.token()
+    let err_opt: Option<MiniError> = .None
+    scope {
+        let task = fork {
+            let h = st.share()
+            tty_watch_live_loop(h, source)
+            std.sync.Shared.release_mutex(move h)
+        }
+        let outcome: Result<(), MiniError> = try {
+            run_agent_with_cancel(mut app, mut mcp, mut history, Option.Some(token))?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e)
+        }
+        tty_watch_stop(st)
+        task.join_ok()
+        match outcome {
+            .Ok(_) => err_opt = .None,
+            .Err(e) => err_opt = .Some(e),
+        }
+    }
+    let raw_closed = tty_watch_read(st)
+    let raw = raw_closed.0
+    let (typed, stop_key) = watch_keys(raw, false)
+    let was_cancelled = source.is_cancelled() || stop_key
+    source.close()
+    std.sync.Shared.release_mutex(move st)
+    (was_cancelled, typed, err_opt)
+}
+
+priv fn tty_run_agent_maybe_watched(
+    mut app: AppState,
+    mut mcp: McpManager,
+    mut history: Vec<std.json.Value>,
+    live_watch: bool,
+) -> (bool, str, Option<MiniError>) needs {
+    http.Client,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.tasks.Tasks,
+} {
+    if live_watch {
+        return tty_run_agent_watched(mut app, mut mcp, mut history)
+    }
+    let err_opt = tty_run_agent_plain(mut app, mut mcp, mut history)
+    (false, "", err_opt)
+}
+
+priv fn tty_step_impl(
+    mut app: AppState,
+    mut sess: SessionState,
+    mut history: Vec<std.json.Value>,
+    mut mcp: McpManager,
+    mut input_history: Vec<str>,
+    line: str,
+    live_watch: bool,
+) -> TtyStep needs {
+    http.Client,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.tasks.Tasks,
+} {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return TtyStep.Continue { initial: "" }
+    }
+    input_history.push(line.clone())
+    hist_append(line.clone())
+
+    if line.starts_with("/") {
+        let out = cmd_exec(mut app, mut sess, mut history, line.clone())
+        match out {
+            .Quit => return TtyStep.Quit,
+            .NextPrompt { text } => return TtyStep.Continue { initial: text },
+            .Compact { instructions } => {
+                let res: Result<(), MiniError> = try {
+                    compact_and_save_with(mut app, mut sess, mut history, instructions)?
+                    Result.Ok(())
+                } catch {
+                    e => Result.Err(e)
+                }
+                if res is .Err(e) {
+                    tty_print_err(ansi_red("compaction failed: ${e.text()}"))
+                }
+                return TtyStep.Continue { initial: "" }
+            }
+            .Reload => {
+                reset_system_prompt(mut app)
+                app.mcp_tools = mcp_list_tools(mcp)
+                return TtyStep.Continue { initial: "" }
+            }
+            .RunPrompt { text: _ } => {
+                let (cancelled, typed, err_opt) = tty_run_agent_maybe_watched(
+                    mut app,
+                    mut mcp,
+                    mut history,
+                    live_watch,
+                )
+                tty_need_nl(mut app)
+                if cancelled {
+                    tty_print_err("interrupted")
+                } else if err_opt is .Some(e) {
+                    tty_print_err(ansi_red("error: ${e.text()}"))
+                }
+                save_session(mut sess, history.clone())
+                return TtyStep.Continue { initial: typed }
+            }
+            .Handled => return TtyStep.Continue { initial: "" },
+            .NotCommand => {}
+        }
+    }
+
+    if line.starts_with("!") {
+        if live_watch {
+            let st = std.sync.Shared.new_mutex<TtyWatchState>(TtyWatchState {})
+            let source = std.tasks.CancelSource.new()
+            let token = source.token()
+            scope {
+                let task = fork {
+                    let h = st.share()
+                    tty_watch_live_loop(h, source)
+                    std.sync.Shared.release_mutex(move h)
+                }
+                bang_command_with_cancel(
+                    mut app,
+                    mut sess,
+                    mut history,
+                    line.clone(),
+                    Option.Some(token),
+                )
+                tty_watch_stop(st)
+                task.join_ok()
+            }
+            let raw = tty_watch_read(st).0
+            let (typed, _) = watch_keys(raw, false)
+            source.close()
+            std.sync.Shared.release_mutex(move st)
+            return TtyStep.Continue { initial: typed }
+        }
+        bang_command(mut app, mut sess, mut history, line.clone())
+        return TtyStep.Continue { initial: "" }
+    }
+
+    if cfg_key_error(app.cfg.clone()) is .Some(e) {
+        tty_print_err(ansi_red("error: ${e.text()}"))
+        return TtyStep.Continue { initial: line.clone() }
+    }
+
+    if app.stats.last_input > context_limit() {
+        let res: Result<(), MiniError> = try {
+            compact_and_save_with(mut app, mut sess, mut history, "")?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e)
+        }
+        if res is .Err(e) {
+            tty_print_err(ansi_red("compaction failed: ${e.text()}"))
+        }
+    }
+
+    let (msg, attached) = build_user_message(line.clone())
+    if !attached.is_empty() {
+        tty_print_err(ansi_dim("attached: ${std.text.join(attached, ", ")}"))
+    }
+    history.push(move msg)
+    let (cancelled, typed, err_opt) = tty_run_agent_maybe_watched(
+        mut app,
+        mut mcp,
+        mut history,
+        live_watch,
+    )
+    tty_need_nl(mut app)
+    if cancelled {
+        tty_print_err("interrupted")
+    } else if err_opt is .Some(e) {
+        tty_print_err(ansi_red("error: ${e.text()}"))
+    }
+    save_session(mut sess, history.clone())
+    TtyStep.Continue { initial: typed }
+}
+
+/// Handles one submitted interactive line. Useful for deterministic tests.
+pub fn interactive_step(
+    mut app: AppState,
+    mut sess: SessionState,
+    mut history: Vec<std.json.Value>,
+    mut mcp: McpManager,
+    mut input_history: Vec<str>,
+    line: str,
+    live_watch: bool,
+) -> TtyStep needs {
+    http.Client,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.tasks.Tasks,
+} {
+    tty_step_impl(mut app, mut sess, mut history, mut mcp, mut input_history, line, live_watch)
+}
+
+/// Runs the read_line loop on the supplied input and key watcher mode.
+pub fn interactive_loop_with(
+    mut app: AppState,
+    mut sess: SessionState,
+    mut history: Vec<std.json.Value>,
+    mut mcp: McpManager,
+    mut input: TtyInput,
+    mut input_history: Vec<str>,
+    width: u64,
+    live_watch: bool,
+) -> () needs {
+    http.Client,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.tasks.Tasks,
+} {
+    let initial = ""
+    loop {
+        let menu = cmd_menu_items()
+        let names = cmd_all_names()
+        let specs = tty_arg_specs(names.clone(), app.clone())
+        let sink = EditorSink.stdio()
+        let res = read_line(
+            { => tty_input_poll(mut input) },
+            mut sink,
+            "› ",
+            initial.clone(),
+            input_history.clone(),
+            width,
+            menu,
+            names,
+            specs,
+        )
+        initial = ""
+        match res {
+            .Eof => return,
+            .Interrupt => return,
+            .Clear => {
+                initial = ""
+                continue
+            }
+            .Submit { text } => {
+                let line = text.clone()
+                if line.trim().is_empty() {
+                    continue
+                }
+                match tty_step_impl(
+                    mut app,
+                    mut sess,
+                    mut history,
+                    mut mcp,
+                    mut input_history,
+                    line,
+                    live_watch,
+                ) {
+                    .Quit => return,
+                    .Continue { initial: next } => {
+                        initial = next
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn tty_preload_models(mut app: AppState) needs {
+    http.Client,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.tasks.Tasks,
+} {
+    let cfg = app.cfg.clone()
+    let cache = app.model_cache.clone()
+    let ok = try {
+        let _ = list_models(cfg, "", mut cache)?
+        true
+    } catch {
+        _ => false
+    }
+    if ok {
+        app.model_cache = cache
+    }
+}
+
+/// Interactive session body minus terminal raw-mode setup, with injectable
+/// input so tests can drive the whole flow deterministically.
+pub fn interactive_entry_with(
+    mut app: AppState,
+    mut sess: SessionState,
+    mut history: Vec<std.json.Value>,
+    resume: bool,
+    mut input: TtyInput,
+    width: u64,
+    live_watch: bool,
+) -> () needs {
+    http.Client,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.tasks.Tasks,
+} {
+    if cfg_key_error(app.cfg.clone()) is .Some(_) {
+        let setup = first_run_setup(mut app, mut sess, mut history)
+        if setup is .Quit {
+            return
+        }
+    }
+
+    let note = update_notice(VERSION)
+    if !note.is_empty() {
+        tty_print_err(ansi_green(note))
+    }
+
+    let cwd = current_dir()
+    if !is_dir_trusted(cwd.clone()) {
+        let trust_input = CmdInput.new()
+        if !cmd_check_trust(mut app, mut trust_input) {
+            return
+        }
+    }
+
+    let trusted = is_project_trusted(cwd.clone())
+    let mcp = mcp_init(cwd.clone(), trusted)
+    defer mcp_close_all(move mcp)
+
+    if resume {
+        session_new(mut sess)
+        history.clear()
+        let resume_input = CmdInput.new()
+        cmd_resume(mut app, mut sess, mut resume_input, mut history)
+    }
+
+    if cfg_key_error(app.cfg.clone()) is .None {
+        tty_preload_models(mut app)
+    }
+
+    tty_print_err(ansi_dim(
+        "${app.cfg.provider}/${app.cfg.model} · thinking ${app.cfg.effort} · / for commands",
+    ))
+
+    let input_history = hist_load()
+    interactive_loop_with(
+        mut app,
+        mut sess,
+        mut history,
+        mut mcp,
+        mut input,
+        mut input_history,
+        width,
+        live_watch,
+    )
+}
+
+/// Terminal session loop. Sets raw mode, then runs interactive_entry_with.
+pub fn interactive_entry(
+    mut app: AppState,
+    mut sess: SessionState,
+    mut history: Vec<std.json.Value>,
+    resume: bool,
+) needs {
+    http.Client,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Tty,
+    std.sys.Net,
+    std.tasks.Tasks,
+} {
+    let mode = tty_terminal_setup()
+    defer tty_restore(mode)
+    let width = sys_term_width()
+    let input = TtyInput.live()
+    interactive_entry_with(mut app, mut sess, mut history, resume, mut input, width, true)
+}
+
+priv fn tty_terminal_setup() -> Option<std.sys.TtyMode> needs { std.sys.Stdio, std.sys.Tty } {
+    let mode = sys_terminal_setup()
+    tty_write_out("\x1b[?2004h")
+    mode
+}
+
+priv fn tty_restore(mode: Option<std.sys.TtyMode>) needs { std.sys.Stdio, std.sys.Tty } {
+    tty_write_out("\x1b[?2004l")
+    sys_restore(mode)
+}

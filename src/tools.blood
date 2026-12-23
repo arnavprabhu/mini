@@ -833,7 +833,7 @@ pub fn glob_match(pattern: str, rel: str) -> bool {
 }
 
 pub fn skip_search_dir(name: str) -> bool {
-    name == ".git" || name == "node_modules" || name == ".hg" || name == ".svn"
+    name == ".git" || name == ".blood" || name == "node_modules" || name == ".hg" || name == ".svn"
 }
 
 priv fn join_path(base: str, child: str) -> str {
@@ -889,12 +889,12 @@ priv fn cap_lines(s: str, max_lines: u64, unit: str) -> str {
 
 priv fn collect_files(root: str) -> Vec<(str, str)> needs { std.sys.Fs } {
     let out: Vec<(str, str)> = []
-    let stack: Vec<(str, str)> = [(root.clone(), "".clone())]
+    let stack: Vec<(str, str)> = [(root.clone(), "")]
     loop {
         if stack.is_empty() {
             break
         }
-        let item = stack.pop() ?? (root.clone(), "".clone())
+        let item = stack.pop() ?? (root.clone(), "")
         let dir = item.0
         let prefix = item.1
         let listed: Option<Vec<std.sys.DirEntry>> = try {
@@ -1056,7 +1056,7 @@ pub fn glob_fallback(pattern: str, root: str = ".") -> str needs { std.sys.Fs } 
         }
     } else {
         if glob_match(pattern, ".") {
-            let display = if root == "." { ".".clone() } else { to_slash(root) }
+            let display = if root == "." { "." } else { to_slash(root) }
             paths.push(display)
         }
     }
@@ -1387,7 +1387,7 @@ priv fn tool_edit_impl(
 pub fn tool_grep(args: std.json.Value) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { MiniError } {
     let pattern = j_get_str(args, "pattern")
     let root_arg = j_get_str(args, "path")
-    let root = if root_arg.is_empty() { ".".clone() } else { root_arg }
+    let root = if root_arg.is_empty() { "." } else { root_arg }
     let glob = j_get_str(args, "glob")
     let ignore_case = j_get_bool(args, "ignore_case")
     let (kind, bin) = find_search_bin()
@@ -1403,7 +1403,7 @@ pub fn tool_grep(args: std.json.Value) -> str needs { std.sys.Env, std.sys.Fs, s
 pub fn tool_glob(args: std.json.Value) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { MiniError } {
     let pattern = j_get_str(args, "pattern")
     let root_arg = j_get_str(args, "path")
-    let root = if root_arg.is_empty() { ".".clone() } else { root_arg }
+    let root = if root_arg.is_empty() { "." } else { root_arg }
     let (_, bin) = find_search_bin()
     if !bin.is_empty() {
         if try_external_glob(bin, pattern, root) is .Some(out) {

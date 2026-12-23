@@ -345,7 +345,7 @@ test "picker extensions support ctrl-w custom input filters and max rows" {
         width: 80,
         allow_custom: true,
     }
-    let st = pick_initial(many, opts.clone())
+    let st = pick_initial(many, opts)
     assert st.matches == [1u64, 2, 0]
     assert st.rows == 2
     assert pick_frame("Pick", many, st, 80).contains(

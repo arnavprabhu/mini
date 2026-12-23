@@ -1,10 +1,679 @@
 namespace mini
 
-pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        let _ = try { std.sys.Stdio.write_out("mini $VERSION\n")? } catch {
-            std.sys.IoError { .. } => ()
+// Port of main.go: CLI entry point, flag parsing, direct tool mode, one-shot
+// prompt mode and interactive boot.
+
+// ============================================================================
+// Output helpers
+// ============================================================================
+
+priv fn cli_out(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(s)? } catch {
+        std.sys.IoError { .. } => ()
+    }
+}
+
+priv fn cli_err_raw(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_err_bytes(s)? } catch {
+        std.sys.IoError { .. } => ()
+    }
+}
+
+priv fn cli_err(s: str) needs { std.sys.Stdio } {
+    cli_err_raw("${s}\n")
+}
+
+priv fn cli_is_no_key(e: MiniError) -> bool {
+    match e {
+        .NoKey { .. } => true,
+        _ => false,
+    }
+}
+
+// ============================================================================
+// Small CLI helpers
+// ============================================================================
+
+// version_line formats the one line printed by -version.
+pub fn version_line(v: str) -> str {
+    "mini ${v} ${host_os_name()}/${host_arch_name()}"
+}
+
+// stdin_not_terminal reports whether stdin is a pipe or a file.
+pub fn stdin_not_terminal() -> bool needs { std.sys.Stdio } {
+    !std.sys.Stdio.is_tty(0i32)
+}
+
+// flag_arg_error rejects -r combined with a prompt or piped input.
+pub fn flag_arg_error(resume: bool, prompt: str, piped: bool) -> Option<MiniError> {
+    if !resume {
+        return .None
+    }
+    if !prompt.is_empty() {
+        return .Some(err_msg("-r cannot be combined with -p"))
+    }
+    if piped {
+        return .Some(err_msg("-r cannot be combined with piped input"))
+    }
+    .None
+}
+
+// model_line formats one model list entry for -list-models.
+pub fn model_line(m: ModelInfo) -> str {
+    let parts: Vec<str> = [m.id.clone()]
+    if !m.name.is_empty() {
+        parts.push(m.name.clone())
+    }
+    if !m.levels.is_empty() {
+        let levels = std.text.join(m.levels.clone(), " ")
+        parts.push("[${levels}]")
+    }
+    std.text.join(parts, "  ")
+}
+
+// resolve_provider_model_ref applies -provider to -m/-model without double-prefixing.
+pub fn resolve_provider_model_ref(prov_name: str, model_ref: str) -> str {
+    if model_ref.is_empty() {
+        return "${prov_name}/"
+    }
+    let prefix = "${prov_name}/"
+    if model_ref.starts_with(prefix) {
+        return model_ref.clone()
+    }
+    "${prov_name}/${model_ref}"
+}
+
+priv fn cli_read_stdin_all() -> str needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    loop {
+        let res: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Stdio.read_in(mut b)?)
+        } catch {
+            e => Result.Err(e)
         }
-        0u8
+        match res {
+            .Ok(n) => if n == 0u64 { break },
+            .Err(_) => break,
+        }
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+// cli_parse_bool mirrors Go strconv.ParseBool.
+priv fn cli_parse_bool(s: str) -> Option<bool> {
+    if s == "1" || s == "t" || s == "T" || s == "true" || s == "TRUE" || s == "True" {
+        .Some(true)
+    } else if s == "0" || s == "f" || s == "F" || s == "false" || s == "FALSE" || s == "False" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+// ============================================================================
+// Flag parsing
+// ============================================================================
+
+@derive(Eq)
+pub struct ParsedFlags {
+    pub prompt: str = "",
+    pub model_ref: str = "",
+    pub provider: str = "",
+    pub thinking: str = "",
+    pub list_models: bool = false,
+    pub code: bool = false,
+    pub cont: bool = false,
+    pub resume: bool = false,
+    pub verbose: bool = false,
+    pub show_version: bool = false,
+    pub help: bool = false,
+    pub positional: Vec<str> = [],
+}
+
+const CLI_USAGE: str = "usage: mini [flags]\n  -p <prompt>           one-shot prompt\n  -m, -model <ref>      model, provider/model or provider/model:level\n  -provider <name>      provider name\n  -thinking <level>     thinking level\n  -list-models [filter] list the provider's models and exit\n  -code                 codemode on\n  -c                    continue the last session of this directory\n  -r                    start with the session picker\n  -v                    show the model's reasoning\n  -version              print the version and exit\n  -h, -help             print this usage and exit\n"
+
+// parse_cli_flags parses the flags accepted by main (args excludes argv[0]).
+pub fn parse_cli_flags(args: Vec<str>) -> Result<ParsedFlags, (u8, str)> {
+    let out = ParsedFlags {}
+    let parsing = true
+    let i = 0u64
+    while i < args.len() {
+        let raw = args[i].clone()
+        if !parsing {
+            out.positional.push(raw)
+            i += 1
+            continue
+        }
+        if raw == "--" {
+            parsing = false
+            i += 1
+            continue
+        }
+        if !raw.starts_with("-") || raw == "-" {
+            parsing = false
+            out.positional.push(raw)
+            i += 1
+            continue
+        }
+        let body = if raw.starts_with("--") {
+            let v: view str = raw[2..raw.len()]
+            v.to_owned()
+        } else {
+            let v: view str = raw[1..raw.len()]
+            v.to_owned()
+        }
+        let name = body.clone()
+        let inline_val: Option<str> = .None
+        if split_once(body, "=") is .Some(pair) {
+            name = pair.0
+            inline_val = .Some(pair.1)
+        }
+
+        let is_value_flag = name == "p" || name == "m" || name == "model" || name == "provider" || name == "thinking"
+        if is_value_flag {
+            let val: str = if inline_val is .Some(v) {
+                v
+            } else {
+                if i + 1u64 >= args.len() {
+                    return Result.Err((2u8, "flag needs an argument: -${name}"))
+                }
+                i += 1
+                args[i].clone()
+            }
+            if name == "p" {
+                out.prompt = val
+            } else if name == "m" || name == "model" {
+                out.model_ref = val
+            } else if name == "provider" {
+                out.provider = val
+            } else {
+                out.thinking = val
+            }
+            i += 1
+            continue
+        }
+
+        let is_bool_flag = name == "list-models"
+            || name == "code"
+            || name == "c"
+            || name == "r"
+            || name == "v"
+            || name == "version"
+            || name == "h"
+            || name == "help"
+        if is_bool_flag {
+            let bval: bool = if inline_val is .Some(v) {
+                let parsed = cli_parse_bool(v.clone())
+                if parsed is .Some(b) {
+                    b
+                } else {
+                    return Result.Err((2u8, "invalid boolean value \"${v}\" for -${name}"))
+                }
+            } else {
+                true
+            }
+            if name == "list-models" {
+                out.list_models = bval
+            } else if name == "code" {
+                out.code = bval
+            } else if name == "c" {
+                out.cont = bval
+            } else if name == "r" {
+                out.resume = bval
+            } else if name == "v" {
+                out.verbose = bval
+            } else if name == "version" {
+                out.show_version = bval
+            } else {
+                out.help = bval
+            }
+            i += 1
+            continue
+        }
+
+        return Result.Err((2u8, "flag provided but not defined: -${name}"))
+    }
+    Result.Ok(out)
+}
+
+// ============================================================================
+// Direct tool mode
+// ============================================================================
+
+// run_tool_cli maps positional args onto params and runs one tool.
+pub fn run_tool_cli(
+    mut app: AppState,
+    mut mcp: McpManager,
+    t: ToolDef,
+    args: Vec<str>,
+) -> Result<str, (u8, str)> needs {
+    http.Client,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+} {
+    let pairs: Vec<(str, std.json.Value)> = []
+    let stdin_used = false
+    let params_len = t.params.len()
+    for pi in 0..params_len {
+        let p = t.params[pi].clone()
+        let v = ""
+        if pi < args.len() && pi == params_len - 1u64 && args.len() > params_len {
+            let pieces: Vec<str> = []
+            for aj in pi..args.len() {
+                pieces.push(args[aj].clone())
+            }
+            v = std.text.join(pieces, " ")
+        } else if pi < args.len() {
+            v = args[pi].clone()
+        } else if !p.req {
+            continue
+        } else if !stdin_used && stdin_not_terminal() {
+            v = cli_read_stdin_all()
+            stdin_used = true
+        } else {
+            return Result.Err((2u8, "usage: mini ${t.name} <param> [param]..."))
+        }
+
+        if p.typ == "integer" {
+            let n_opt: Option<i64> = try {
+                Option.Some(std.num.parse_i64(v.clone())?)
+            } catch {
+                std.Malformed { .. } => Option.None,
+                std.Overflow { .. } => Option.None,
+            }
+            if n_opt is .Some(n) {
+                pairs.push((p.name.clone(), j_int(n)))
+            } else {
+                return Result.Err((1u8, "param ${p.name}: not an integer"))
+            }
+        } else if p.typ == "boolean" {
+            if cli_parse_bool(v.clone()) is .Some(b) {
+                pairs.push((p.name.clone(), j_bool(b)))
+            } else {
+                return Result.Err((1u8, "param ${p.name}: not a boolean"))
+            }
+        } else {
+            pairs.push((p.name.clone(), j_str(v.clone())))
+        }
+    }
+
+    let args_val = j_obj(pairs)
+    let res: Result<str, MiniError> = if t.name == "bash" {
+        try { Result.Ok(tool_bash(args_val)?) } catch { e => Result.Err(e) }
+    } else if t.name == "read" {
+        try { Result.Ok(tool_read(args_val)?) } catch { e => Result.Err(e) }
+    } else if t.name == "write" {
+        try { Result.Ok(tool_write(args_val)?) } catch { e => Result.Err(e) }
+    } else if t.name == "edit" {
+        try { Result.Ok(tool_edit(args_val)?) } catch { e => Result.Err(e) }
+    } else if t.name == "grep" {
+        try { Result.Ok(tool_grep(args_val)?) } catch { e => Result.Err(e) }
+    } else if t.name == "glob" {
+        try { Result.Ok(tool_glob(args_val)?) } catch { e => Result.Err(e) }
+    } else if t.name == "search" {
+        Result.Ok(tool_search(args_val))
+    } else if t.name == "fetch" {
+        Result.Ok(tool_fetch(args_val))
+    } else if t.name == "agent" {
+        try { Result.Ok(tool_agent(mut app, mut mcp, args_val)?) } catch { e => Result.Err(e) }
+    } else if t.name == "code" {
+        try { Result.Ok(tool_code(args_val)?) } catch { e => Result.Err(e) }
+    } else {
+        try { Result.Ok(mcp_call_tool(mut mcp, t.name.clone(), args_val)?) } catch { e => Result.Err(e) }
+    }
+    match res {
+        .Ok(s) => Result.Ok(s),
+        .Err(e) => Result.Err((1u8, e.text())),
+    }
+}
+
+// ============================================================================
+// Model listing
+// ============================================================================
+
+// cli_list_models resolves oauth credentials and lists the configured provider's models.
+priv fn cli_list_models(
+    cfg: Config,
+    mut cache: Map<str, Vec<ModelInfo>>,
+) -> Vec<ModelInfo> needs {
+    http.Client,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { MiniError } {
+    let eff = cfg.clone()
+    let account = ""
+    if prov_builtin(cfg.provider.clone()) is .Some(p) {
+        let tok_res: Result<(str, str), MiniError> = try {
+            Result.Ok(oauth_ensure_token(p.clone(), cfg.clone(), false)?)
+        } catch {
+            e => Result.Err(e)
+        }
+        match tok_res {
+            .Ok(pair) => {
+                eff.key = pair.0
+                account = pair.1
+            }
+            .Err(e) => {
+                if cfg.provider == "clinepass" {
+                    let fb = fallback_models(cfg.clone())
+                    if !fb.is_empty() {
+                        cache.insert(model_cache_key(cfg.clone()), fb.clone())
+                        return fb
+                    }
+                }
+                fail e
+            }
+        }
+    }
+    list_models(eff, account, mut cache)?
+}
+
+// ============================================================================
+// Interactive hook
+// ============================================================================
+
+priv fn run_interactive_entry(
+    mut app: AppState,
+    mut sess: SessionState,
+    mut history: Vec<std.json.Value>,
+    resume: bool,
+) needs {
+    http.Client,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Tty,
+    std.sys.Net,
+    std.tasks.Tasks,
+} {
+    interactive_entry(mut app, mut sess, mut history, resume)
+}
+
+// ============================================================================
+// CLI entry point
+// ============================================================================
+
+pub fn run_cli(args: Vec<str>) -> u8 needs {
+    http.Client,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Tty,
+    std.sys.Net,
+    std.tasks.Tasks,
+} {
+    // std.os.args() already excludes argv[0] on the native runtime. Accept a
+    // Go-style argv[0] of "mini" too, for in-process callers that mirror os.Args.
+    let rest = args.clone()
+    if rest.len() > 1u64
+        && (rest[0] == "mini"
+            || rest[0] == "mini.exe"
+            || rest[0].ends_with("/mini")
+            || rest[0].ends_with("\\mini.exe"))
+    {
+        let tail: Vec<str> = []
+        for i in 1u64..rest.len() {
+            tail.push(rest[i].clone())
+        }
+        rest = tail
+    }
+
+    if rest.len() > 0 && rest[0] == "update" {
+        let target = ""
+        if rest.len() > 1u64 {
+            if rest[1] == "-h" || rest[1] == "--help" {
+                cli_err("usage: mini update [version]")
+                return 0u8
+            }
+            target = rest[1].clone()
+        }
+        let out = ""
+        let upd_res: Result<(), MiniError> = try {
+            run_update_default(target.clone(), "", mut out)?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e)
+        }
+        if !out.is_empty() {
+            cli_out(out)
+        }
+        if upd_res is .Err(e) {
+            cli_err("error: ${e.text()}")
+            return 1u8
+        }
+        return 0u8
+    }
+
+    if rest.len() > 0 {
+        let empty_mcp: Vec<McpToolMeta> = []
+        if find_tool_def(rest[0].clone(), empty_mcp) is .Some(t) {
+            let tool_args: Vec<str> = []
+            if rest.len() > 1u64 {
+                for i in 1u64..rest.len() {
+                    tool_args.push(rest[i].clone())
+                }
+            }
+            let app = AppState {}
+            let mcp = McpManager {}
+            let res: Result<str, (u8, str)> = run_tool_cli(mut app, mut mcp, t, tool_args)
+            mcp_close_all(move mcp)
+            match res {
+                .Ok(s) => {
+                    if !s.is_empty() {
+                        if !s.ends_with("\n") {
+                            cli_out("${s}\n")
+                        } else {
+                            cli_out(s)
+                        }
+                    }
+                    return 0u8
+                }
+                .Err(err) => {
+                    let (code, msg) = err
+                    if code == 2u8 {
+                        cli_err(msg)
+                    } else {
+                        cli_err("error: ${msg}")
+                    }
+                    return code
+                }
+            }
+        }
+    }
+
+    let flags: ParsedFlags = match parse_cli_flags(rest) {
+        .Ok(f) => f,
+        .Err(err) => {
+            let (code, msg) = err
+            cli_err(msg)
+            return code
+        }
+    }
+
+    if flags.help {
+        cli_err_raw(CLI_USAGE)
+        return 0u8
+    }
+    if flags.show_version {
+        cli_out("${version_line(VERSION)}\n")
+        return 0u8
+    }
+    if flag_arg_error(flags.resume, flags.prompt.clone(), stdin_not_terminal()) is .Some(e) {
+        cli_err("error: ${e.text()}")
+        return 2u8
+    }
+
+    let app = AppState {}
+    app.code_mode = flags.code || setting(mut app.settings_cache, "MINI_CODE", "") == "1"
+    app.ui.show_reasoning = setting(mut app.settings_cache, "MINI_THINK", "") == "1"
+    if flags.verbose {
+        app.ui.show_reasoning = true
+    }
+
+    let sess = SessionState {}
+    let history: Vec<std.json.Value> = []
+    if flags.cont && !flags.resume {
+        history = load_latest_session(mut sess)
+    }
+
+    let cfg = Config {}
+    let cfg_failed = false
+    let cfg_error_text = ""
+    let _ = try {
+        load_config_into_live(mut cfg)?
+    } catch {
+        e => {
+            if !cli_is_no_key(e.clone()) {
+                cfg_failed = true
+                cfg_error_text = e.text()
+            }
+        }
+    }
+    if cfg_failed {
+        cli_err("error: ${cfg_error_text}")
+        return 1u8
+    }
+
+    if !flags.provider.is_empty() {
+        if find_provider(flags.provider.clone()) is .Some(p) {
+            if flags.list_models && flags.model_ref.is_empty() {
+                cfg.provider = p.name.clone()
+                cfg.base_url = p.url.clone()
+                cfg.key = provider_key_live(p)
+            } else {
+                flags.model_ref = resolve_provider_model_ref(p.name.clone(), flags.model_ref.clone())
+            }
+        } else {
+            cli_err("error: unknown provider ${flags.provider}")
+            return 1u8
+        }
+    }
+
+    if !flags.model_ref.is_empty() {
+        let sel_err: Option<MiniError> = try {
+            select_model_live(mut cfg, flags.model_ref.clone(), false, app.model_cache.clone())?
+            Option.None
+        } catch {
+            e => Option.Some(e)
+        }
+        if sel_err is .Some(e) {
+            if !cli_is_no_key(e.clone()) {
+                cli_err("error: ${e.text()}")
+                return 1u8
+            }
+        }
+    }
+
+    if !flags.thinking.is_empty() {
+        let think_err: Option<MiniError> = try {
+            set_thinking_live(mut cfg, flags.thinking.clone(), false, app.model_cache.clone())?
+            Option.None
+        } catch {
+            e => Option.Some(e)
+        }
+        if think_err is .Some(e) {
+            cli_err("error: ${e.text()}")
+            return 1u8
+        }
+    }
+
+    if flags.list_models {
+        if cfg.provider != "openrouter" && cfg.provider != "clinepass" {
+            if cfg_key_error(cfg.clone()) is .Some(e) {
+                cli_err("error: ${e.text()}")
+                return 1u8
+            }
+        }
+        let models_res: Result<Vec<ModelInfo>, MiniError> = try {
+            Result.Ok(cli_list_models(cfg.clone(), mut app.model_cache)?)
+        } catch {
+            e => Result.Err(e)
+        }
+        let models: Vec<ModelInfo> = match models_res {
+            .Ok(ms) => ms,
+            .Err(e) => {
+                cli_err("error: ${e.text()}")
+                return 1u8
+            }
+        }
+        let filter = ""
+        if flags.positional.len() > 0 {
+            filter = ascii_lower(flags.positional[0].clone())
+        }
+        for m in models {
+            if !filter.is_empty()
+                && !ascii_lower(m.id.clone()).contains(filter.clone())
+                && !ascii_lower(m.name.clone()).contains(filter.clone())
+            {
+                continue
+            }
+            cli_out("${model_line(m)}\n")
+        }
+        return 0u8
+    }
+
+    if flags.prompt.is_empty() && stdin_not_terminal() {
+        flags.prompt = cli_read_stdin_all()
+    }
+    if flags.prompt.is_empty() {
+        if !std.sys.Stdio.is_tty(0i32) {
+            cli_err("error: stdin is not a terminal")
+            return 1u8
+        }
+        sess.model = cfg.model.clone()
+        sess.provider = cfg.provider.clone()
+        app.cfg = cfg
+        run_interactive_entry(mut app, mut sess, mut history, flags.resume)
+        return 0u8
+    }
+
+    if cfg_key_error(cfg.clone()) is .Some(e) {
+        cli_err("error: ${e.text()}")
+        return 1u8
+    }
+    let cwd = current_dir()
+    let trusted = is_project_trusted(cwd.clone())
+    let mcp = mcp_init(cwd, trusted)
+    let (msg, attached) = build_user_message(flags.prompt.clone())
+    if attached.is_empty() {
+        let _ = attached.len()
+    }
+    history.push(msg)
+    sess.model = cfg.model.clone()
+    sess.provider = cfg.provider.clone()
+    app.cfg = cfg
+    let run_res: Result<(), MiniError> = try {
+        run_agent(mut app, mut mcp, mut history)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e)
+    }
+    mcp_close_all(move mcp)
+    if run_res is .Err(e) {
+        cli_err("error: ${e.text()}")
+        return 1u8
+    }
+    sess.usage = app.stats
+    save_session(mut sess, history)
+    0u8
+}
+
+pub fn main() -> u8 {
+    // http.Client.Host bundles std.sys.Host and std.tasks.PoolTasks with the live
+    // HTTP client and DNS lookup layers.
+    provide { http.Client.Host } {
+        run_cli(std.os.args())
     }
 }

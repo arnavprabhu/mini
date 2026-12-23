@@ -176,6 +176,7 @@ pub struct McpToolMeta {
     pub input_schema: std.json.Value = std.json.Value.Null,
 }
 
+@derive(Copy)
 pub struct UiState {
     pub ended_nl: bool = true,
     pub reasoning: bool = false,

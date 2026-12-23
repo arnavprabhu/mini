@@ -23,15 +23,15 @@ priv const API_GROK_CLIENT_VERSION: str = "1.0.106"
 
 priv fn api_think_levels() -> Vec<str> {
     let out: Vec<str> = []
-    out.push("off".clone())
-    out.push("minimal".clone())
-    out.push("low".clone())
-    out.push("medium".clone())
-    out.push("high".clone())
-    out.push("xhigh".clone())
-    out.push("max".clone())
-    out.push("ultra".clone())
-    out.push("persistent".clone())
+    out.push("off")
+    out.push("minimal")
+    out.push("low")
+    out.push("medium")
+    out.push("high")
+    out.push("xhigh")
+    out.push("max")
+    out.push("ultra")
+    out.push("persistent")
     out
 }
 
@@ -649,7 +649,7 @@ pub fn model_cached_levels(cfg: Config, cache: Map<str, Vec<ModelInfo>>) -> Opti
 pub fn model_levels(cfg: Config, cache: Map<str, Vec<ModelInfo>>) -> Vec<str> {
     if model_cached_levels(cfg, cache) is .Some(levels) {
         let out: Vec<str> = []
-        out.push("off".clone())
+        out.push("off")
         for l in levels {
             if api_think_normalize(l) != "off" {
                 out.push(l.clone())

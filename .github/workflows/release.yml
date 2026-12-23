@@ -9,81 +9,56 @@ permissions:
   contents: write
 
 jobs:
-  test:
+  build:
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - ubuntu-latest
-          - ubuntu-24.04-arm
-          - macos-latest
-          - macos-15-intel
-          - windows-latest
-          - windows-11-arm
+        include:
+          - os: ubuntu-latest
+            asset: mini-linux-amd64
+          - os: ubuntu-24.04-arm
+            asset: mini-linux-arm64
+          - os: macos-latest
+            asset: mini-darwin-arm64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - name: Install Clang and LLD (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq clang lld
+      - name: Install Blood
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood test
+      - name: Build release binary
+        run: |
+          mkdir -p dist
+          blood build -o "dist/${{ matrix.asset }}"
+          strip "dist/${{ matrix.asset }}" || true
+          "./dist/${{ matrix.asset }}" -version
+      - uses: actions/upload-artifact@v4
         with:
-          go-version-file: go.mod
-      - run: go vet ./...
-      - run: go test -count=1 ./...
-      - run: go build
-      - name: Check the binary
-        if: runner.os != 'Windows'
-        run: ./mini -version
-      - name: Check the binary
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: .\mini.exe -version
-      - name: Check formatting
-        if: matrix.os == 'ubuntu-latest'
-        run: |
-          out=$(gofmt -l .)
-          if [ -n "$out" ]; then
-            echo "$out"
-            exit 1
-          fi
-      - name: Build every target
-        if: matrix.os == 'ubuntu-latest'
-        run: |
-          for target in darwin/arm64 darwin/amd64 linux/arm64 linux/amd64 windows/arm64 windows/amd64; do
-            os=${target%/*}
-            arch=${target#*/}
-            echo "== $os/$arch"
-            CGO_ENABLED=0 GOOS=$os GOARCH=$arch go vet ./...
-            CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -o /dev/null .
-          done
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
 
   release:
-    needs: test
+    needs: build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: actions/download-artifact@v4
         with:
-          go-version-file: go.mod
-      - name: Build the release binaries
-        run: |
-          tag="$GITHUB_REF_NAME"
-          mkdir -p dist
-          for target in darwin/arm64 darwin/amd64 linux/arm64 linux/amd64 windows/arm64 windows/amd64; do
-            os=${target%/*}
-            arch=${target#*/}
-            asset="mini-$os-$arch"
-            if [ "$os" = windows ]; then
-              asset="$asset.exe"
-            fi
-            CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -ldflags "-s -w -X main.version=$tag" -o "dist/$asset" .
-          done
-          (cd dist && sha256sum mini-* >checksums.txt)
+          path: dist
+          merge-multiple: true
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="$GITHUB_REF_NAME"
+          (cd dist && sha256sum mini-* >checksums.txt)
           gh release create "$tag" --title "$tag" --generate-notes \
-            dist/mini-darwin-arm64 dist/mini-darwin-amd64 \
-            dist/mini-linux-arm64 dist/mini-linux-amd64 \
-            dist/mini-windows-arm64.exe dist/mini-windows-amd64.exe \
-            dist/checksums.txt install.sh install.ps1
+            dist/mini-* dist/checksums.txt install.sh install.ps1

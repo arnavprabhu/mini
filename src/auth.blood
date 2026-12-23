@@ -1306,18 +1306,18 @@ pub fn open_browser(raw_url: str) -> () needs { std.sys.Process } fails { MiniEr
     let args: Vec<str> = Vec.new<str>()
     match std.os.target() {
         .MacOs => {
-            args.push("open".clone())
+            args.push("open")
             args.push(raw_url.clone())
         },
         .Windows => {
-            args.push("cmd".clone())
-            args.push("/c".clone())
-            args.push("start".clone())
-            args.push("".clone())
+            args.push("cmd")
+            args.push("/c")
+            args.push("start")
+            args.push("")
             args.push(raw_url.clone())
         },
         _ => {
-            args.push("xdg-open".clone())
+            args.push("xdg-open")
             args.push(raw_url.clone())
         },
     }

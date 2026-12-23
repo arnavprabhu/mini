@@ -159,8 +159,8 @@ test "JWT extraction and PKCE generation" {
     assert jwt_account_id(top.clone()) == "acct_top"
     assert jwt_expiry(top) == 1700000000i64
 
-    assert jwt_account_id("not-a-jwt".clone()) == ""
-    assert jwt_expiry("not-a-jwt".clone()) == 0i64
+    assert jwt_account_id("not-a-jwt") == ""
+    assert jwt_expiry("not-a-jwt") == 0i64
 
     provide { std.sys.Random.Fixed } {
         let (verifier, challenge, state) = pkce_pair()?
@@ -312,7 +312,7 @@ test "OAuth auto refresh and force refresh" {
         let p = Provider { name: "supergrok", oauth: true }
         let cfg = Config { provider: "supergrok", key: "old-tok" }
         let eps = OAuthEndpoints.default()
-        let (access, _) = oauth_ensure_token_with(p.clone(), cfg.clone(), false, eps.clone())?
+        let (access, _) = oauth_ensure_token_with(p.clone(), cfg, false, eps.clone())?
         assert access == "fresh-tok"
         assert http.ClientStubCtrl.request_count() == 1u64
         let reqs = http.ClientStubCtrl.requests()

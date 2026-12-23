@@ -905,7 +905,7 @@ test "reload config preserves session and updates settings" {
                 session: "keepme",
             },
         }
-        app.system_prompt_cache = .Some("cached".clone())
+        app.system_prompt_cache = .Some("cached")
         let sess = SessionState {}
         let history: Vec<std.json.Value> = []
         let out = cmd_exec(mut app, mut sess, mut history, "/reload")
@@ -1057,7 +1057,7 @@ test "session new keeps old file and name" {
     } {
         std.sys.Env.Test.set("HOME", "/home/u")
         let app = AppState {
-            cfg: Config { session: "old".clone() },
+            cfg: Config { session: "old" },
         }
         let sess = SessionState {}
         let history: Vec<std.json.Value> = [cmd_t_user("old message")]
@@ -1065,7 +1065,7 @@ test "session new keeps old file and name" {
         let old_id = session_current_id(mut sess)
         let old_path = cmd_session_path(mut sess)
         app.stats = Usage { input: 99, output: 0, cached: 0, last_input: 88 }
-        app.system_prompt_cache = .Some("cached".clone())
+        app.system_prompt_cache = .Some("cached")
         let _ = cmd_exec(mut app, mut sess, mut history, "/clear")
         assert std.sys.Stdio.Capture.stderr_text()?.contains("new session")
         assert history.is_empty()

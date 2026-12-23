@@ -935,7 +935,7 @@ pub fn session_export_markdown(mut st: SessionState, history: Vec<std.json.Value
     let header = session_current_header(mut st)
     let title = header.name
     let title = if title.is_empty() { header.id } else { title }
-    let title = if title.is_empty() { "session".clone() } else { title }
+    let title = if title.is_empty() { "session" } else { title }
     let out = ""
     out.push("# $title\n\n- Working directory: ${header.cwd}\n- Created: ${header.created}\n- Updated: ${header.updated}\n")
     let names = session_tool_names(history)
@@ -954,7 +954,7 @@ pub fn session_export_markdown(mut st: SessionState, history: Vec<std.json.Value
             }
             for c in session_tool_calls(m) {
                 let name = c.name
-                let name = if name.is_empty() { "tool".clone() } else { name }
+                let name = if name.is_empty() { "tool" } else { name }
                 out.push("\nTool call: $name\n\n")
                 out.push(session_fence("json", c.arguments))
                 out.push("\n")
@@ -963,7 +963,7 @@ pub fn session_export_markdown(mut st: SessionState, history: Vec<std.json.Value
             let id = j_get_str(m, "tool_call_id")
             let name = names.lookup(id) ?? ""
             let name = if name.is_empty() { id } else { name }
-            let name = if name.is_empty() { "tool".clone() } else { name }
+            let name = if name.is_empty() { "tool" } else { name }
             let content = session_content(m)
             let total: u64 = 0
             let kept = ""

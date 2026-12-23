@@ -349,7 +349,7 @@ pub fn tool_messages(calls: Vec<Call>, results: Vec<str>) -> Vec<std.json.Value>
         let res = if i < results.len() && !results[i].is_empty() {
             results[i].clone()
         } else {
-            "[interrupted by the user]".clone()
+            "[interrupted by the user]"
         }
         msgs.push(j_obj([
             ("role", j_str("tool")),
@@ -1001,12 +1001,12 @@ priv fn agent_run_body(
         }
         let results: Vec<str> = []
         for _i in 0..calls.len() {
-            results.push("".clone())
+            results.push("")
         }
         if read_only_batch(calls, tool_metas.clone()) {
             for i in 0..calls.len() {
                 if agent_cancelled(cancelled) {
-                    results[i] = "[interrupted by the user]".clone()
+                    results[i] = "[interrupted by the user]"
                 } else {
                     let r = run_call(mut app, mut mcp, calls[i], true)
                     if agent_cancelled(cancelled) {
@@ -1028,7 +1028,7 @@ priv fn agent_run_body(
             for i in 0..calls.len() {
                 ui_call(mut app.ui, calls[i])
                 if agent_cancelled(cancelled) {
-                    results[i] = "[interrupted by the user]".clone()
+                    results[i] = "[interrupted by the user]"
                 } else {
                     let r = run_call(mut app, mut mcp, calls[i], true)
                     if agent_cancelled(cancelled) {
@@ -1127,7 +1127,7 @@ pub fn run_agent_with_cancel(
 } fails { MiniError } {
     agent_run_impl(mut app, mut mcp, mut history, || -> bool {
         if cancel is .Some(tok) {
-            tok.clone().is_cancelled()
+            tok.is_cancelled()
         } else {
             false
         }

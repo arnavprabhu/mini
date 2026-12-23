@@ -1,0 +1,663 @@
+namespace mini
+
+// Port of main_test.go, cli_test.go and features_test.go CLI coverage.
+
+// ============================================================================
+// Test helpers
+// ============================================================================
+
+priv fn cli_t_env(home: str) -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from([("HOME", home.clone())])?
+}
+
+priv fn cli_t_write(path: str, content: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(path_dir(path))?
+    std.sys.Fs.write(path, std.bytes.of_str(content))?
+}
+
+priv fn cli_t_tool(name: str) -> ToolDef {
+    let empty: Vec<McpToolMeta> = []
+    match find_tool_def(name, empty) {
+        .Some(t) => t,
+        .None => ToolDef {},
+    }
+}
+
+priv fn cli_t_req_body(req: http.ClientRequest) -> str {
+    match req.body {
+        http.ClientBody.Text { data } => data.clone(),
+        http.ClientBody.Json { data } => data.clone(),
+        http.ClientBody.Bytes { data } => std.text.from_utf8_lossy(data.view_of()),
+        http.ClientBody.Empty => "",
+    }
+}
+
+priv fn cli_t_sse_text(text: str) -> str {
+    "data: {\"choices\":[{\"delta\":{\"content\":\"${text}\"}}]}\n\ndata: [DONE]\n\n"
+}
+
+// ============================================================================
+// main_test.go helpers
+// ============================================================================
+
+test "model_line formatting" {
+    let cases: Vec<(ModelInfo, str)> = [
+        (ModelInfo { id: "m" }, "m"),
+        (ModelInfo { id: "m", name: "Model" }, "m  Model"),
+        (ModelInfo { id: "m", levels: ["low", "high"] }, "m  [low high]"),
+        (ModelInfo { id: "m", name: "Model", levels: ["low"] }, "m  Model  [low]"),
+        (
+            ModelInfo {
+                id: "deepseek-v4.1-flash",
+                name: "DeepSeek V4.1 Flash 1214",
+                levels: ["low", "high", "max"],
+            },
+            "deepseek-v4.1-flash  DeepSeek V4.1 Flash 1214  [low high max]",
+        ),
+    ]
+    for c in cases {
+        assert model_line(c.0) == c.1
+    }
+}
+
+test "version_line formatting" {
+    let os_name = host_os_name()
+    let arch_name = host_arch_name()
+    assert version_line("v0.3.0") == "mini v0.3.0 ${os_name}/${arch_name}"
+    assert version_line("dev") == "mini dev ${os_name}/${arch_name}"
+}
+
+test "flag_arg_error rejects resume combos" {
+    assert flag_arg_error(false, "hi", true) is .None
+    assert flag_arg_error(true, "", false) is .None
+    let e1 = flag_arg_error(true, "hi", false) ?? MiniError.Message { msg: "" }
+    assert e1.text() == "-r cannot be combined with -p"
+    let e2 = flag_arg_error(true, "", true) ?? MiniError.Message { msg: "" }
+    assert e2.text() == "-r cannot be combined with piped input"
+}
+
+test "resolve_provider_model_ref applies provider" {
+    assert resolve_provider_model_ref("openrouter", "openrouter/deepseek/deepseek-chat") == "openrouter/deepseek/deepseek-chat"
+    assert resolve_provider_model_ref("x", "x/model") == "x/model"
+    assert resolve_provider_model_ref("x", "model") == "x/model"
+    assert resolve_provider_model_ref("x", "") == "x/"
+}
+
+// ============================================================================
+// Flag parsing
+// ============================================================================
+
+test "parse_cli_flags parses all flags" {
+    let args: Vec<str> = [
+        "-p", "hello",
+        "-m", "demo/model",
+        "-provider", "demo",
+        "-thinking", "low",
+        "-list-models",
+        "-code",
+        "-c",
+        "-r",
+        "-v",
+        "-version",
+    ]
+    let flags = match parse_cli_flags(args) {
+        .Ok(f) => f,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert flags.prompt == "hello"
+    assert flags.model_ref == "demo/model"
+    assert flags.provider == "demo"
+    assert flags.thinking == "low"
+    assert flags.list_models
+    assert flags.code
+    assert flags.cont
+    assert flags.resume
+    assert flags.verbose
+    assert flags.show_version
+    assert !flags.help
+    assert flags.positional.len() == 0u64
+}
+
+test "parse_cli_flags equals and positional forms" {
+    let args: Vec<str> = [
+        "-p=hello world",
+        "--model=demo/model",
+        "-model=other/m",
+        "--provider=demo",
+        "-thinking=max",
+        "-list-models=true",
+        "-code=false",
+        "-v=true",
+        "--help",
+        "filter-x",
+        "-ignored-after-positional",
+    ]
+    let flags = match parse_cli_flags(args) {
+        .Ok(f) => f,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert flags.prompt == "hello world"
+    assert flags.model_ref == "other/m"
+    assert flags.provider == "demo"
+    assert flags.thinking == "max"
+    assert flags.list_models
+    assert !flags.code
+    assert flags.verbose
+    assert flags.help
+    assert flags.positional.len() == 2u64
+    assert flags.positional[0] == "filter-x"
+    assert flags.positional[1] == "-ignored-after-positional"
+
+    let sep_args: Vec<str> = ["-list-models", "--", "--weird"]
+    let sep = match parse_cli_flags(sep_args) {
+        .Ok(f) => f,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert sep.list_models
+    assert sep.positional.len() == 1u64
+    assert sep.positional[0] == "--weird"
+
+    let short_args: Vec<str> = ["-h"]
+    let short = match parse_cli_flags(short_args) {
+        .Ok(f) => f,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert short.help && !short.show_version
+    let dashdash: Vec<str> = ["--help"]
+    let dd = match parse_cli_flags(dashdash) {
+        .Ok(f) => f,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert dd.help
+
+    let aliases: Vec<str> = ["-model", "m1", "--m", "m2"]
+    let al = match parse_cli_flags(aliases) {
+        .Ok(f) => f,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert al.model_ref == "m2"
+}
+
+test "parse_cli_flags rejects bad flags" {
+    let unknown: Vec<str> = ["-bogus"]
+    match parse_cli_flags(unknown) {
+        .Err(err) => {
+            let (code, msg) = err
+            assert code == 2u8
+            assert msg.contains("flag provided but not defined")
+            assert msg.contains("bogus")
+        }
+        .Ok(_) => assert false,
+    }
+
+    let missing: Vec<str> = ["-p"]
+    match parse_cli_flags(missing) {
+        .Err(err) => {
+            let (code, msg) = err
+            assert code == 2u8
+            assert msg.contains("flag needs an argument")
+            assert msg.contains("-p")
+        }
+        .Ok(_) => assert false,
+    }
+
+    let bad_bool: Vec<str> = ["-code=maybe"]
+    match parse_cli_flags(bad_bool) {
+        .Err(err) => {
+            let (code, msg) = err
+            assert code == 2u8
+            assert msg.contains("invalid boolean value")
+        }
+        .Ok(_) => assert false,
+    }
+}
+
+test "stdin_not_terminal tracks tty state" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(true)
+        assert !stdin_not_terminal()
+        std.sys.Stdio.Capture.set_tty(false)
+        assert stdin_not_terminal()
+    }
+}
+
+// ============================================================================
+// Direct tool mode
+// ============================================================================
+
+test "run_tool_cli maps args stdin and errors" {
+    let stub_cfg = http.ClientStubConfig.empty()
+    let env = cli_t_env("/home/u")?
+    provide {
+        http.Client.Stub(move stub_cfg),
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Net.Live,
+        std.sys.Tty.Live,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let app = AppState {}
+        let mcp = McpManager {}
+        defer { mcp_close_all(move mcp) }
+        let read_t = cli_t_tool("read")
+        let write_t = cli_t_tool("write")
+        let grep_t = cli_t_tool("grep")
+
+        cli_t_write("/work/a.txt", "hello\n")?
+
+        let r1 = run_tool_cli(mut app, mut mcp, read_t.clone(), ["/work/a.txt"])
+        assert r1 is .Ok("     1\thello\n")
+
+        let r2 = run_tool_cli(mut app, mut mcp, write_t.clone(), ["/work/b.txt", "hello", "world"])
+        assert r2 is .Ok("wrote 11 bytes to /work/b.txt")
+        assert std.sys.Fs.read_text("/work/b.txt")? == "hello world"
+
+        let r3 = run_tool_cli(mut app, mut mcp, read_t.clone(), ["/work/a.txt", "x"])
+        match r3 {
+            .Err(err) => {
+                let (code, msg) = err
+                assert code == 1u8
+                assert msg == "param offset: not an integer"
+            }
+            .Ok(_) => assert false,
+        }
+
+        let r4 = run_tool_cli(mut app, mut mcp, grep_t.clone(), ["hello", "/work", "", "maybe"])
+        match r4 {
+            .Err(err) => {
+                let (code, msg) = err
+                assert code == 1u8
+                assert msg == "param ignore_case: not a boolean"
+            }
+            .Ok(_) => assert false,
+        }
+
+        // Missing required param with a tty prints usage via the error tuple.
+        std.sys.Stdio.Capture.set_tty(true)
+        let r5 = run_tool_cli(mut app, mut mcp, read_t.clone(), [])
+        match r5 {
+            .Err(err) => {
+                let (code, msg) = err
+                assert code == 2u8
+                assert msg == "usage: mini read <param> [param]..."
+            }
+            .Ok(_) => assert false,
+        }
+
+        // Missing required param with piped stdin reads the param from stdin.
+        std.sys.Stdio.Capture.set_tty(false)
+        std.sys.Stdio.Capture.feed_text("piped content")
+        let r6 = run_tool_cli(mut app, mut mcp, write_t.clone(), ["/work/c.txt"])
+        assert r6 is .Ok("wrote 13 bytes to /work/c.txt")
+        assert std.sys.Fs.read_text("/work/c.txt")? == "piped content"
+    }
+}
+
+// ============================================================================
+// CLI end-to-end (in-process) tests
+// ============================================================================
+
+test "run_cli version and help" {
+    let stub_cfg = http.ClientStubConfig.empty()
+    let env = cli_t_env("/home/u")?
+    provide {
+        http.Client.Stub(move stub_cfg),
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Net.Live,
+        std.sys.Tty.Live,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let code = run_cli(["-version"])
+        assert code == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out == "mini ${VERSION} ${host_os_name()}/${host_arch_name()}\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        let code0 = run_cli(["mini", "-version"])
+        assert code0 == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == out
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let hcode = run_cli(["-h"])
+        assert hcode == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("usage: mini")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let hcode2 = run_cli(["--help"])
+        assert hcode2 == 0u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("-list-models")
+    }
+}
+
+test "run_cli update help" {
+    let stub_cfg = http.ClientStubConfig.empty()
+    let env = cli_t_env("/home/u")?
+    provide {
+        http.Client.Stub(move stub_cfg),
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Net.Live,
+        std.sys.Tty.Live,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let code = run_cli(["update", "-h"])
+        assert code == 0u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "usage: mini update [version]\n"
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "run_cli rejects flag errors" {
+    let stub_cfg = http.ClientStubConfig.empty()
+    let env = cli_t_env("/home/u")?
+    provide {
+        http.Client.Stub(move stub_cfg),
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Net.Live,
+        std.sys.Tty.Live,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let c1 = run_cli(["-bogus"])
+        assert c1 == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("flag provided but not defined")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let c2 = run_cli(["-p"])
+        assert c2 == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("flag needs an argument")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let c3 = run_cli(["-r", "-p", "hi"])
+        assert c3 == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("-r cannot be combined with -p")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Stdio.Capture.set_tty(false)
+        let c4 = run_cli(["-r"])
+        assert c4 == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("-r cannot be combined with piped input")
+    }
+}
+
+test "run_cli interactive requires tty" {
+    let stub_cfg = http.ClientStubConfig.empty()
+    let env = cli_t_env("/home/u")?
+    provide {
+        http.Client.Stub(move stub_cfg),
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Net.Live,
+        std.sys.Tty.Live,
+        std.tasks.Tasks.Deterministic,
+    } {
+        std.sys.Stdio.Capture.set_tty(false)
+        let code = run_cli([])
+        assert code == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "error: stdin is not a terminal\n"
+    }
+}
+
+test "run_cli clinepass list models without key" {
+    let stub_cfg = http.ClientStubConfig.empty()
+    let env = cli_t_env("/home/u")?
+    provide {
+        http.Client.Stub(move stub_cfg),
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Net.Live,
+        std.sys.Tty.Live,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let code = run_cli(["-provider", "clinepass", "-list-models"])
+        assert code == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("cline-pass/deepseek-v4.1-flash")
+    }
+}
+
+test "run_cli openrouter list models without key" {
+    let stub_cfg = http.ClientStubConfig.empty()
+    let env = cli_t_env("/home/u")?
+    provide {
+        http.Client.Stub(move stub_cfg),
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Net.Live,
+        std.sys.Tty.Live,
+        std.tasks.Tasks.Deterministic,
+    } {
+        cli_t_write("/home/u/.config/mini/config", "[openrouter]\nurl=http://models.test\n")?
+        http.ClientStubCtrl.on_get(
+            "/models",
+            200u16,
+            "{\"data\":[{\"id\":\"openrouter/model-a\",\"name\":\"Model A\"},{\"id\":\"other/model-b\",\"name\":\"Other\"}]}",
+        )
+        let code = run_cli(["-provider", "openrouter", "-list-models", "model-a"])
+        assert code == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("openrouter/model-a  Model A")
+        assert !out.contains("model-b")
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0].headers.get("Authorization") is .None
+    }
+}
+
+test "run_cli list models requires key for opencode" {
+    let stub_cfg = http.ClientStubConfig.empty()
+    let env = cli_t_env("/home/u")?
+    provide {
+        http.Client.Stub(move stub_cfg),
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Net.Live,
+        std.sys.Tty.Live,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let code = run_cli(["-provider", "opencode", "-list-models"])
+        assert code == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("error: no API key")
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "run_cli provider model one-shot" {
+    let stub_cfg = http.ClientStubConfig.empty()
+    let env = cli_t_env("/home/u")?
+    provide {
+        http.Client.Stub(move stub_cfg),
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Net.Live,
+        std.sys.Tty.Live,
+        std.tasks.Tasks.Deterministic,
+    } {
+        cli_t_write("/home/u/.config/mini/config", "[demo]\nurl=http://test.local\nmodel=initial\n")?
+        http.ClientStubCtrl.on_post("/chat/completions", 200u16, cli_t_sse_text("ok"))
+        let code = run_cli(["-provider", "demo", "-m", "demo/chosen-model", "-p", "hi"])
+        assert code == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "ok\n"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        let body_text = cli_t_req_body(reqs[0])
+        let root = j_parse(body_text)?
+        assert j_get_str(root, "model") == "chosen-model"
+        let sessions = list_sessions()
+        assert sessions.len() == 1u64
+        assert sessions[0].messages == 2u64
+    }
+}
+
+test "run_cli piped stdin prompt" {
+    let stub_cfg = http.ClientStubConfig.empty()
+    let env = cli_t_env("/home/u")?
+    provide {
+        http.Client.Stub(move stub_cfg),
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Net.Live,
+        std.sys.Tty.Live,
+        std.tasks.Tasks.Deterministic,
+    } {
+        cli_t_write("/home/u/.config/mini/config", "[demo]\nurl=http://test.local\nmodel=chosen-model\n")?
+        http.ClientStubCtrl.on_post("/chat/completions", 200u16, cli_t_sse_text("piped ok"))
+        std.sys.Stdio.Capture.set_tty(false)
+        std.sys.Stdio.Capture.feed_text("from stdin")
+        let code = run_cli(["-provider", "demo", "-m", "chosen-model"])
+        assert code == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "piped ok\n"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert cli_t_req_body(reqs[0]).contains("from stdin")
+    }
+}
+
+test "run_cli tool mode read and errors" {
+    let stub_cfg = http.ClientStubConfig.empty()
+    let env = cli_t_env("/home/u")?
+    provide {
+        http.Client.Stub(move stub_cfg),
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Net.Live,
+        std.sys.Tty.Live,
+        std.tasks.Tasks.Deterministic,
+    } {
+        cli_t_write("/work/a.txt", "hello\n")?
+        let code = run_cli(["read", "/work/a.txt"])
+        assert code == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "     1\thello\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let c2 = run_cli(["read", "/work/a.txt", "not-int"])
+        assert c2 == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "error: param offset: not an integer\n"
+
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Stdio.Capture.set_tty(true)
+        let c3 = run_cli(["read"])
+        assert c3 == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "usage: mini read <param> [param]...\n"
+    }
+}
+
+test "editor @path completion resolves files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Fs.write("/work/alpha.go", std.bytes.of_str("package main\n"))?
+        let buf = ed_runes("@alp")
+        let names: Vec<str> = []
+        let specs: Vec<EditorArgSpec> = []
+        let got = ed_complete_with(buf.clone(), buf.len(), names, specs, { d => ed_list_dir(path_join("/work", d)) })
+        assert ed_runes_to_str(got.buf) == "@alpha.go"
+        assert got.pos == got.buf.len()
+        assert got.cands.len() == 0u64
+    }
+}
+
+test "run_cli continue session" {
+    let stub_cfg = http.ClientStubConfig.empty()
+    let env = cli_t_env("/home/u")?
+    provide {
+        http.Client.Stub(move stub_cfg),
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Net.Live,
+        std.sys.Tty.Live,
+        std.tasks.Tasks.Deterministic,
+    } {
+        // Seed a saved session for the current directory.
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = [
+            j_obj([("role", j_str("user")), ("content", j_str("old question"))]),
+            j_obj([("role", j_str("assistant")), ("content", j_str("old answer"))]),
+        ]
+        save_session(mut sess, history)
+
+        cli_t_write("/home/u/.config/mini/config", "[demo]\nurl=http://test.local\nmodel=chosen-model\n")?
+        http.ClientStubCtrl.on_post("/chat/completions", 200u16, cli_t_sse_text("continued"))
+        let code = run_cli(["-c", "-provider", "demo", "-m", "demo/chosen-model", "-p", "new question"])
+        assert code == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "continued\n"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        let body_text = cli_t_req_body(reqs[0])
+        assert body_text.contains("old question")
+        assert body_text.contains("old answer")
+        assert body_text.contains("new question")
+        let sessions = list_sessions()
+        assert sessions.len() == 1u64
+        assert sessions[0].messages == 4u64
+    }
+}
