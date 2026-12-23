@@ -1,0 +1,1890 @@
+namespace mini
+
+// Port of commands.go: interactive slash commands, their metadata and shared
+// helpers for argument completion, pickers and read-secret prompts.
+
+// ============================================================================
+// Command metadata
+// ============================================================================
+
+/// One slash command: its label, menu note and aliases.
+@derive(Eq)
+pub struct CmdDef {
+    pub name: str = ""
+    pub note: str = ""
+    pub aliases: Vec<str> = [],
+}
+
+/// What one slash command reports back to the interactive loop.
+@derive(Eq)
+pub enum CmdOutcome {
+    NotCommand,
+    Handled,
+    Quit,
+    NextPrompt { text: str },
+    Compact { instructions: str },
+    Reload,
+    RunPrompt { text: str },
+}
+
+/// Buffered byte input for one slash command, preserving leftover keys between
+/// picker, read-line and read-secret prompts inside the same command.
+pub struct CmdInput {
+    priv buf: Vec<u8> = [],
+    priv pos: u64 = 0,
+    priv eof: bool = false,
+}
+
+pub fn CmdInput.new() -> CmdInput {
+    CmdInput {}
+}
+
+priv fn cmd_write_out(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(s)? } catch {
+        std.sys.IoError { .. } => ()
+    }
+}
+
+priv fn cmd_write_err(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_err_bytes(s)? } catch {
+        std.sys.IoError { .. } => ()
+    }
+}
+
+priv fn cmd_print_err(s: str) needs { std.sys.Stdio } {
+    if s.ends_with("\n") {
+        cmd_write_err(s)
+    } else {
+        cmd_write_err("${s}\n")
+    }
+}
+
+/// Print an error on stderr in the red error style.
+pub fn cmd_err(err: MiniError) needs { std.sys.Stdio } {
+    cmd_print_err(ansi_red("error: ${err.text()}"))
+}
+
+/// Print the two-line first-run notice when no credentials are set.
+pub fn cmd_welcome(cfg: Config) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let oauth = if find_provider(cfg.provider.clone()) is .Some(p) {
+        p.oauth
+    } else {
+        false
+    }
+    if oauth {
+        cmd_print_err("not signed in to ${cfg.provider}")
+    } else {
+        cmd_print_err("no API key is set for ${cfg.provider}")
+    }
+    cmd_print_err("pick a provider to log in, or press Esc to continue")
+}
+
+// ============================================================================
+// Command table and lookup
+// ============================================================================
+
+fn cmd_def_named(name: str, note: str, aliases: Vec<str>) -> CmdDef {
+    CmdDef { name: name.clone(), note: note.clone(), aliases: aliases.clone() }
+}
+
+/// The slash command table, in menu order.
+pub fn cmd_defs() -> Vec<CmdDef> {
+    [
+        cmd_def_named("/model", "select a model", []),
+        cmd_def_named("/thinking", "set the thinking level", ["/effort"]),
+        cmd_def_named("/login", "sign in to a provider or add a custom one", []),
+        cmd_def_named("/logout", "remove saved provider credentials", []),
+        cmd_def_named("/settings", "change settings", []),
+        cmd_def_named("/skills", "load or manage skills (.mini / .agents)", []),
+        cmd_def_named("/new", "start a new session", ["/clear"]),
+        cmd_def_named("/resume", "resume a saved session", []),
+        cmd_def_named("/name", "name the current session", []),
+        cmd_def_named("/session", "show session and usage info", ["/status"]),
+        cmd_def_named("/fork", "fork from an earlier message", []),
+        cmd_def_named("/clone", "copy the current session", []),
+        cmd_def_named("/compact", "summarize the history now", []),
+        cmd_def_named("/undo", "undo file edits from the last turn", []),
+        cmd_def_named("/copy", "copy the last answer", []),
+        cmd_def_named("/export", "export the session", []),
+        cmd_def_named("/reload", "reload the config file", []),
+        cmd_def_named("/hotkeys", "show the editor keys", []),
+        cmd_def_named("/code", "toggle codemode", []),
+        cmd_def_named("/reasoning", "show or hide model thinking", ["/show-thinking"]),
+        cmd_def_named("/help", "list commands and notes", []),
+        cmd_def_named("/quit", "quit mini", ["/exit"]),
+    ]
+}
+
+/// Every menu label and alias, for slashNames and Tab completion.
+pub fn cmd_all_names() -> Vec<str> {
+    let out: Vec<str> = []
+    for s in cmd_defs() {
+        out.push(s.name.clone())
+        for a in s.aliases {
+            out.push(a.clone())
+        }
+    }
+    out
+}
+
+/// Map a command or alias to its canonical command, "" when unknown.
+pub fn cmd_canonical(word: str) -> str {
+    for s in cmd_defs() {
+        if s.name == word {
+            return s.name.clone()
+        }
+        for a in s.aliases {
+            if a == word {
+                return s.name.clone()
+            }
+        }
+    }
+    ""
+}
+
+/// Split a slash line into its command word and trimmed argument text.
+pub fn cmd_parse_line(line: str) -> (str, str) {
+    let t = std.text.trim(line)
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 {
+            let wv: view str = t[0..i]
+            let rv: view str = t[i + 1..t.len()]
+            return (wv.to_owned(), std.text.trim(rv))
+        }
+    }
+    (t.clone(), "")
+}
+
+/// Menu rows for the inline slash-command menu.
+pub fn cmd_menu_items() -> Vec<EditorMenuItem> {
+    let out: Vec<EditorMenuItem> = []
+    for s in cmd_defs() {
+        out.push(EditorMenuItem { label: s.name.clone(), note: s.note.clone() })
+    }
+    out
+}
+
+/// Help text: one line per command with its note.
+pub fn cmd_help_text() -> str {
+    let out = ""
+    for s in cmd_defs() {
+        out.push("${s.name}\t${s.note}\n")
+    }
+    out
+}
+
+/// Editor keybindings printed by /hotkeys.
+pub fn cmd_hotkey_lines() -> Vec<str> {
+    [
+        "Enter submit · Alt+Enter newline",
+        "Backspace delete char · Ctrl-W delete word · Ctrl-U clear line · Ctrl-K delete to end",
+        "Ctrl-A / Ctrl-E start / end of line · Ctrl-L clear screen",
+        "Left/Right move · Up/Down move between lines, then recall history",
+        "Alt-B/Alt-F or Ctrl-Left/Ctrl-Right move by word · Home/End start or end of line",
+        "Tab complete a command, its argument or a file path",
+        "Ctrl-C clear the line, quit when empty, interrupt a running turn",
+        "Ctrl-D quit on an empty line · Esc close the menu, cancel a picker, interrupt a turn",
+        "Bracketed paste keeps its newlines",
+    ]
+}
+
+/// Return slash argument completion candidates for the command.
+pub fn cmd_slash_args(command: str, app: AppState) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let canon = cmd_canonical(command)
+    let cmd = if canon.is_empty() { command.clone() } else { canon }
+    if cmd == "/model" {
+        let cfg = app.cfg.clone()
+        let out: Vec<str> = []
+        for id in model_cached_ids(cfg.clone(), app.model_cache.clone()) {
+            if id.contains("/") {
+                out.push("${cfg.provider}/${id}")
+            } else {
+                out.push(id.clone())
+            }
+        }
+        for p in providers() {
+            out.push("${p.name}/")
+        }
+        return out
+    }
+    if cmd == "/thinking" || cmd == "/effort" {
+        return model_levels(app.cfg.clone(), app.model_cache.clone())
+    }
+    if cmd == "/reasoning" || cmd == "/show-thinking" {
+        return ["on", "off"]
+    }
+    if cmd == "/skills" {
+        let cwd = current_dir()
+        let out: Vec<str> = []
+        for sk in discover_skills(cwd.clone(), is_project_trusted(cwd.clone())) {
+            out.push(sk.name.clone())
+        }
+        out.push("list".clone())
+        out.push("clear".clone())
+        if !is_project_trusted(cwd) {
+            out.push("trust".clone())
+        }
+        return out
+    }
+    if cmd == "/login" {
+        let out: Vec<str> = []
+        for p in providers() {
+            out.push(p.name.clone())
+        }
+        return out
+    }
+    if cmd == "/logout" {
+        let out: Vec<str> = []
+        for p in providers() {
+            if provider_has_saved_auth_live(p) {
+                out.push(p.name.clone())
+            }
+        }
+        return out
+    }
+    []
+}
+
+// ============================================================================
+// Input helpers (buffered so pre-fed terminal input is not lost)
+// ============================================================================
+
+priv fn CmdInput.refill(mut input: CmdInput) -> bool needs { std.sys.Stdio } {
+    if input.pos < input.buf.len() {
+        return true
+    }
+    if input.eof {
+        return false
+    }
+    let chunk = std.bytes.Bytes.with_capacity(256)
+    let n = try { std.sys.Stdio.read_in(mut chunk)? } catch {
+        std.sys.IoError { .. } => 0u64
+    }
+    if n == 0 {
+        input.eof = true
+        return false
+    }
+    input.buf.clear()
+    input.pos = 0
+    for i in 0..chunk.len() {
+        input.buf.push(chunk.byte(i))
+    }
+    input.buf.len() > 0
+}
+
+priv fn CmdInput.next_key(mut input: CmdInput) -> PickKey needs { std.sys.Stdio } {
+    loop {
+        if !input.refill() {
+            return PickKey.Eof
+        }
+        let all = input.buf.view_of()
+        let rest: [u8] = all[input.pos..all.len()]
+        if pick_decode_key(rest, 0) is .Some(kv) {
+            input.pos += kv.1
+            return kv.0
+        }
+        if input.eof {
+            input.pos += 1
+            return PickKey.Eof
+        }
+        // Need more bytes for an escape/paste sequence.
+        let chunk = std.bytes.Bytes.with_capacity(256)
+        let n = try { std.sys.Stdio.read_in(mut chunk)? } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n == 0 {
+            input.eof = true
+        } else {
+            for i in 0..chunk.len() {
+                input.buf.push(chunk.byte(i))
+            }
+        }
+    }
+}
+
+priv fn CmdInput.next_byte(mut input: CmdInput) -> Option<u8> needs { std.sys.Stdio } {
+    let ok = input.refill()
+    if !ok {
+        return .None
+    }
+    let b = input.buf[input.pos]
+    input.pos += 1
+    .Some(b)
+}
+
+priv fn CmdInput.read_line(mut input: CmdInput, prompt: str) -> Option<str> needs { std.sys.Stdio } {
+    cmd_write_out(prompt)
+    let out = std.bytes.Bytes.with_capacity(64)
+    loop {
+        let b_opt = input.next_byte()
+        if b_opt is .None {
+            return .None
+        }
+        let b = b_opt ?? 0u8
+        if b == 13u8 || b == 10u8 {
+            cmd_write_out("\n")
+            return .Some(out.to_str() ?? "")
+        }
+        if b == 27u8 {
+            return .None
+        }
+        if b >= 32u8 {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn cmd_pick(
+    mut input: CmdInput,
+    title: str,
+    items: Vec<PickItem>,
+    current: i64,
+    width: u64,
+) -> Option<u64> needs { std.sys.Stdio } {
+    let st = pick_initial(
+        items.clone(),
+        PickOpts {
+            title: title.clone(),
+            width: width.to_i64(),
+            current,
+            max_rows: PICK_ROWS,
+        },
+    )
+    let rows: u64 = 0
+    let first_lines = pick_frame(title.clone(), items.clone(), st.clone(), width.to_i64())
+    cmd_write_out(pick_paint(true, 0, first_lines.clone()))
+    rows = first_lines.len()
+    let done = false
+    while !done {
+        let key = input.next_key()
+        let action = pick_step(mut st, items.clone(), key)
+        match action {
+            PickAction.None => {}
+            PickAction.Finish => {
+                cmd_write_out(pick_erase(rows))
+                rows = 0
+                done = true
+            }
+            PickAction.Redraw => {
+                let lines = pick_frame(title.clone(), items.clone(), st.clone(), width.to_i64())
+                cmd_write_out(pick_paint(false, rows, lines.clone()))
+                rows = lines.len()
+            }
+        }
+    }
+    let ok = st.status == PickStatus.Confirmed
+    if ok && !st.custom && st.chosen >= 0 {
+        .Some(st.chosen.to_u64())
+    } else {
+        .None
+    }
+}
+
+priv fn cmd_read_secret(mut input: CmdInput, prompt: str) -> SecretResult needs { std.sys.Stdio } {
+    let st = read_secret_initial(prompt)
+    cmd_write_out(prompt)
+    let done = false
+    while !done {
+        let key = input.next_key()
+        let res = read_secret_step(mut st, key)
+        if !res.1.is_empty() {
+            cmd_write_out(res.1)
+        }
+        if res.0 == SecretAction.Finish {
+            done = true
+        }
+    }
+    SecretResult { secret: st.secret.clone(), ok: st.ok }
+}
+
+priv fn cmd_width(app: AppState) -> u64 needs { std.sys.Stdio } {
+    if app.ui.width_override > 0 {
+        app.ui.width_override
+    } else {
+        100
+    }
+}
+
+priv fn cmd_is_no_key(e: MiniError) -> bool {
+    match e {
+        .NoKey { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn cmd_find_byte(s: str, needle: u8) -> Option<u64> {
+    for i in 0..s.len() {
+        if s.byte(i) == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn cmd_trim_right_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == 47u8 {
+        end -= 1
+    }
+    if end == s.len() {
+        s.clone()
+    } else {
+        let v: view str = s[0..end]
+        v.to_owned()
+    }
+}
+
+// ============================================================================
+// Simple commands
+// ============================================================================
+
+priv fn cmd_help() needs { std.sys.Stdio } {
+    cmd_print_err(cmd_help_text())
+}
+
+priv fn cmd_hotkeys() needs { std.sys.Stdio } {
+    for line in cmd_hotkey_lines() {
+        cmd_print_err(line)
+    }
+}
+
+priv fn cmd_code(mut app: AppState) needs { std.sys.Stdio } {
+    app.code_mode = !app.code_mode
+    app.system_prompt_cache = .None
+    let state = if app.code_mode { "on" } else { "off" }
+    cmd_print_err("codemode ${state}")
+}
+
+priv fn cmd_reasoning(mut app: AppState, arg: str) needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let lower = ascii_lower(std.text.trim(arg))
+    if lower.is_empty() {
+        app.ui.show_reasoning = !app.ui.show_reasoning
+    } else if lower == "on" || lower == "1" || lower == "true" || lower == "enable" {
+        app.ui.show_reasoning = true
+    } else if lower == "off" || lower == "0" || lower == "false" || lower == "disable" {
+        app.ui.show_reasoning = false
+    } else {
+        cmd_err(err_msg("use /reasoning [on|off]"))
+        return
+    }
+    let val = if app.ui.show_reasoning { "1" } else { "0" }
+    let state = if app.ui.show_reasoning { "on" } else { "off" }
+    let save_res: Result<(), MiniError> = try {
+        save_setting("MINI_THINK", val)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e)
+    }
+    if save_res is .Err(e) {
+        cmd_err(e)
+    }
+    app.settings_cache = .None
+    cmd_print_err("reasoning ${state}")
+}
+
+// ============================================================================
+// Model and thinking commands
+// ============================================================================
+
+priv fn cmd_ref_has_level(ref: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let rest = ref.clone()
+    if cmd_find_byte(ref, 47u8) is .Some(i) {
+        let prefix: view str = ref[0..i]
+        if find_provider(prefix.to_owned()) is .Some(_) {
+            let rv: view str = ref[i + 1..ref.len()]
+            rest = rv.to_owned()
+        }
+    }
+    if rfind_byte(rest.clone(), 58u8) is .Some(j) {
+        let lv: view str = rest[j + 1..rest.len()]
+        if think_is_level(lv.to_owned()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cmd_report_change(app: AppState, clamped: bool) needs { std.sys.Env, std.sys.Stdio } {
+    cmd_print_err("model: ${app.cfg.provider}/${app.cfg.model} · thinking: ${app.cfg.effort}")
+    if clamped {
+        cmd_print_err("thinking level clamped to ${app.cfg.effort}")
+    }
+    let envs = env_overrides()
+    if !envs.is_empty() {
+        let joined = std.text.join(envs, ", ")
+        cmd_print_err("warning: ${joined} override the saved choice on the next start")
+    }
+}
+
+priv fn cmd_apply_model(mut app: AppState, ref: str) -> bool needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Stdio,
+} {
+    let old = app.cfg.clone()
+    let trimmed = std.text.trim(ref)
+    let prov_name = old.provider.clone()
+    let rest = trimmed.clone()
+    if cmd_find_byte(trimmed.clone(), 47u8) is .Some(i) {
+        let pv: view str = trimmed[0..i]
+        if find_provider(pv.to_owned()) is .Some(found) {
+            prov_name = found.name.clone()
+            let rv: view str = trimmed[i + 1..trimmed.len()]
+            rest = rv.to_owned()
+        }
+    }
+    if rfind_byte(rest.clone(), 58u8) is .Some(j) {
+        let lv: view str = rest[j + 1..rest.len()]
+        let lvl = lv.to_owned()
+        if think_is_level(lvl) {
+            let hv: view str = rest[0..j]
+            rest = hv.to_owned()
+        }
+    }
+    let target_model = rest.clone()
+    if target_model.is_empty() {
+        if find_provider(prov_name.clone()) is .Some(found) {
+            if !found.model.is_empty() {
+                target_model = found.model.clone()
+            } else {
+                target_model = model_default(prov_name.clone())
+            }
+        } else {
+            target_model = model_default(prov_name.clone())
+        }
+    }
+    let preview = old.clone()
+    preview.provider = prov_name.clone()
+    preview.model = target_model.clone()
+    if find_provider(prov_name.clone()) is .Some(found) {
+        if !found.url.is_empty() {
+            preview.base_url = found.url.clone()
+        }
+    }
+    let used_levels: Vec<str> = model_cached_levels(preview, app.model_cache.clone()) ?? []
+    let patched = app.model_cache.clone()
+    let patched_models: Vec<ModelInfo> = [
+        ModelInfo { id: old.model.clone(), name: "", levels: used_levels },
+    ]
+    patched.insert("${prov_name}|${old.base_url}", patched_models)
+
+    let res: Result<(), MiniError> = try {
+        select_model_live(mut app.cfg, ref, true, patched)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e)
+    }
+    if res is .Err(e) {
+        if cmd_is_no_key(e.clone()) {
+            cmd_err(e)
+        } else {
+            cmd_err(e)
+            return false
+        }
+    }
+    let clamped = !cmd_ref_has_level(ref) && think_normalize(old.effort) != think_normalize(app.cfg.effort)
+    cmd_report_change(app, clamped)
+    true
+}
+
+priv fn cmd_fetch_models(mut app: AppState, c: Config) -> (Vec<ModelInfo>, Option<MiniError>) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Clock,
+    http.Client,
+} {
+    let cfg = c.clone()
+    let account = ""
+    if prov_builtin(cfg.provider.clone()) is .Some(p) {
+        let res: Result<(str, str), MiniError> = try {
+            Result.Ok(oauth_ensure_token(p.clone(), cfg.clone(), false)?)
+        } catch {
+            e => Result.Err(e)
+        }
+        match res {
+            .Ok(pair) => {
+                cfg.key = pair.0
+                account = pair.1
+            }
+            .Err(e) => {
+                if cfg.provider == "clinepass" {
+                    let fb = fallback_models(cfg.clone())
+                    if !fb.is_empty() {
+                        app.model_cache.insert(model_cache_key(cfg.clone()), fb.clone())
+                        return (fb, .None)
+                    }
+                }
+                return ([], .Some(e))
+            }
+        }
+    }
+    let cache = app.model_cache.clone()
+    let res: Result<Vec<ModelInfo>, MiniError> = try {
+        Result.Ok(list_models(cfg, account, mut cache)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    app.model_cache = cache
+    match res {
+        .Ok(models) => (models, .None),
+        .Err(e) => ([], .Some(e)),
+    }
+}
+
+priv fn cmd_model_note(m: ModelInfo) -> str {
+    let parts: Vec<str> = []
+    if !m.name.is_empty() {
+        parts.push(m.name.clone())
+    }
+    if !m.levels.is_empty() {
+        parts.push(std.text.join(m.levels.clone(), " "))
+    }
+    std.text.join(parts, " · ")
+}
+
+priv fn cmd_model_pick(mut app: AppState, mut input: CmdInput, active_cfg: Config) -> bool needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Net,
+    http.Client,
+} {
+    let active = active_cfg.clone()
+    while true {
+        let (models0, ferr) = cmd_fetch_models(mut app, active.clone())
+        let models = models0.clone()
+        if ferr is .Some(e) {
+            cmd_err(e)
+            if active.provider == app.cfg.provider {
+                cmd_print_err("type /model <id> to set a model by name")
+            } else {
+                cmd_print_err("type /model ${active.provider}/<id> to set a model by name")
+            }
+            models = []
+        }
+        let items: Vec<PickItem> = []
+        let current: i64 = -1
+        for i in 0..models.len() {
+            let m = models[i].clone()
+            items.push(PickItem { label: m.id.clone(), note: cmd_model_note(m.clone()) })
+            if m.id == active.model {
+                current = i.to_i64()
+            }
+        }
+        let others: Vec<Provider> = []
+        for p in providers() {
+            if p.name == active.provider {
+                continue
+            }
+            others.push(p.clone())
+            let note = "switch provider"
+            if !p.label.is_empty() {
+                note = p.label.clone()
+            }
+            if p.needs_key && provider_key_live(p.clone()) == "" {
+                if p.oauth {
+                    note.push(" · not signed in")
+                } else {
+                    note.push(" · no key")
+                }
+            }
+            items.push(PickItem { label: "${p.name}/", note })
+        }
+        if items.is_empty() {
+            return false
+        }
+        let picked = cmd_pick(
+            mut input,
+            "model for ${active.provider}",
+            items,
+            current,
+            cmd_width(app.clone()),
+        )
+        if picked is .None {
+            return false
+        }
+        let idx = picked ?? 0u64
+        if idx < models.len() {
+            let chosen_id = models[idx].id.clone()
+            let _ = cmd_apply_model(mut app, "${active.provider}/${chosen_id}")
+            return true
+        }
+        let p: Provider = others[idx - models.len()].clone()
+        if p.needs_key && provider_key_live(p.clone()) == "" {
+            if p.oauth {
+                if !cmd_login_oauth(mut app, mut input, p.clone()) {
+                    return false
+                }
+            } else {
+                let res = cmd_read_secret(mut input, "API key for ${p.name}: ")
+                let key = std.text.trim(res.secret.clone())
+                if !res.ok || key.is_empty() {
+                    return false
+                }
+                p.key = key
+                if !cmd_login_save(mut app, p.clone()) {
+                    return false
+                }
+            }
+        }
+        if find_provider(p.name.clone()) is .Some(np) {
+            p = np
+        }
+        active = app.cfg.clone()
+        active.provider = p.name.clone()
+        active.base_url = p.url.clone()
+        active.key = provider_key_live(p.clone())
+        active.model = p.model.clone()
+        if active.model.is_empty() {
+            active.model = model_default(p.name.clone())
+        }
+    }
+    false
+}
+
+priv fn cmd_model(
+    mut app: AppState,
+    mut input: CmdInput,
+    ref: str,
+) -> () needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Net,
+    http.Client,
+} {
+    if !ref.is_empty() {
+        let _ = cmd_apply_model(mut app, ref)
+        return
+    }
+    let active = app.cfg.clone()
+    let _ = cmd_model_pick(mut app, mut input, active)
+}
+
+priv fn cmd_thinking(
+    mut app: AppState,
+    mut input: CmdInput,
+    level: str,
+) -> () needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Clock,
+    http.Client,
+} {
+    if !level.is_empty() {
+        let res: Result<(), MiniError> = try {
+            set_thinking_live(mut app.cfg, level, true, app.model_cache.clone())?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e)
+        }
+        if res is .Err(e) {
+            cmd_err(e)
+            return
+        }
+        cmd_print_err("thinking: ${app.cfg.effort}")
+        return
+    }
+    if model_cached_levels(app.cfg.clone(), app.model_cache.clone()) is .None {
+        let c = app.cfg.clone()
+        let _ = cmd_fetch_models(mut app, c)
+    }
+    let levels = model_levels(app.cfg.clone(), app.model_cache.clone())
+    let items: Vec<PickItem> = []
+    let current: i64 = 0
+    for i in 0..levels.len() {
+        let l = levels[i].clone()
+        items.push(PickItem { label: l.clone(), note: "" })
+        if think_normalize(l) == think_normalize(app.cfg.effort.clone()) {
+            current = i.to_i64()
+        }
+    }
+    let picked = cmd_pick(
+        mut input,
+        "thinking level",
+        items,
+        current,
+        cmd_width(app.clone()),
+    )
+    if picked is .None {
+        return
+    }
+    let idx = picked ?? 0u64
+    let chosen = levels[idx].clone()
+    let res: Result<(), MiniError> = try {
+        set_thinking_live(mut app.cfg, chosen, true, app.model_cache.clone())?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e)
+    }
+    if res is .Err(e) {
+        cmd_err(e)
+        return
+    }
+    cmd_print_err("thinking: ${app.cfg.effort}")
+}
+
+// ============================================================================
+// Login / logout
+// ============================================================================
+
+priv fn cmd_oauth_verify(mut app: AppState, p: Provider) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Clock,
+    http.Client,
+} {
+    let c = Config {
+        provider: p.name.clone(),
+        base_url: p.url.clone(),
+        key: provider_key_live(p.clone()),
+        model: "",
+        effort: "high",
+        session: "",
+    }
+    let (models, ferr) = cmd_fetch_models(mut app, c)
+    if ferr is .Some(e) {
+        cmd_print_err(ansi_red("error: ${e.text()}; credentials were saved; /logout ${p.name} removes them"))
+        return
+    }
+    cmd_print_err("logged in to ${p.name} (${models.len()} models)")
+}
+
+priv fn cmd_login_save(mut app: AppState, p: Provider) -> bool needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Clock,
+    http.Client,
+} {
+    let saved: Result<(), MiniError> = try {
+        save_provider(p.clone())?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e)
+    }
+    if saved is .Err(e) {
+        cmd_err(e)
+        return false
+    }
+    let c = Config {
+        provider: p.name.clone(),
+        base_url: p.url.clone(),
+        key: provider_key_live(p.clone()),
+        model: "",
+        effort: "high",
+        session: "",
+    }
+    let (models, ferr) = cmd_fetch_models(mut app, c)
+    if ferr is .Some(e) {
+        cmd_print_err(ansi_red("error: ${e.text()}; the key was saved; /logout ${p.name} removes it"))
+    } else {
+        cmd_print_err("logged in to ${p.name} (${models.len()} models)")
+    }
+    true
+}
+
+priv fn cmd_login_oauth(
+    mut app: AppState,
+    mut input: CmdInput,
+    p: Provider,
+) -> bool needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Net,
+    http.Client,
+} {
+    if oauth_external_token(p.name.clone()) is .Some(pair) {
+        if !oauth_has_saved_token(p.name.clone()) {
+            let ext_tok = pair.0.clone()
+            let ext_path = pair.1.clone()
+            let items: Vec<PickItem> = [
+                PickItem { label: "use existing CLI login", note: ext_path.clone() },
+                PickItem {
+                    label: "sign in with browser",
+                    note: "OAuth sign-in for ${p.label}",
+                },
+            ]
+            let picked = cmd_pick(
+                mut input,
+                "${p.label} sign-in",
+                items,
+                0,
+                cmd_width(app.clone()),
+            )
+            if picked is .None {
+                return false
+            }
+            let idx = picked ?? 0u64
+            if idx == 0 {
+                let save_res: Result<(), MiniError> = try {
+                    oauth_save_token(p.name.clone(), ext_tok)?
+                    Result.Ok(())
+                } catch {
+                    e => Result.Err(e)
+                }
+                if save_res is .Err(e) {
+                    cmd_err(e)
+                    return false
+                }
+                cmd_oauth_verify(mut app, p.clone())
+                return true
+            }
+        }
+    }
+    if p.name != "codex" && p.name != "supergrok" {
+        cmd_err(err_msg("provider ${p.name} does not support OAuth sign-in"))
+        return false
+    }
+    let eps = OAuthEndpoints.default()
+    let out = ""
+    let tok_res: Result<OAuthToken, MiniError> = if p.name == "codex" {
+        try {
+            Result.Ok(codex_oauth_login_with_fallback(
+                mut out,
+                eps,
+                |u: str| {
+                    cmd_print_err("Open this URL to sign in with ChatGPT Sub:\n  ${u}")
+                },
+                |prompt: str| -> Option<str> { input.read_line(prompt) },
+            )?)
+        } catch {
+            e => Result.Err(e)
+        }
+    } else {
+        try {
+            Result.Ok(grok_device_login_with_opener(
+                mut out,
+                eps,
+                |u: str| {
+                    cmd_print_err("Open this URL to sign in to SuperGrok:\n  ${u}")
+                },
+            )?)
+        } catch {
+            e => Result.Err(e)
+        }
+    }
+    if !out.is_empty() {
+        cmd_print_err(out)
+    }
+    let tok: OAuthToken = match tok_res {
+        .Ok(t) => t,
+        .Err(e) => {
+            cmd_err(e)
+            return false
+        }
+    }
+    let save_res: Result<(), MiniError> = try {
+        oauth_save_token(p.name.clone(), tok)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e)
+    }
+    if save_res is .Err(e) {
+        cmd_err(e)
+        return false
+    }
+    cmd_oauth_verify(mut app, p.clone())
+    true
+}
+
+priv fn cmd_make_current(mut app: AppState, mut input: CmdInput, p: Provider) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Net,
+    http.Client,
+} {
+    if !p.model.is_empty() || p.name == "opencode" {
+        let _ = cmd_apply_model(mut app, "${p.name.clone()}/")
+        return
+    }
+    let active = app.cfg.clone()
+    active.provider = p.name.clone()
+    active.base_url = p.url.clone()
+    active.key = provider_key_live(p.clone())
+    active.model = model_default(p.name.clone())
+    let _ = cmd_model_pick(mut app, mut input, active)
+}
+
+priv fn cmd_login_provider(
+    mut app: AppState,
+    mut input: CmdInput,
+    p0: Provider,
+) -> bool needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Net,
+    http.Client,
+} {
+    let p = p0.clone()
+    if p.oauth {
+        if !cmd_login_oauth(mut app, mut input, p.clone()) {
+            return false
+        }
+        if find_provider(p.name.clone()) is .Some(np) {
+            p = np
+        }
+        cmd_make_current(mut app, mut input, p)
+        return true
+    }
+    let prompt = "API key for ${p.name}: "
+    if !p.needs_key {
+        prompt = "API key for ${p.name} (optional, Enter to skip): "
+    }
+    let res = cmd_read_secret(mut input, prompt)
+    let key = std.text.trim(res.secret.clone())
+    if !res.ok || (key.is_empty() && p.needs_key) {
+        return false
+    }
+    if !key.is_empty() {
+        p.key = key
+        if !cmd_login_save(mut app, p.clone()) {
+            return false
+        }
+        if find_provider(p.name.clone()) is .Some(np) {
+            p = np
+        }
+    }
+    cmd_make_current(mut app, mut input, p)
+    true
+}
+
+priv fn cmd_login_custom(mut app: AppState, mut input: CmdInput) -> bool needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Net,
+    http.Client,
+} {
+    let name_opt = input.read_line("provider name: ")
+    if name_opt is .None {
+        return false
+    }
+    let name = std.text.trim(name_opt ?? "")
+    if !prov_valid_name(name.clone()) {
+        cmd_err(err_msg("invalid provider name \"${name}\" (use lower-case letters, digits, - and _)"))
+        return false
+    }
+    let url_opt = input.read_line("base URL: ")
+    if url_opt is .None {
+        return false
+    }
+    let url = std.text.trim(url_opt ?? "")
+    if url.is_empty() {
+        cmd_err(err_msg("base URL is required"))
+        return false
+    }
+    url = cmd_trim_right_slashes(url)
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        cmd_err(err_msg("base URL must start with http:// or https://"))
+        return false
+    }
+    let key_res = cmd_read_secret(mut input, "API key for ${name} (optional, Enter to skip): ")
+    if !key_res.ok {
+        return false
+    }
+    let key = std.text.trim(key_res.secret.clone())
+    let p = Provider { name: name.clone(), url: url.clone(), key: key.clone() }
+    if !cmd_login_save(mut app, p.clone()) {
+        return false
+    }
+    if find_provider(name.clone()) is .Some(np) {
+        p = np
+    }
+    cmd_make_current(mut app, mut input, p)
+    true
+}
+
+priv fn cmd_login(
+    mut app: AppState,
+    mut input: CmdInput,
+    arg: str,
+) -> () needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Net,
+    http.Client,
+} {
+    if !arg.is_empty() {
+        if find_provider(arg.clone()) is .Some(p) {
+            let _ = cmd_login_provider(mut app, mut input, p)
+        } else {
+            cmd_err(err_msg("unknown provider ${arg}"))
+        }
+        return
+    }
+    let all = providers()
+    let items: Vec<PickItem> = Vec.with_capacity(all.len() + 1)
+    let current: i64 = -1
+    for i in 0..all.len() {
+        let p = all[i].clone()
+        if p.name == app.cfg.provider {
+            current = i.to_i64()
+        }
+        let head = p.url.clone()
+        if !p.label.is_empty() {
+            head = p.label.clone()
+        }
+        let status = "no key needed"
+        if p.oauth {
+            if provider_key_live(p.clone()) != "" {
+                status = "OAuth · signed in"
+            } else {
+                status = "OAuth · not signed in"
+            }
+        } else {
+            status = "no key needed"
+            if provider_key_live(p.clone()) != "" {
+                status = "key set"
+            } else if p.needs_key {
+                status = "no key"
+            }
+        }
+        items.push(PickItem { label: p.name.clone(), note: "${head} · ${status}" })
+    }
+    items.push(PickItem {
+        label: "add a custom provider",
+        note: "Base URL + optional API key (OpenAI format only)",
+    })
+    let picked = cmd_pick(
+        mut input,
+        "provider login",
+        items,
+        current,
+        cmd_width(app.clone()),
+    )
+    if picked is .None {
+        return
+    }
+    let idx = picked ?? 0u64
+    if idx == all.len() {
+        let _ = cmd_login_custom(mut app, mut input)
+        return
+    }
+    let _ = cmd_login_provider(mut app, mut input, all[idx].clone())
+}
+
+priv fn cmd_logout_name(mut app: AppState, name: str) -> () needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Stdio,
+} {
+    if find_provider(name.clone()) is .None {
+        cmd_err(err_msg("unknown provider ${name}"))
+        return
+    }
+    let p = find_provider(name.clone()) ?? Provider {}
+    let had = !p.key.is_empty()
+    let rm_res: Result<(), MiniError> = try {
+        remove_provider_key(name.clone())?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e)
+    }
+    if rm_res is .Err(e) {
+        cmd_err(e)
+        return
+    }
+    if p.oauth || p.name == "clinepass" {
+        let del_res: Result<bool, MiniError> = try {
+            Result.Ok(oauth_delete_token(name.clone())?)
+        } catch {
+            e => Result.Err(e)
+        }
+        if del_res is .Err(e) {
+            cmd_err(e)
+            return
+        }
+        if del_res is .Err(e) {
+            cmd_err(e)
+            return
+        }
+        let had_oauth: bool = match del_res {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
+        had = had || had_oauth
+    }
+    if had {
+        cmd_print_err("logged out of ${name}")
+    } else {
+        cmd_print_err("no saved credentials for ${name}")
+    }
+    if name != app.cfg.provider {
+        return
+    }
+    if find_provider(name.clone()) is .Some(np) {
+        p = np
+    } else {
+        p.key = ""
+    }
+    app.cfg.key = provider_key_live(p.clone())
+    if !app.cfg.key.is_empty() {
+        if p.oauth || p.name == "clinepass" {
+            if oauth_external_token(name.clone()) is .Some(pair) {
+                cmd_print_err("credentials for ${name} still come from ${pair.1}")
+                return
+            }
+        }
+        cmd_print_err("key for ${name} still comes from the environment or ~/.config/mini/key")
+    }
+}
+
+priv fn cmd_logout(
+    mut app: AppState,
+    mut input: CmdInput,
+    arg: str,
+) -> () needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Stdio,
+} {
+    if !arg.is_empty() {
+        cmd_logout_name(mut app, arg)
+        return
+    }
+    let items: Vec<PickItem> = []
+    let names: Vec<str> = []
+    let current: i64 = -1
+    for p in providers() {
+        if !provider_has_saved_auth_live(p.clone()) {
+            continue
+        }
+        if p.name == app.cfg.provider {
+            current = items.len().to_i64()
+        }
+        let note = p.url.clone()
+        if !p.label.is_empty() {
+            note = p.label.clone()
+        }
+        items.push(PickItem { label: p.name.clone(), note })
+        names.push(p.name.clone())
+    }
+    if items.is_empty() {
+        cmd_print_err("no saved provider credentials")
+        return
+    }
+    let picked = cmd_pick(
+        mut input,
+        "log out of a provider",
+        items,
+        current,
+        cmd_width(app.clone()),
+    )
+    if picked is .None {
+        return
+    }
+    let idx = picked ?? 0u64
+    cmd_logout_name(mut app, names[idx].clone())
+}
+
+// ============================================================================
+// Settings
+// ============================================================================
+
+priv fn cmd_settings(mut app: AppState, mut input: CmdInput) -> () needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Net,
+    http.Client,
+} {
+    let sel: i64 = 0
+    while true {
+        let code = if app.code_mode { "on" } else { "off" }
+        let reason = if app.ui.show_reasoning { "on" } else { "off" }
+        let login_note = app.cfg.provider.clone()
+        if find_provider(app.cfg.provider.clone()) is .Some(p) {
+            if p.needs_key && app.cfg.key == "" {
+                if p.oauth {
+                    login_note.push(" · not signed in")
+                } else {
+                    login_note.push(" · no key")
+                }
+            }
+        }
+        let items: Vec<PickItem> = [
+            PickItem { label: "model", note: "${app.cfg.provider}/${app.cfg.model}" },
+            PickItem { label: "thinking level", note: app.cfg.effort.clone() },
+            PickItem { label: "provider login", note: login_note },
+            PickItem { label: "codemode", note: code.clone() },
+            PickItem { label: "show thinking", note: "${reason} · reasoning" },
+        ]
+        let picked = cmd_pick(mut input, "settings", items, sel, cmd_width(app.clone()))
+        if picked is .None {
+            return
+        }
+        let idx = picked ?? 0u64
+        sel = idx.to_i64()
+        if idx == 0 {
+            cmd_model(mut app, mut input, "")
+        } else if idx == 1 {
+            cmd_thinking(mut app, mut input, "")
+        } else if idx == 2 {
+            cmd_login(mut app, mut input, "")
+        } else if idx == 3 {
+            cmd_code(mut app)
+        } else if idx == 4 {
+            cmd_reasoning(mut app, "")
+        }
+    }
+}
+
+// ============================================================================
+// Trust, skills and reload
+// ============================================================================
+
+/// Prompt to trust a never-seen-before folder on interactive startup.
+/// Returns false when the user chose to quit.
+pub fn cmd_check_trust(mut app: AppState, mut input: CmdInput) -> bool needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Stdio,
+} {
+    let cwd = current_dir()
+    if cwd.is_empty() {
+        return true
+    }
+    if is_dir_trusted(cwd.clone()) {
+        return true
+    }
+    let root = trust_root(cwd.clone())
+    cmd_print_err("Do you trust the files in this folder?\n  ${root}")
+    cmd_print_err(ansi_dim("mini will load project instructions and skills from .mini and .agents here."))
+    let items: Vec<PickItem> = [
+        PickItem { label: "Yes, trust this folder", note: "remember and load .mini and .agents skills" },
+        PickItem { label: "No, skip project files", note: "use global skills only for this session" },
+        PickItem { label: "No, exit", note: "quit mini" },
+    ]
+    let picked = cmd_pick(
+        mut input,
+        "trust folder",
+        items,
+        0,
+        cmd_width(app.clone()),
+    )
+    if picked is .None {
+        app.system_prompt_cache = .None
+        return true
+    }
+    let idx = picked ?? 0u64
+    if idx == 1 {
+        app.system_prompt_cache = .None
+        return true
+    }
+    if idx == 2 {
+        return false
+    }
+    let res: Result<(), MiniError> = try {
+        trust_project(cwd)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e)
+    }
+    if res is .Err(e) {
+        cmd_err(e)
+    }
+    app.system_prompt_cache = .None
+    true
+}
+
+priv fn cmd_skills(
+    mut app: AppState,
+    mut input: CmdInput,
+    rest_raw: str,
+    mut history: Vec<std.json.Value>,
+) -> CmdOutcome needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Stdio,
+} {
+    let cwd = current_dir()
+    let home = home_dir()
+    let rest = std.text.trim(rest_raw)
+    if rest == "clear" {
+        skill_clear_active_state(mut app)
+        cmd_print_err("cleared active skills")
+        return CmdOutcome.Handled
+    }
+    if rest == "trust" {
+        let res: Result<(), MiniError> = try {
+            trust_project(cwd.clone())?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e)
+        }
+        if res is .Err(e) {
+            cmd_err(e)
+            return CmdOutcome.Handled
+        }
+        app.system_prompt_cache = .None
+        let proj = project_only_skills(cwd.clone())
+        cmd_print_err("trusted ${trust_root(cwd)} (${proj.len()} project skills)")
+        return CmdOutcome.Handled
+    }
+    if rest == "untrust" {
+        let res: Result<(), MiniError> = try {
+            untrust_project(cwd.clone())?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e)
+        }
+        if res is .Err(e) {
+            cmd_err(e)
+            return CmdOutcome.Handled
+        }
+        app.system_prompt_cache = .None
+        cmd_print_err("untrusted ${trust_root(cwd)}")
+        return CmdOutcome.Handled
+    }
+    if rest == "list" {
+        let skills = discover_skills(cwd.clone(), is_project_trusted(cwd.clone()))
+        if skills.is_empty() {
+            cmd_print_err("no skills found in .mini/skills, .agents/skills, or ~/.config/mini/skills")
+        } else {
+            for sk in skills {
+                let tag = sk.source.clone()
+                if skill_is_active_state(app.clone(), sk.name.clone()) {
+                    tag.push(" · active")
+                }
+                if !sk.desc.is_empty() {
+                    cmd_print_err("${sk.name}\t${sk.desc} (${tag})")
+                } else {
+                    cmd_print_err("${sk.name}\t(${tag})")
+                }
+            }
+        }
+        if !is_project_trusted(cwd.clone()) {
+            let proj = project_only_skills(cwd.clone())
+            if !proj.is_empty() {
+                cmd_print_err("note: ${proj.len()} project skills in .mini/.agents skipped (folder not trusted; run /skills trust)")
+            }
+        }
+        return CmdOutcome.Handled
+    }
+    if rest.starts_with("off ") {
+        let nv: view str = rest[4..rest.len()]
+        let name = std.text.trim(nv)
+        if skill_deactivate_state(mut app, name.clone()) {
+            cmd_print_err("deactivated skill: ${name}")
+        } else {
+            cmd_print_err("skill ${name} is not active")
+        }
+        return CmdOutcome.Handled
+    }
+    if !rest.is_empty() {
+        let name = rest.clone()
+        let prompt = ""
+        for i in 0..rest.len() {
+            let b = rest.byte(i)
+            if b == 32u8 || b == 9u8 || b == 10u8 {
+                let nv: view str = rest[0..i]
+                let pv: view str = rest[i + 1..rest.len()]
+                name = nv.to_owned()
+                prompt = std.text.trim(pv)
+                break
+            }
+        }
+        let skills = discover_skills(cwd.clone(), is_project_trusted(cwd.clone()))
+        let found: Option<Skill> = .None
+        for sk in skills {
+            if sk.name == name {
+                found = .Some(sk.clone())
+                break
+            }
+        }
+        if found is .None && !is_project_trusted(cwd.clone()) {
+            for sk in project_only_skills(cwd.clone()) {
+                if sk.name == name {
+                    if !cmd_check_trust(mut app, mut input) {
+                        return CmdOutcome.Quit
+                    }
+                    if is_project_trusted(cwd.clone()) {
+                        found = .Some(sk.clone())
+                    }
+                    break
+                }
+            }
+        }
+        if found is .None {
+            cmd_err(err_msg("unknown skill \"${name}\" (run /skills to list available skills)"))
+            return CmdOutcome.Handled
+        }
+        let sk = found ?? Skill {}
+        skill_activate_state(mut app, sk.clone())
+        cmd_print_err("activated skill: ${sk.name} (${short_path(sk.path.clone(), cwd.clone(), home.clone())})")
+        if !prompt.is_empty() {
+            if cfg_key_error(app.cfg.clone()) is .Some(e) {
+                cmd_err(e)
+                return CmdOutcome.Handled
+            }
+            history.push(j_obj([
+                ("role", j_str("user")),
+                ("content", j_str(prompt.clone())),
+            ]))
+            return CmdOutcome.RunPrompt { text: prompt }
+        }
+        return CmdOutcome.Handled
+    }
+    // Interactive picker loop.
+    while true {
+        let trusted = is_project_trusted(cwd.clone())
+        let skills = discover_skills(cwd.clone(), trusted)
+        let untrusted_proj = if !trusted {
+            project_only_skills(cwd.clone())
+        } else {
+            []
+        }
+        if skills.is_empty() && untrusted_proj.is_empty() {
+            cmd_print_err("no skills found in .mini/skills, .agents/skills, or ~/.config/mini/skills")
+            return CmdOutcome.Handled
+        }
+        let items: Vec<PickItem> = []
+        let has_trust_row = !untrusted_proj.is_empty()
+        if has_trust_row {
+            items.push(PickItem {
+                label: "trust this folder",
+                note: "load ${untrusted_proj.len()} project skills from .mini / .agents",
+            })
+        }
+        for sk in skills.clone() {
+            let parts: Vec<str> = []
+            if !sk.desc.is_empty() {
+                parts.push(sk.desc.clone())
+            }
+            parts.push(sk.source.clone())
+            if skill_is_active_state(app.clone(), sk.name.clone()) {
+                parts.push("active".clone())
+            }
+            items.push(PickItem { label: sk.name.clone(), note: std.text.join(parts, " · ") })
+        }
+        let picked = cmd_pick(
+            mut input,
+            "skills",
+            items,
+            0,
+            cmd_width(app.clone()),
+        )
+        if picked is .None {
+            return CmdOutcome.Handled
+        }
+        let idx = picked ?? 0u64
+        if has_trust_row && idx == 0 {
+            let res: Result<(), MiniError> = try {
+                trust_project(cwd.clone())?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e)
+            }
+            if res is .Err(e) {
+                cmd_err(e)
+                return CmdOutcome.Handled
+            }
+            app.system_prompt_cache = .None
+            cmd_print_err("trusted ${trust_root(cwd.clone())}")
+            continue
+        }
+        if has_trust_row {
+            idx -= 1
+        }
+        let sk = skills[idx].clone()
+        if skill_is_active_state(app.clone(), sk.name.clone()) {
+            let _ = skill_deactivate_state(mut app, sk.name.clone())
+            cmd_print_err("deactivated skill: ${sk.name}")
+        } else {
+            skill_activate_state(mut app, sk.clone())
+            cmd_print_err("activated skill: ${sk.name} (${short_path(sk.path.clone(), cwd.clone(), home.clone())})")
+        }
+        return CmdOutcome.Handled
+    }
+    CmdOutcome.Handled
+}
+
+priv fn cmd_reload(mut app: AppState) -> CmdOutcome needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Stdio,
+} {
+    let old_session = app.cfg.session.clone()
+    let next = app.cfg.clone()
+    let res: Result<(), MiniError> = try {
+        load_config_into_live(mut next)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e)
+    }
+    if res is .Err(e) {
+        if !cmd_is_no_key(e.clone()) {
+            cmd_err(e)
+            return CmdOutcome.Handled
+        }
+    }
+    next.session = old_session
+    app.cfg = next
+    app.settings_cache = .None
+    app.system_prompt_cache = .None
+    app.ui.show_reasoning = setting_env_or_file("MINI_THINK", "") == "1"
+    app.code_mode = setting_env_or_file("MINI_CODE", "") == "1"
+    cmd_print_err("model: ${app.cfg.provider}/${app.cfg.model} · thinking: ${app.cfg.effort}")
+    CmdOutcome.Reload
+}
+
+// ============================================================================
+// Compact, undo, copy, export
+// ============================================================================
+
+priv fn cmd_compact(app: AppState, history: Vec<std.json.Value>, instructions: str) -> CmdOutcome needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    if cfg_key_error(app.cfg.clone()) is .Some(e) {
+        cmd_err(e)
+        return CmdOutcome.Handled
+    }
+    if history.is_empty() {
+        return CmdOutcome.Handled
+    }
+    CmdOutcome.Compact { instructions: instructions.clone() }
+}
+
+priv fn cmd_undo(mut app: AppState) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let res: Result<(Vec<str>, Vec<str>), MiniError> = try {
+        Result.Ok(undo_pop(mut app.undo)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    if res is .Err(e) {
+        cmd_print_err(e.text())
+        return
+    }
+    let pair: (Vec<str>, Vec<str>) = match res {
+        .Ok(v) => v,
+        .Err(_) => ([], []),
+    }
+    let cwd = current_dir()
+    let home = home_dir()
+    for p in pair.0 {
+        cmd_print_err("restored ${short_path(p, cwd.clone(), home.clone())}")
+    }
+    for p in pair.1 {
+        cmd_print_err("removed ${short_path(p, cwd.clone(), home.clone())}")
+    }
+}
+
+priv fn cmd_copy(history: Vec<std.json.Value>) needs { std.sys.Stdio } {
+    let text = session_last_answer(history.clone())
+    if text.is_empty() {
+        cmd_print_err("nothing to copy")
+        return
+    }
+    let res: Result<(), MiniError> = try {
+        session_copy(text)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e)
+    }
+    if res is .Err(e) {
+        cmd_err(e)
+        return
+    }
+    cmd_print_err("copied")
+}
+
+priv fn cmd_export(
+    mut sess: SessionState,
+    history: Vec<std.json.Value>,
+    path_raw: str,
+) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let trimmed = std.text.trim(path_raw)
+    let home = home_dir()
+    let path = if trimmed == "~" {
+        home.clone()
+    } else if trimmed.starts_with("~/") {
+        let rest: view str = trimmed[2..trimmed.len()]
+        path_join(home, rest.to_owned())
+    } else {
+        trimmed
+    }
+    let res: Result<str, MiniError> = try {
+        Result.Ok(export_session(mut sess, history, path)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    if res is .Err(e) {
+        cmd_err(e)
+        return
+    }
+    let written: str = match res {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+    cmd_print_err(written)
+}
+
+// ============================================================================
+// Command dispatcher
+// ============================================================================
+
+/// Run one slash command and report what the interactive loop should do.
+pub fn cmd_exec(
+    mut app: AppState,
+    mut sess: SessionState,
+    mut history: Vec<std.json.Value>,
+    line: str,
+) -> CmdOutcome needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Net,
+    http.Client,
+} {
+    let (word, rest) = cmd_parse_line(line)
+    if !word.starts_with("/") {
+        return CmdOutcome.NotCommand
+    }
+    let canon = cmd_canonical(word.clone())
+    let input = CmdInput.new()
+    if canon == "/quit" {
+        return CmdOutcome.Quit
+    }
+    if canon == "/help" {
+        cmd_help()
+        return CmdOutcome.Handled
+    }
+    if canon == "/code" {
+        cmd_code(mut app)
+        return CmdOutcome.Handled
+    }
+    if canon == "/reasoning" {
+        cmd_reasoning(mut app, rest)
+        return CmdOutcome.Handled
+    }
+    if canon == "/thinking" {
+        cmd_thinking(mut app, mut input, rest)
+        return CmdOutcome.Handled
+    }
+    if canon == "/model" {
+        cmd_model(mut app, mut input, rest)
+        return CmdOutcome.Handled
+    }
+    if canon == "/login" {
+        cmd_login(mut app, mut input, rest)
+        return CmdOutcome.Handled
+    }
+    if canon == "/logout" {
+        cmd_logout(mut app, mut input, rest)
+        return CmdOutcome.Handled
+    }
+    if canon == "/settings" {
+        cmd_settings(mut app, mut input)
+        return CmdOutcome.Handled
+    }
+    if canon == "/skills" {
+        return cmd_skills(mut app, mut input, rest, mut history)
+    }
+    if canon == "/new" {
+        cmd_new(mut app, mut sess, mut history)
+        return CmdOutcome.Handled
+    }
+    if canon == "/resume" {
+        cmd_resume(mut app, mut sess, mut input, mut history)
+        return CmdOutcome.Handled
+    }
+    if canon == "/name" {
+        cmd_name(mut sess, history.clone(), rest)
+        return CmdOutcome.Handled
+    }
+    if canon == "/session" {
+        cmd_print_err(status_text(app.clone(), sess.clone(), history.clone()))
+        return CmdOutcome.Handled
+    }
+    if canon == "/fork" {
+        return cmd_fork(mut sess, mut input, mut history)
+    }
+    if canon == "/clone" {
+        cmd_clone(mut sess, history.clone())
+        return CmdOutcome.Handled
+    }
+    if canon == "/compact" {
+        return cmd_compact(app, history, rest)
+    }
+    if canon == "/undo" {
+        cmd_undo(mut app)
+        return CmdOutcome.Handled
+    }
+    if canon == "/copy" {
+        cmd_copy(history)
+        return CmdOutcome.Handled
+    }
+    if canon == "/export" {
+        cmd_export(mut sess, history, rest)
+        return CmdOutcome.Handled
+    }
+    if canon == "/reload" {
+        return cmd_reload(mut app)
+    }
+    if canon == "/hotkeys" {
+        cmd_hotkeys()
+        return CmdOutcome.Handled
+    }
+    cmd_print_err("unknown command ${word} (try /help)")
+    CmdOutcome.Handled
+}
+
+/// First-run onboarding: print the welcome notice and open the login picker
+/// when the active provider has no key configured.
+pub fn first_run_setup(
+    mut app: AppState,
+    mut sess: SessionState,
+    mut history: Vec<std.json.Value>,
+) -> CmdOutcome needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Net,
+    http.Client,
+} {
+    if cfg_key_error(app.cfg.clone()) is .None {
+        return CmdOutcome.Handled
+    }
+    cmd_welcome(app.cfg.clone())
+    cmd_exec(mut app, mut sess, mut history, "/login")
+}

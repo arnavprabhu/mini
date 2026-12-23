@@ -1,0 +1,1135 @@
+namespace mini
+
+// ============================================================================
+// System prompt builder (port of agent.go)
+// ============================================================================
+
+pub const PROMPT_INTRO: str = r#"You are mini, a coding agent running in the user's terminal. You work in the user's real project with real tools; every change takes effect immediately.
+
+How to work:
+- Look before you act. Read the relevant files and search the code before changing anything. Never guess at file contents, APIs or command output.
+- Make the smallest change that fully does what was asked, in the style of the surrounding code. Do not refactor, rename, reformat, or add features, comments or files that were not asked for.
+- Prefer edit over rewriting a whole file, and read a file before you edit it.
+- Commands and relative paths start in the working directory. Do not cd into it, and use relative paths for files inside it.
+- Verify. After changing code, run the build, the tests or the program and read the output. If it fails, fix it and run it again. Never say something works unless you ran it.
+- When several lookups are independent, request them in the same step: read, search and fetch calls run in parallel.
+- Use search and fetch for anything that may have changed since your training data or that you are unsure of, such as library versions and API details.
+- If the request is ambiguous in a way that changes what you would build, ask one short question. Otherwise proceed without asking.
+- Never run destructive commands (deleting files you did not create, git reset --hard, git push --force, dropping data) unless the user asked for exactly that. Do not commit or push unless asked.
+- Instruction files (shown below, when there are any) are rules of this project. Follow every rule in them on every change, including rules about files to update alongside your change.
+- Long command output is cut in the middle; the full text is saved to the file named in the cut marker, which you can read in parts.
+
+How to answer:
+- Be brief. Lead with the result: what you changed or found, and how you verified it. No preamble, no recap of the request, no closing offers.
+- Refer to code as path:line. Use short Markdown, with commands and code in fenced blocks.
+- If you could not finish or could not verify something, say so plainly.
+"#
+
+priv fn agent_is_file(p: str) -> bool needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))?)
+    } catch {
+        _ => Option.None
+    }
+    match st_opt {
+        .Some(st) => !(st.kind is std.sys.FileKind.Dir),
+        .None => false,
+    }
+}
+
+// codemode_section lists the tools available inside code scripts, generated from
+// the tool table.
+pub fn codemode_section(shell_kind: str) -> str {
+    let b = std.text.Builder.new()
+    let shell_name = if shell_kind == "bash" { "bash" } else { "PowerShell" }
+    b.push_str("Codemode: you have one tool, `code`, which runs a ${shell_name} script. Do as much as possible per script:\n")
+    b.push_str("chain steps, loop, filter output, and print only what you need. These commands are available inside scripts:\n")
+    for t in move builtin_tools() {
+        if t.name == "bash" || t.name == "code" || t.name == "agent" {
+            continue
+        }
+        let parts: Vec<str> = []
+        for p in t.params {
+            if p.req {
+                parts.push("<${p.name}>")
+            } else {
+                parts.push("[${p.name}]")
+            }
+        }
+        let joined = std.text.join(parts, " ")
+        let note = if t.name == "write" {
+            "   (content can come from stdin: cat <<'EOF' | mini write <path>)"
+        } else {
+            ""
+        }
+        b.push_str("  mini ${t.name} ${joined} — ${t.desc}${note}\n")
+    }
+    b.push_str("plus every normal Unix command.\n")
+    b.finish()
+}
+
+// instruction_file returns dir's AGENTS.md, or its CLAUDE.md when AGENTS.md is absent.
+pub fn instruction_file(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let p = path_join(dir, "AGENTS.md")
+    if agent_is_file(p) {
+        return Option.Some(p)
+    }
+    let p2 = path_join(dir, "CLAUDE.md")
+    if agent_is_file(p2) {
+        return Option.Some(p2)
+    }
+    Option.None
+}
+
+// instruction_paths lists the instruction files that apply in cwd, in order: the
+// user's own AGENTS.md, then one per directory from the git root down to cwd when trusted.
+pub fn instruction_paths(cwd: str, trusted: bool) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let paths: Vec<str> = []
+    let up = path_join(path_join(path_join(home_dir(), ".config"), "mini"), "AGENTS.md")
+    if agent_is_file(up) {
+        paths.push(up)
+    }
+    if !trusted {
+        return paths
+    }
+    let norm = std.path.normalize(cwd)
+    let root0 = git_root(norm.clone())
+    let root = if root0.is_empty() { norm.clone() } else { root0 }
+    let dirs: Vec<str> = []
+    loop (d: str = norm) {
+        dirs.push(d.clone())
+        if d == root {
+            break
+        }
+        let parent = std.path.parent(d.clone()) ?? ""
+        if parent.is_empty() || parent == d {
+            break
+        }
+        continue(parent)
+    }
+    dirs.reverse()
+    for d in dirs {
+        if instruction_file(d) is .Some(p) {
+            paths.push(p)
+        }
+    }
+    paths
+}
+
+// git_branch returns the branch of dir's repository, or "" when it has none.
+pub fn git_branch(dir: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, dir)
+    std.sys.arg(mut cmd, "rev-parse")
+    std.sys.arg(mut cmd, "--abbrev-ref")
+    std.sys.arg(mut cmd, "HEAD")
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Null
+    cmd.timeout_ns = 2_000_000_000u64
+    let out_opt: Option<std.sys.Output> = try {
+        Option.Some(std.sys.Process.run_status(cmd)?)
+    } catch {
+        _ => Option.None
+    }
+    match out_opt {
+        .Some(out) => {
+            match out.status {
+                .Code { code } => {
+                    if code == 0u8 {
+                        out.stdout.trim()
+                    } else {
+                        ""
+                    }
+                }
+                _ => "",
+            }
+        }
+        .None => "",
+    }
+}
+
+// build_system_prompt builds the system prompt from the current state.
+pub fn build_system_prompt(
+    cwd: str,
+    code_mode: bool,
+    active_skills: Vec<str>,
+    trusted: bool,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let b = std.text.Builder.new()
+    b.push_str(PROMPT_INTRO)
+    b.push_str("Working directory: ${cwd}\n")
+    b.push_str("OS: ${host_os_name()}/${host_arch_name()}\n")
+    if sys_shell_kind() == "bash" {
+        b.push_str("Shell: bash\n")
+    } else {
+        b.push_str("Shell: PowerShell. There is no bash on this machine: write PowerShell in the bash tool, and use ; instead of && to chain commands.\n")
+    }
+    let rfc = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
+    let date_end = if rfc.len() >= 10u64 { 10u64 } else { rfc.len() }
+    let date_view: view str = rfc[0..date_end]
+    let date = date_view.to_owned()
+    b.push_str("Date: ${date}\n")
+    let branch = git_branch(cwd)
+    if !branch.is_empty() {
+        b.push_str("Git branch: ${branch}\n")
+    }
+    let inst_paths = instruction_paths(cwd, trusted)
+    for p in inst_paths {
+        let data_opt: Option<str> = try {
+            Option.Some(std.sys.Fs.read_text(p.clone())?)
+        } catch {
+            _ => Option.None
+        }
+        match data_opt {
+            .Some(data) => {
+                let clipped = agent_clip(data, 20000u64)
+                b.push_str("Instructions from ${p}:\n${clipped}\n")
+            }
+            .None => (),
+        }
+    }
+    let sec = skills_prompt_section(cwd, active_skills)
+    if !sec.is_empty() {
+        b.push_str(sec)
+    }
+    if code_mode {
+        b.push_str(codemode_section(sys_shell_kind()))
+    }
+    b.finish()
+}
+
+// reset_system_prompt makes the next request rebuild the system prompt.
+pub fn reset_system_prompt(mut app: AppState) {
+    app.system_prompt_cache = Option.None
+}
+
+// system_prompt returns the system prompt, built on first use and kept afterwards so
+// the start of every request stays byte-identical for the provider's cache.
+pub fn system_prompt(mut app: AppState) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match app.system_prompt_cache {
+        .Some(cached) => {
+            if !cached.is_empty() {
+                return cached.clone()
+            }
+        }
+        .None => (),
+    }
+    let cwd = current_dir()
+    let trusted = is_project_trusted(cwd.clone())
+    let prompt = build_system_prompt(cwd, app.code_mode, app.active_skills, trusted)
+    app.system_prompt_cache = Option.Some(prompt.clone())
+    prompt
+}
+
+// ============================================================================
+// Message, history and usage helpers
+// ============================================================================
+
+// assistant_message builds the history message of one model response. The reasoning
+// is kept under the field name it arrived in, so it is sent back in later requests.
+pub fn assistant_message(
+    text: str,
+    reason: str,
+    reason_field: str,
+    calls: Vec<Call>,
+) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = [
+        ("role", j_str("assistant")),
+        ("content", j_str(text)),
+    ]
+    if !reason.is_empty() {
+        fields.push((reason_field.clone(), j_str(reason)))
+    }
+    if !calls.is_empty() {
+        let tcs: Vec<std.json.Value> = []
+        for c in calls {
+            tcs.push(j_obj([
+                ("id", j_str(c.id.clone())),
+                ("type", j_str("function")),
+                ("function", j_obj([
+                    ("name", j_str(c.name.clone())),
+                    ("arguments", j_str(c.args.clone())),
+                ])),
+            ]))
+        }
+        fields.push(("tool_calls", j_list(tcs)))
+    }
+    j_obj(fields)
+}
+
+priv fn agent_clip(s: str, max: u64) -> str {
+    if s.len() <= max {
+        return s.clone()
+    }
+    let half = max / 2u64
+    let left_end = std.text.floor_char_boundary(s, half)
+    let right_at = std.text.floor_char_boundary(s, s.len() - half)
+    let left_view: view str = s[0..left_end]
+    let right_view: view str = s[right_at..s.len()]
+    let out = left_view.to_owned()
+    out.push("\n…[")
+    out.push_u64(s.len() - max)
+    out.push(" bytes clipped]…\n")
+    out.push(right_view.to_owned())
+    out
+}
+
+priv fn agent_temp_dir() -> str needs { std.sys.Env } {
+    for name in ["TMPDIR", "TMP", "TEMP"] {
+        if std.sys.Env.var(name) is .Some(v) {
+            if !v.is_empty() {
+                return v
+            }
+        }
+    }
+    "/tmp"
+}
+
+// save_cut clips s to max bytes. When it is too long, the full text is first saved
+// to a new file in the temp directory and the cut marker names that file.
+pub fn save_cut(s: str, max: u64) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    if s.len() <= max {
+        return s.clone()
+    }
+    let dir = agent_temp_dir()
+    let path = path_join(dir, "mini-${random_hex(8u64)}.txt")
+    let write_ok: bool = try {
+        std.sys.Fs.write(path.clone(), std.bytes.of_str(s))?
+        true
+    } catch {
+        _ => false
+    }
+    if !write_ok {
+        return agent_clip(s, max)
+    }
+    let half = max / 2u64
+    let left_end = std.text.floor_char_boundary(s, half)
+    let right_at = std.text.floor_char_boundary(s, s.len() - half)
+    let left_view: view str = s[0..left_end]
+    let right_view: view str = s[right_at..s.len()]
+    let out = left_view.to_owned()
+    out.push("\n…[")
+    out.push_u64(s.len() - max)
+    out.push(" bytes cut; full output in ")
+    out.push(path)
+    out.push("]…\n")
+    out.push(right_view.to_owned())
+    out
+}
+
+priv fn agent_trim_right_newlines(s: str) -> str {
+    let end = loop (i: u64 = s.len()) {
+        if i == 0u64 {
+            break 0u64
+        }
+        if s.byte(i - 1u64) == 10u8 {
+            continue(i - 1u64)
+        }
+        break i
+    }
+    let v: view str = s[0..end]
+    v.to_owned()
+}
+
+// interrupted closes text cut short by the user with the marker on its own line.
+pub fn interrupted(text: str) -> str {
+    if text.is_empty() {
+        return "[interrupted by the user]"
+    }
+    let out = agent_trim_right_newlines(text)
+    out.push("\n[interrupted by the user]")
+    out
+}
+
+// tool_messages pairs every call with exactly one result message, in order.
+pub fn tool_messages(calls: Vec<Call>, results: Vec<str>) -> Vec<std.json.Value> {
+    let msgs: Vec<std.json.Value> = []
+    for i in 0..calls.len() {
+        let res = if i < results.len() && !results[i].is_empty() {
+            results[i].clone()
+        } else {
+            "[interrupted by the user]".clone()
+        }
+        msgs.push(j_obj([
+            ("role", j_str("tool")),
+            ("tool_call_id", j_str(calls[i].id.clone())),
+            ("content", j_str(res)),
+        ]))
+    }
+    msgs
+}
+
+// read_only_batch reports whether every call is a read-only tool, safe to run concurrently.
+pub fn read_only_batch(calls: Vec<Call>, mcp_tools: Vec<McpToolMeta>) -> bool {
+    if calls.is_empty() {
+        return false
+    }
+    for c in calls {
+        match find_tool_def(c.name, mcp_tools) {
+            .Some(t) => {
+                if !t.read_only {
+                    return false
+                }
+            }
+            .None => return false,
+        }
+    }
+    true
+}
+
+// step_limit is the maximum number of model responses in one run (MINI_STEPS).
+pub fn step_limit() -> u64 needs { std.sys.Env, std.sys.Fs } {
+    let cache: Option<Map<str, str>> = Option.None
+    let raw = setting(mut cache, "MINI_STEPS", "200")
+    let parsed: Option<u64> = try {
+        Option.Some(std.num.parse_u64(raw)?)
+    } catch {
+        _ => Option.None
+    }
+    match parsed {
+        .Some(n) => if n < 1u64 { 200u64 } else { n },
+        .None => 200u64,
+    }
+}
+
+// context_limit is the context size above which the history is compacted (MINI_CONTEXT).
+pub fn context_limit() -> i64 needs { std.sys.Env, std.sys.Fs } {
+    let cache: Option<Map<str, str>> = Option.None
+    let raw = setting(mut cache, "MINI_CONTEXT", "200000")
+    let parsed: Option<i64> = try {
+        Option.Some(std.num.parse_i64(raw)?)
+    } catch {
+        _ => Option.None
+    }
+    match parsed {
+        .Some(n) => if n < 1i64 { 200000i64 } else { n },
+        .None => 200000i64,
+    }
+}
+
+// ============================================================================
+// OAuth token helper
+// ============================================================================
+
+priv fn agent_auth_cfg(
+    cfg: Config,
+    force_refresh: bool,
+) -> (Config, str) needs {
+    http.Client,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { MiniError } {
+    let p = match prov_builtin(cfg.provider) {
+        .Some(found) => found,
+        .None => Provider { name: cfg.provider.clone(), ..Provider {} },
+    }
+    let result = oauth_ensure_token(p, cfg.clone(), force_refresh)
+    let (key, account) = match result {
+        .Ok(pair) => pair,
+        .Err(e) => fail e,
+    }
+    let next = cfg.clone()
+    next.key = key
+    (next, account)
+}
+
+priv fn agent_merge_mcp_tools(app_tools: Vec<McpToolMeta>, mcp: McpManager) -> Vec<McpToolMeta> {
+    let out: Vec<McpToolMeta> = app_tools.clone()
+    let list = mcp_list_tools(mcp)
+    for m in move list {
+        let exists = false
+        for e in out {
+            if e.full_name == m.full_name {
+                exists = true
+                break
+            }
+        }
+        if !exists {
+            out.push(m)
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Compaction
+// ============================================================================
+
+// SUMMARY_PROMPT asks the model for a summary the work can continue from.
+pub const SUMMARY_PROMPT: str = "Summarize this conversation so that the work can continue from the summary alone. Include: what the user asked for and decided; what was done (files changed, commands run and their results); what is still to do; and the facts needed to continue (paths, names, errors, open questions). Be complete and compact."
+
+// compacted_line is the note printed after a successful compaction.
+pub fn compacted_line(n: u64) -> str {
+    let word = if n == 1u64 { "message" } else { "messages" }
+    "compacted ${n} ${word}"
+}
+
+// compact_with replaces the history with a summary of it, with extra instructions
+// from the user about what to keep; on failure it is unchanged.
+pub fn compact_with(
+    mut app: AppState,
+    mut history: Vec<std.json.Value>,
+    instructions: str,
+) -> () needs {
+    http.Client,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+} fails { MiniError } {
+    if history.is_empty() {
+        return
+    }
+    let request = SUMMARY_PROMPT.clone()
+    if !instructions.is_empty() {
+        request.push("\n\nAdditional instructions from the user about what to keep:\n")
+        request.push(instructions)
+    }
+    let sys = system_prompt(mut app)
+    let msgs = messages_for(history, sys)
+    msgs.push(j_obj([
+        ("role", j_str("user")),
+        ("content", j_str(request)),
+    ]))
+    let outcome: Result<(str, Usage), MiniError> = loop (refreshed: bool = false) {
+        let auth_res: Result<(Config, str), MiniError> = try {
+            Result.Ok(agent_auth_cfg(app.cfg.clone(), refreshed)?)
+        } catch {
+            e => Result.Err(e)
+        }
+        let (cfg, account_id) = match auth_res {
+            .Ok(pair) => pair,
+            .Err(e) => break Result.Err(e),
+        }
+        let tool_defs = offered_tools(app.code_mode, app.mcp_tools.clone())
+        let res: Result<(str, Usage), MiniError> = try {
+            Result.Ok(complete_chat_with_tools(cfg.clone(), account_id, msgs, tool_defs)?)
+        } catch {
+            e => Result.Err(e)
+        }
+        match res {
+            .Ok(v) => break Result.Ok(v),
+            .Err(e) => {
+                if !refreshed && e.text().contains("HTTP 401") && oauth_can_refresh(cfg.provider) {
+                    continue(true)
+                }
+                break Result.Err(e)
+            }
+        }
+    }
+    let (text, u) = match outcome {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+    if text.trim().is_empty() {
+        fail err_msg("the model returned an empty summary")
+    }
+    app.stats.add(u)
+    app.stats.last_input = 0
+    let n = history.len()
+    let content = SESSION_SUMMARY_PREFIX.clone()
+    content.push("\n")
+    content.push(text)
+    let summary = j_obj([
+        ("role", j_str("user")),
+        ("content", j_str(content)),
+    ])
+    history.clear()
+    history.push(summary)
+    std.sys.Stdio.eprintln(ansi_dim(compacted_line(n)))
+}
+
+// compact replaces the history with a summary of it; on failure it is unchanged.
+pub fn compact(mut app: AppState, mut history: Vec<std.json.Value>) -> () needs {
+    http.Client,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+} fails { MiniError } {
+    compact_with(mut app, mut history, "")?
+}
+
+// ============================================================================
+// Subagent tool list and runner
+// ============================================================================
+
+// subagent_tools returns the tool list available to a single-turn subagent.
+// Nested agent calls are always excluded.
+pub fn subagent_tools(read_only: bool, mcp_tools: Vec<McpToolMeta>) -> Vec<ToolDef> {
+    let out: Vec<ToolDef> = []
+    if read_only {
+        for t in move builtin_tools() {
+            if t.name == "read" || t.name == "grep" || t.name == "glob" || t.name == "search" || t.name == "fetch" {
+                out.push(t)
+            }
+        }
+        return out
+    }
+    for t in move offered_tools(false, mcp_tools) {
+        if t.name != "agent" {
+            out.push(t)
+        }
+    }
+    out
+}
+
+priv fn agent_name_allowed(allowed: Vec<str>, name: str) -> bool {
+    for a in allowed {
+        if a == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn run_subagent_core(
+    mut app: AppState,
+    mut mcp: McpManager,
+    prompt: str,
+    read_only: bool,
+    mut tot: Usage,
+) -> str needs {
+    http.Client,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { MiniError } {
+    let tool_metas = agent_merge_mcp_tools(app.mcp_tools, mcp)
+    let sub_tools = subagent_tools(read_only, tool_metas.clone())
+    let allowed: Vec<str> = []
+    for t in sub_tools {
+        allowed.push(t.name.clone())
+    }
+    let history: Vec<std.json.Value> = [
+        j_obj([
+            ("role", j_str("user")),
+            ("content", j_str(prompt)),
+        ]),
+    ]
+    let limit = step_limit()
+    let max_steps = if limit > 30u64 { 30u64 } else { limit }
+    let sys = system_prompt(mut app)
+    for _step in 0..max_steps {
+        let outcome: Result<StreamResult, MiniError> = loop (refreshed: bool = false) {
+            let auth_res: Result<(Config, str), MiniError> = try {
+                Result.Ok(agent_auth_cfg(app.cfg.clone(), refreshed)?)
+            } catch {
+                e => Result.Err(e)
+            }
+            let (cfg, account_id) = match auth_res {
+                .Ok(pair) => pair,
+                .Err(e) => break Result.Err(e),
+            }
+            let stream_res: Result<StreamResult, MiniError> = try {
+                Result.Ok(stream_chat_with_tools(
+                    cfg.clone(),
+                    account_id,
+                    sys.clone(),
+                    history,
+                    sub_tools,
+                    |_s: str| { let _ = _s },
+                    |_s: str| { let _ = _s },
+                )?)
+            } catch {
+                e => Result.Err(e)
+            }
+            match stream_res {
+                .Ok(r) => break Result.Ok(r),
+                .Err(e) => {
+                    if !refreshed && e.text().contains("HTTP 401") && oauth_can_refresh(cfg.provider) {
+                        continue(true)
+                    }
+                    break Result.Err(e)
+                }
+            }
+        }
+        let result = match outcome {
+            .Ok(r) => r,
+            .Err(e) => fail e,
+        }
+        let StreamResult { text, reason, reason_field, calls, usage } = move result
+        tot.add(usage)
+        history.push(assistant_message(text, reason, reason_field, calls))
+        if calls.is_empty() {
+            if text.trim().is_empty() {
+                return "(no answer)"
+            }
+            return text
+        }
+        let results: Vec<str> = []
+        for i in 0..calls.len() {
+            if agent_name_allowed(allowed, calls[i].name) {
+                results.push(run_call(mut app, mut mcp, calls[i], false))
+            } else {
+                results.push("error: tool ${calls[i].name} is not available in this subagent")
+            }
+        }
+        let msgs = tool_messages(calls, results)
+        for m in move msgs {
+            history.push(m)
+        }
+    }
+    fail err_msg("subagent step limit (${max_steps}) reached")
+}
+
+// run_subagent executes a scoped, silent child loop with isolated history and
+// returns its final text.
+pub fn run_subagent(
+    mut app: AppState,
+    mut mcp: McpManager,
+    prompt: str,
+    read_only: bool,
+) -> str needs {
+    http.Client,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { MiniError } {
+    let tot = Usage {}
+    let res: Result<str, MiniError> = try {
+        Result.Ok(run_subagent_core(mut app, mut mcp, prompt, read_only, mut tot)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    app.stats.input += tot.input
+    app.stats.output += tot.output
+    app.stats.cached += tot.cached
+    match res {
+        .Ok(s) => s,
+        .Err(e) => fail e,
+    }
+}
+
+// tool_agent runs an isolated single-turn subagent with fresh history and returns
+// its final answer.
+pub fn tool_agent(
+    mut app: AppState,
+    mut mcp: McpManager,
+    args: std.json.Value,
+) -> str needs {
+    http.Client,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { MiniError } {
+    let prompt = j_get_str(args, "prompt").trim()
+    if prompt.is_empty() {
+        fail err_msg("prompt is required")
+    }
+    let read_only = j_get_bool(args, "read_only")
+    run_subagent(mut app, mut mcp, prompt, read_only)?
+}
+
+// ============================================================================
+// Tool dispatcher
+// ============================================================================
+
+// run_call runs one tool call and returns its clipped result.
+pub fn run_call(
+    mut app: AppState,
+    mut mcp: McpManager,
+    c: Call,
+    allow_subagent: bool,
+) -> str needs {
+    http.Client,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let merged = agent_merge_mcp_tools(app.mcp_tools, mcp)
+    let tool_opt = find_tool_def(c.name, merged)
+    let tool = match tool_opt {
+        .Some(t) => t,
+        .None => return "error: unknown tool ${c.name}",
+    }
+    let args_opt: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(c.args)?)
+    } catch {
+        _ => Option.None
+    }
+    let .Some(args) = args_opt else {
+        return "error: arguments are not valid JSON: invalid JSON"
+    }
+    if !(args.is_object() || args.is_null()) {
+        return "error: arguments are not valid JSON: not an object"
+    }
+    if tool.raw_schema is .None {
+        let msg = check_args(tool, args)
+        if !msg.is_empty() {
+            return "error: ${msg}"
+        }
+    }
+    let outcome: Result<str, MiniError> = if c.name == "bash" {
+        try { Result.Ok(tool_bash(args)?) } catch { e => Result.Err(e) }
+    } else if c.name == "read" {
+        try { Result.Ok(tool_read(args)?) } catch { e => Result.Err(e) }
+    } else if c.name == "write" {
+        try { Result.Ok(tool_write_undo(args, mut app.undo)?) } catch { e => Result.Err(e) }
+    } else if c.name == "edit" {
+        try { Result.Ok(tool_edit_undo(args, mut app.undo)?) } catch { e => Result.Err(e) }
+    } else if c.name == "grep" {
+        try { Result.Ok(tool_grep(args)?) } catch { e => Result.Err(e) }
+    } else if c.name == "glob" {
+        try { Result.Ok(tool_glob(args)?) } catch { e => Result.Err(e) }
+    } else if c.name == "search" {
+        Result.Ok(tool_search(args))
+    } else if c.name == "fetch" {
+        Result.Ok(tool_fetch(args))
+    } else if c.name == "code" {
+        try { Result.Ok(tool_code(args)?) } catch { e => Result.Err(e) }
+    } else if c.name == "agent" {
+        if !allow_subagent {
+            Result.Err(err_msg("nested subagents are not allowed"))
+        } else {
+            try { Result.Ok(tool_agent(mut app, mut mcp, args)?) } catch { e => Result.Err(e) }
+        }
+    } else {
+        try { Result.Ok(mcp_call_tool(mut mcp, c.name, args)?) } catch { e => Result.Err(e) }
+    }
+    let res = match outcome {
+        .Ok(s) => s,
+        .Err(e) => return "error: ${e.text()}",
+    }
+    if res.is_empty() {
+        return "(no output)"
+    }
+    save_cut(res, 30000u64)
+}
+
+// ============================================================================
+// Main agent turn loop
+// ============================================================================
+
+priv struct AgentRenderState {
+    pub ui: UiState,
+    pub stream: UiMdStream,
+    pub text: str,
+    pub reason: str,
+}
+
+priv fn agent_render_text(render: std.sync.Mutex<AgentRenderState>, s: str) needs { std.sys.Stdio } {
+    std.sync.Mutex.with(render, |mut r: AgentRenderState| {
+        r.text.push(s.clone())
+        ui_text_md(mut r.ui, mut r.stream, s)
+    })
+}
+
+priv fn agent_render_reason(render: std.sync.Mutex<AgentRenderState>, s: str) needs { std.sys.Stdio } {
+    std.sync.Mutex.with(render, |mut r: AgentRenderState| {
+        r.reason.push(s.clone())
+        ui_reason_md(mut r.ui, mut r.stream, s)
+    })
+}
+
+priv struct AgentStreamOutcome {
+    pub result: Result<StreamResult, MiniError>,
+    pub ui: UiState,
+    pub partial_text: str,
+    pub partial_reason: str,
+}
+
+priv fn agent_stream_step(
+    app: AppState,
+    tool_metas: Vec<McpToolMeta>,
+    history: Vec<std.json.Value>,
+    sys: str,
+) -> AgentStreamOutcome needs {
+    http.Client,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+} {
+    let render = std.sync.Mutex.new(AgentRenderState {
+        ui: app.ui.clone(),
+        stream: ui_md_stream_new(
+            ui_width(app.ui),
+            is_stdout_tty(app.ui),
+            is_stderr_tty(app.ui),
+        ),
+        text: "",
+        reason: "",
+    })
+    let outcome: Result<StreamResult, MiniError> = loop (refreshed: bool = false) {
+        let auth_res: Result<(Config, str), MiniError> = try {
+            Result.Ok(agent_auth_cfg(app.cfg.clone(), refreshed)?)
+        } catch {
+            e => Result.Err(e)
+        }
+        let (cfg, account_id) = match auth_res {
+            .Ok(pair) => pair,
+            .Err(e) => break Result.Err(e),
+        }
+        let tool_defs = offered_tools(app.code_mode, tool_metas.clone())
+        let stream_res: Result<StreamResult, MiniError> = try {
+            Result.Ok(stream_chat_with_tools(
+                cfg.clone(),
+                account_id,
+                sys.clone(),
+                history,
+                tool_defs,
+                |s: str| { agent_render_text(render, s) },
+                |s: str| { agent_render_reason(render, s) },
+            )?)
+        } catch {
+            e => Result.Err(e)
+        }
+        match stream_res {
+            .Ok(r) => break Result.Ok(r),
+            .Err(e) => {
+                if !refreshed && e.text().contains("HTTP 401") && oauth_can_refresh(cfg.provider) {
+                    continue(true)
+                }
+                break Result.Err(e)
+            }
+        }
+    }
+    let render_state = std.sync.Mutex.into_inner(move render)
+    let AgentRenderState { ui, stream, text, reason } = move render_state
+    let final = if outcome is .Ok(r) { r.calls.is_empty() } else { true }
+    ui_step_end_md(mut ui, mut stream, final)
+    AgentStreamOutcome {
+        result: outcome,
+        ui,
+        partial_text: text,
+        partial_reason: reason,
+    }
+}
+
+priv fn agent_cancelled(cb: || -> bool) -> bool {
+    cb()
+}
+
+priv fn agent_maybe_compact(
+    mut app: AppState,
+    mut history: Vec<std.json.Value>,
+    mut tot: Usage,
+) -> () needs {
+    http.Client,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+} fails { MiniError } {
+    let lim = context_limit()
+    if tot.last_input > lim && !history.is_empty() {
+        compact_with(mut app, mut history, "")?
+        tot.last_input = 0
+    }
+}
+
+priv fn agent_run_body(
+    mut app: AppState,
+    mut mcp: McpManager,
+    mut history: Vec<std.json.Value>,
+    cancelled: || -> bool,
+    mut tot: Usage,
+    mut steps: u64,
+) -> () needs {
+    http.Client,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+} fails { MiniError } {
+    let limit = step_limit()
+    if app.stats.last_input > context_limit() && !history.is_empty() {
+        compact_with(mut app, mut history, "")?
+    }
+    let tool_metas = agent_merge_mcp_tools(app.mcp_tools, mcp)
+    let sys = system_prompt(mut app)
+    for _step in 0..limit {
+        if agent_cancelled(cancelled) {
+            fail MiniError.Cancelled
+        }
+        let streamed = agent_stream_step(app, tool_metas.clone(), history, sys.clone())
+        let AgentStreamOutcome { result, ui, partial_text, partial_reason } = move streamed
+        app.ui = ui
+        steps += 1
+        if agent_cancelled(cancelled) {
+            history.push(assistant_message(
+                interrupted(partial_text),
+                partial_reason,
+                "reasoning_content",
+                [],
+            ))
+            fail MiniError.Cancelled
+        }
+        let step_result = match result {
+            .Ok(r) => r,
+            .Err(e) => {
+                if agent_cancelled(cancelled) {
+                    history.push(assistant_message(
+                        interrupted(partial_text),
+                        partial_reason,
+                        "reasoning_content",
+                        [],
+                    ))
+                    fail MiniError.Cancelled
+                }
+                fail e
+            }
+        }
+        let StreamResult { text, reason, reason_field, calls, usage } = move step_result
+        tot.add(usage)
+        history.push(assistant_message(text, reason, reason_field, calls))
+        if calls.is_empty() {
+            agent_maybe_compact(mut app, mut history, mut tot)?
+            return
+        }
+        let results: Vec<str> = []
+        for _i in 0..calls.len() {
+            results.push("".clone())
+        }
+        if read_only_batch(calls, tool_metas.clone()) {
+            for i in 0..calls.len() {
+                if agent_cancelled(cancelled) {
+                    results[i] = "[interrupted by the user]".clone()
+                } else {
+                    let r = run_call(mut app, mut mcp, calls[i], true)
+                    if agent_cancelled(cancelled) {
+                        if r.ends_with("[interrupted by the user]") {
+                            results[i] = save_cut(r, 30000u64)
+                        } else {
+                            results[i] = save_cut(interrupted(r), 30000u64)
+                        }
+                    } else {
+                        results[i] = r
+                    }
+                }
+            }
+            for i in 0..calls.len() {
+                ui_call(mut app.ui, calls[i])
+                ui_result(mut app.ui, calls[i], results[i])
+            }
+        } else {
+            for i in 0..calls.len() {
+                ui_call(mut app.ui, calls[i])
+                if agent_cancelled(cancelled) {
+                    results[i] = "[interrupted by the user]".clone()
+                } else {
+                    let r = run_call(mut app, mut mcp, calls[i], true)
+                    if agent_cancelled(cancelled) {
+                        if r.ends_with("[interrupted by the user]") {
+                            results[i] = save_cut(r, 30000u64)
+                        } else {
+                            results[i] = save_cut(interrupted(r), 30000u64)
+                        }
+                    } else {
+                        results[i] = r
+                    }
+                }
+                ui_result(mut app.ui, calls[i], results[i])
+            }
+        }
+        let msgs = tool_messages(calls, results)
+        for m in move msgs {
+            history.push(m)
+        }
+        if agent_cancelled(cancelled) {
+            fail MiniError.Cancelled
+        }
+        agent_maybe_compact(mut app, mut history, mut tot)?
+    }
+    fail err_msg("step limit (${limit}) reached")
+}
+
+priv fn agent_run_impl(
+    mut app: AppState,
+    mut mcp: McpManager,
+    mut history: Vec<std.json.Value>,
+    cancelled: || -> bool,
+) -> () needs {
+    http.Client,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+} fails { MiniError } {
+    undo_begin_turn(mut app.undo)
+    let started = std.sys.Clock.now()
+    let tot = Usage {}
+    let steps = 0u64
+    let outcome: Result<(), MiniError> = try {
+        agent_run_body(mut app, mut mcp, mut history, cancelled, mut tot, mut steps)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e)
+    }
+    undo_commit_turn(mut app.undo)
+    let now = std.sys.Clock.now()
+    let elapsed_ms = if now > started { (now - started) / 1_000_000u64 } else { 0u64 }
+    let lim = context_limit()
+    app.stats.add(tot)
+    ui_usage(mut app.ui, tot, steps, elapsed_ms, lim)
+    match outcome {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+// run_agent runs the core agent turn loop over history.
+pub fn run_agent(
+    mut app: AppState,
+    mut mcp: McpManager,
+    mut history: Vec<std.json.Value>,
+) -> () needs {
+    http.Client,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+} fails { MiniError } {
+    agent_run_impl(mut app, mut mcp, mut history, || -> bool { false })?
+}
+
+// run_agent_with_cancel runs the agent loop and stops when cancel is cancelled.
+pub fn run_agent_with_cancel(
+    mut app: AppState,
+    mut mcp: McpManager,
+    mut history: Vec<std.json.Value>,
+    cancel: Option<std.tasks.CancelToken>,
+) -> () needs {
+    http.Client,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails { MiniError } {
+    agent_run_impl(mut app, mut mcp, mut history, || -> bool {
+        if cancel is .Some(tok) {
+            tok.clone().is_cancelled()
+        } else {
+            false
+        }
+    })?
+}

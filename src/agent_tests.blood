@@ -1,0 +1,1169 @@
+namespace mini
+
+// ============================================================================
+// Test helpers
+// ============================================================================
+
+priv fn agent_t_repeat(s: str, n: u64) -> str {
+    let out = ""
+    for _i in 0..n {
+        out.push(s)
+    }
+    out
+}
+
+priv fn agent_t_env(home: str) -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from([("HOME", home.clone())])?
+}
+
+priv fn agent_t_write(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(path_dir(path))?
+    std.sys.Fs.write(path, std.bytes.of_str(content))?
+}
+
+priv fn agent_t_obj_get(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(sub) {
+        sub.to_owned()
+    } else {
+        j_null()
+    }
+}
+
+priv fn agent_t_arr_get(v: std.json.Value, i: u64) -> std.json.Value {
+    if v.at_view(i) is .Some(sub) {
+        sub.to_owned()
+    } else {
+        j_null()
+    }
+}
+
+priv fn agent_t_req_body(req: http.ClientRequest) -> str {
+    match req.body {
+        http.ClientBody.Text { data } => data.clone(),
+        http.ClientBody.Json { data } => data.clone(),
+        http.ClientBody.Bytes { data } => std.text.from_utf8_lossy(data.view_of()),
+        http.ClientBody.Empty => "",
+    }
+}
+
+priv fn agent_t_text_reply(text: str, prompt_tokens: i64, completion_tokens: i64) -> http.StubReply {
+    let response = j_obj([
+        ("choices", j_list([j_obj([("delta", j_obj([("content", j_str(text))]))])])),
+        ("usage", j_obj([
+            ("prompt_tokens", j_int(prompt_tokens)),
+            ("completion_tokens", j_int(completion_tokens)),
+        ])),
+    ])
+    let body = "data: ${j_encode(response)}\n\ndata: [DONE]\n\n"
+    http.StubReply.Ok {
+        status: 200u16,
+        headers: http.ClientHeaders.new(),
+        body: std.bytes.of_str(body),
+    }
+}
+
+priv fn agent_t_tool_reply(
+    call_id: str,
+    name: str,
+    args_json: str,
+    prompt_tokens: i64,
+    completion_tokens: i64,
+) -> http.StubReply {
+    let fn_obj = j_obj([
+        ("name", j_str(name)),
+        ("arguments", j_str(args_json)),
+    ])
+    let tc = j_obj([
+        ("index", j_int(0i64)),
+        ("id", j_str(call_id)),
+        ("type", j_str("function")),
+        ("function", fn_obj),
+    ])
+    let response = j_obj([
+        ("choices", j_list([j_obj([("delta", j_obj([("tool_calls", j_list([tc]))]))])])),
+        ("usage", j_obj([
+            ("prompt_tokens", j_int(prompt_tokens)),
+            ("completion_tokens", j_int(completion_tokens)),
+        ])),
+    ])
+    let body = "data: ${j_encode(response)}\n\ndata: [DONE]\n\n"
+    http.StubReply.Ok {
+        status: 200u16,
+        headers: http.ClientHeaders.new(),
+        body: std.bytes.of_str(body),
+    }
+}
+
+priv fn agent_t_http_reply(status: u16, body: str) -> http.StubReply {
+    http.StubReply.Ok {
+        status,
+        headers: http.ClientHeaders.new(),
+        body: std.bytes.of_str(body),
+    }
+}
+
+// ============================================================================
+// Scripted mock HTTP client for sequential replies
+// ============================================================================
+
+priv struct AgentTSeqState {
+    replies: Vec<http.StubReply>,
+    cursor: u64,
+}
+
+priv fn agent_t_clone_reply(r: http.StubReply) -> http.StubReply {
+    match r {
+        http.StubReply.Ok { status, headers, body } => http.StubReply.Ok {
+            status,
+            headers: headers.clone(),
+            body: body.clone(),
+        },
+        http.StubReply.Err { kind } => http.StubReply.Err { kind: kind.clone() },
+        http.StubReply.BodyErr { status, headers, prefix, kind } => http.StubReply.BodyErr {
+            status,
+            headers: headers.clone(),
+            prefix: prefix.clone(),
+            kind: kind.clone(),
+        },
+    }
+}
+
+priv shareable service AgentTSeqCtl {
+    fn push(reply: http.StubReply);
+    fn next() -> Option<http.StubReply>;
+    fn remaining() -> u64;
+}
+
+priv layer AgentTSeqCtlMem: AgentTSeqCtl {
+    let state: std.sync.Shared<std.sync.Mutex<AgentTSeqState>> =
+        std.sync.Shared.new_mutex<AgentTSeqState>(AgentTSeqState { replies: [], cursor: 0u64 })
+
+    fn push(reply: http.StubReply) {
+        std.sync.Shared.with_mutex<AgentTSeqState, ()>(state, |mut st: AgentTSeqState| {
+            st.replies.push(agent_t_clone_reply(reply))
+        })
+    }
+
+    fn next() -> Option<http.StubReply> {
+        let out: Option<http.StubReply> = Option.None
+        std.sync.Shared.with_mutex<AgentTSeqState, ()>(state, |mut st: AgentTSeqState| {
+            if st.cursor < st.replies.len() {
+                let idx = st.cursor
+                st.cursor += 1u64
+                out = Option.Some(agent_t_clone_reply(st.replies[idx]))
+            }
+        })
+        out
+    }
+
+    fn remaining() -> u64 {
+        std.sync.Shared.with_mutex<AgentTSeqState, u64>(state, |mut st: AgentTSeqState| -> u64 {
+            st.replies.len() - st.cursor
+        })
+    }
+}
+
+priv layer AgentTSeqClient: http.Client needs { http.Client, http.ClientStubCtrl, AgentTSeqCtl } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        if AgentTSeqCtl.next() is .Some(reply) {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.set_default_reply(Option.Some(reply))
+        }
+        http.Client.open(req)?
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        http.Client.close_body(move handle)?
+    }
+
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let _ = max_in_flight
+        let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+        for req in reqs {
+            if AgentTSeqCtl.next() is .Some(reply) {
+                http.ClientStubCtrl.clear_routes()
+                http.ClientStubCtrl.set_default_reply(Option.Some(reply))
+            }
+            let res: Result<http.ClientResponse, http.ClientError> = try {
+                Result.Ok(http.Client.execute(req)?)
+            } catch {
+                err => Result.Err(err)
+            }
+            out.push(move res)
+        }
+        out
+    }
+}
+
+// ============================================================================
+// Pure unit tests (port of agent_test.go)
+// ============================================================================
+
+test "TestAssistantMessage" {
+    let msg = assistant_message("hi", "why", "reasoning_content", [])
+    assert j_get_str(msg, "role") == "assistant"
+    assert j_get_str(msg, "content") == "hi"
+    assert j_get_str(msg, "reasoning_content") == "why"
+    assert !j_has(msg, "tool_calls")
+
+    let call_list: Vec<Call> = [Call { id: "c1", name: "bash", args: "{\"command\":\"ls\"}" }]
+    let msg2 = assistant_message("", "", "reasoning", call_list)
+    assert !j_has(msg2, "reasoning")
+    assert j_has(msg2, "tool_calls")
+    let tcs = agent_t_obj_get(msg2, "tool_calls")
+    assert tcs.len() == 1u64
+    let tc0 = agent_t_arr_get(tcs, 0u64)
+    assert j_get_str(tc0, "id") == "c1"
+    let fnv = agent_t_obj_get(tc0, "function")
+    assert j_get_str(fnv, "name") == "bash"
+    assert j_get_str(fnv, "arguments") == "{\"command\":\"ls\"}"
+}
+
+test "TestPromptIntroLines" {
+    let lines = std.text.split(PROMPT_INTRO, "\n")
+    let cases: Vec<(str, str)> = [
+        (
+            "- Prefer edit over rewriting",
+            "- Commands and relative paths start in the working directory. Do not cd into it, and use relative paths for files inside it.",
+        ),
+        (
+            "- Never run destructive commands",
+            "- Instruction files (shown below, when there are any) are rules of this project. Follow every rule in them on every change, including rules about files to update alongside your change.",
+        ),
+    ]
+    for c in cases {
+        let found = 0u64
+        for i in 0..lines.len() {
+            if !lines[i].starts_with(c.0) {
+                continue
+            }
+            found += 1u64
+            let next = if i + 1u64 < lines.len() { lines[i + 1u64].clone() } else { "" }
+            assert next == c.1
+        }
+        assert found == 1u64
+    }
+}
+
+test "TestPromptIntroLoadedFromRawString" {
+    assert PROMPT_INTRO.starts_with("You are mini, a coding agent running in the user's terminal.")
+    assert PROMPT_INTRO.ends_with("say so plainly.\n")
+}
+
+test "TestInterrupted" {
+    assert interrupted("") == "[interrupted by the user]"
+    assert interrupted("half an answer\n") == "half an answer\n[interrupted by the user]"
+    assert interrupted("line\n\n") == "line\n[interrupted by the user]"
+}
+
+test "TestToolMessages" {
+    let calls: Vec<Call> = [
+        Call { id: "a" },
+        Call { id: "b" },
+        Call { id: "c" },
+    ]
+    let got = tool_messages(calls, ["one", "", "three"])
+    assert got.len() == 3u64
+    assert j_get_str(got[0], "role") == "tool" && j_get_str(got[0], "tool_call_id") == "a"
+    assert j_get_str(got[1], "tool_call_id") == "b"
+    assert j_get_str(got[2], "tool_call_id") == "c"
+    assert j_get_str(got[0], "content") == "one"
+    assert j_get_str(got[1], "content") == "[interrupted by the user]"
+    assert j_get_str(got[2], "content") == "three"
+    // Missing results get the interrupted marker.
+    let short = tool_messages(calls, ["only"])
+    assert j_get_str(short[1], "content") == "[interrupted by the user]"
+    assert j_get_str(short[2], "content") == "[interrupted by the user]"
+}
+
+test "TestUsageAdd" {
+    let u = Usage {}
+    u.add(Usage { input: 10, output: 2, cached: 3, last_input: 100 })
+    u.add(Usage { input: 5, output: 1 })
+    assert u.input == 15 && u.output == 3 && u.cached == 3 && u.last_input == 100
+    u.add(Usage { last_input: 7 })
+    assert u.last_input == 7
+}
+
+test "TestCompactedLine" {
+    assert compacted_line(1u64) == "compacted 1 message"
+    assert compacted_line(2u64) == "compacted 2 messages"
+    assert compacted_line(17u64) == "compacted 17 messages"
+}
+
+test "TestReadOnlyBatch" {
+    let meta: Vec<McpToolMeta> = []
+    assert !read_only_batch([], meta)
+    let ro: Vec<Call> = [
+        Call { name: "read" },
+        Call { name: "grep" },
+        Call { name: "glob" },
+        Call { name: "search" },
+        Call { name: "fetch" },
+    ]
+    assert read_only_batch(ro, meta)
+    let mixed: Vec<Call> = [Call { name: "read" }, Call { name: "bash" }]
+    assert !read_only_batch(mixed, meta)
+    let unknown: Vec<Call> = [Call { name: "nope" }]
+    assert !read_only_batch(unknown, meta)
+}
+
+test "TestSubagentTools" {
+    let meta: Vec<McpToolMeta> = []
+    let ro = subagent_tools(true, meta)
+    assert ro.len() == 5u64
+    let saw_read = false
+    for t in ro {
+        assert t.name != "bash" && t.name != "write" && t.name != "edit" && t.name != "agent"
+        if t.name == "read" {
+            saw_read = true
+        }
+    }
+    assert saw_read
+    let all = subagent_tools(false, meta)
+    assert all.len() == 8u64
+    for t in all {
+        assert t.name != "agent"
+    }
+    let saw_bash = false
+    for t in all {
+        if t.name == "bash" {
+            saw_bash = true
+        }
+    }
+    assert saw_bash
+}
+
+test "TestCodemodeSection" {
+    let sec = codemode_section("bash")
+    assert sec.starts_with("Codemode: you have one tool, `code`, which runs a bash script.")
+    assert sec.contains("  mini read <path> [offset] [limit] — Read lines of a file\n")
+    assert sec.contains("   (content can come from stdin: cat <<'EOF' | mini write <path>)")
+    assert !sec.contains("mini bash ")
+    assert !sec.contains("mini code ")
+    assert !sec.contains("mini agent ")
+    assert sec.ends_with("plus every normal Unix command.\n")
+    let ps = codemode_section("powershell")
+    assert ps.contains("PowerShell script")
+}
+
+test "TestSummaryPromptText" {
+    assert SUMMARY_PROMPT.starts_with("Summarize this conversation so that the work can continue from the summary alone.")
+    assert SUMMARY_PROMPT.contains("what is still to do")
+}
+
+test "TestStepLimitAndContextLimit" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/agent")
+        std.sys.Env.Test.set("MINI_STEPS", "")
+        std.sys.Env.Test.set("MINI_CONTEXT", "")
+        assert step_limit() == 200u64
+        assert context_limit() == 200000i64
+        std.sys.Env.Test.set("MINI_STEPS", "7")
+        std.sys.Env.Test.set("MINI_CONTEXT", "1000")
+        assert step_limit() == 7u64
+        assert context_limit() == 1000i64
+        std.sys.Env.Test.set("MINI_STEPS", "nope")
+        std.sys.Env.Test.set("MINI_CONTEXT", "nope")
+        assert step_limit() == 200u64
+        assert context_limit() == 200000i64
+        std.sys.Env.Test.set("MINI_STEPS", "0")
+        std.sys.Env.Test.set("MINI_CONTEXT", "0")
+        assert step_limit() == 200u64
+        assert context_limit() == 200000i64
+        std.sys.Env.Test.set("MINI_STEPS", "3")
+        std.sys.Env.Test.set("MINI_CONTEXT", "-5")
+        assert step_limit() == 3u64
+        assert context_limit() == 200000i64
+    }
+}
+
+// ============================================================================
+// System prompt tests
+// ============================================================================
+
+test "TestInstructionPaths" {
+    let env = agent_t_env("/home/u")?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env) } {
+        agent_t_write("/home/u/.config/mini/AGENTS.md", "user")?
+        std.sys.Fs.make_dir_all("/root/.git")?
+        std.sys.Fs.make_dir_all("/root/a/b")?
+        agent_t_write("/root/AGENTS.md", "root")?
+        agent_t_write("/root/a/CLAUDE.md", "mid claude")?
+        agent_t_write("/root/a/AGENTS.md", "mid agents")?
+        agent_t_write("/root/a/b/AGENTS.md", "cwd agents")?
+        agent_t_write("/root/a/b/CLAUDE.md", "cwd claude")?
+        let want = [
+            "/home/u/.config/mini/AGENTS.md",
+            "/root/AGENTS.md",
+            "/root/a/AGENTS.md",
+            "/root/a/b/AGENTS.md",
+        ]
+        let got = instruction_paths("/root/a/b", true)
+        assert got.len() == 4u64
+        for i in 0..4u64 {
+            assert got[i] == want[i]
+        }
+        // Untrusted only sees the user's own AGENTS.md.
+        let untrusted = instruction_paths("/root/a/b", false)
+        assert untrusted.len() == 1u64
+        assert untrusted[0] == "/home/u/.config/mini/AGENTS.md"
+    }
+}
+
+test "TestInstructionPathsNoGit" {
+    let env = agent_t_env("/home/empty")?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env) } {
+        agent_t_write("/work/CLAUDE.md", "here")?
+        let got = instruction_paths("/work", true)
+        assert got.len() == 1u64 && got[0] == "/work/CLAUDE.md"
+        assert instruction_file("/work") is .Some("/work/CLAUDE.md")
+        assert instruction_file("/missing") is .None
+    }
+}
+
+test "TestSystemPromptInstructions" {
+    let env = agent_t_env("/home/empty")?
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env),
+        std.sys.Process.Test,
+        std.sys.Clock.Test,
+    } {
+        agent_t_write("/work/AGENTS.md", agent_t_repeat("x", 25000u64))?
+        let got = build_system_prompt("/work", false, [], true)
+        assert got.starts_with(PROMPT_INTRO)
+        assert got.contains("Working directory: /work\n")
+        assert got.contains("OS: ")
+        assert got.contains("Shell: bash\n")
+        assert got.contains("Date: ")
+        assert got.contains("Instructions from /work/AGENTS.md:\n")
+        assert !got.contains(agent_t_repeat("x", 20001u64))
+        assert got.contains("…[5000 bytes clipped]…")
+        // Untrusted prompt omits project instructions.
+        let untrusted = build_system_prompt("/work", false, [], false)
+        assert !untrusted.contains("Instructions from /work/AGENTS.md:")
+    }
+}
+
+test "TestSystemPromptCachedAndReset" {
+    let env = agent_t_env("/home/empty")?
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env),
+        std.sys.Process.Test,
+        std.sys.Clock.Test,
+    } {
+        agent_t_write("/home/empty/.config/mini/AGENTS.md", "global rule")?
+        let app = AppState {}
+        reset_system_prompt(mut app)
+        let first = system_prompt(mut app)
+        assert first.contains("Working directory: ")
+        assert first.contains("Instructions from /home/empty/.config/mini/AGENTS.md:\nglobal rule\n")
+        assert !first.contains("Codemode:")
+        assert app.system_prompt_cache is .Some(_)
+        app.code_mode = true
+        let cached = system_prompt(mut app)
+        assert cached == first
+        reset_system_prompt(mut app)
+        assert app.system_prompt_cache is .None
+        let rebuilt = system_prompt(mut app)
+        assert rebuilt != first
+        assert rebuilt.contains("Codemode:")
+    }
+}
+
+test "TestGitBranchNoRepo" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("mini-agent-git")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        assert git_branch(td.path()) == ""
+    }
+}
+
+// ============================================================================
+// save_cut
+// ============================================================================
+
+test "TestSaveCut" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Env.Test.set("TMPDIR", "/tmp/save-cut")
+        std.sys.Env.Test.set("HOME", "/home/agent")
+        std.sys.Fs.make_dir_all("/tmp/save-cut")?
+        assert save_cut("short", 10u64) == "short"
+        let long = agent_t_repeat("0123456789", 10u64)
+        let got = save_cut(long, 20u64)
+        assert got.starts_with("0123456789")
+        assert got.ends_with("0123456789")
+        let marker = "…[80 bytes cut; full output in "
+        let i = got.find(marker)?
+        assert i > 0u64
+        let rest = got[i + marker.len()..got.len()]
+        let j = rest.find("]…")?
+        let path = rest[0..j].clone()
+        assert path_dir(path.clone()) == "/tmp/save-cut"
+        assert path_base(path.clone()).starts_with("mini-")
+        assert path_base(path.clone()).ends_with(".txt")
+        assert std.sys.Fs.read_text(path)? == long
+        let clipped = save_cut(long, 20u64)
+        assert clipped.contains("…[80 bytes cut; full output in ")
+    }
+}
+
+// ============================================================================
+// Tool call tests
+// ============================================================================
+
+test "TestRunCall" {
+    let stub_cfg = http.ClientStubConfig.empty()
+    provide { std.sys.Host, http.Client.Stub(move stub_cfg) } {
+        let app = AppState {}
+        let mgr = McpManager {}
+        assert run_call(mut app, mut mgr, Call { name: "nope", args: "{}" }, true) == "error: unknown tool nope"
+        assert run_call(mut app, mut mgr, Call { name: "bash", args: "not json" }, true).starts_with("error: arguments are not valid JSON: ")
+        assert run_call(mut app, mut mgr, Call { name: "bash", args: "[]" }, true).starts_with("error: arguments are not valid JSON: ")
+        assert run_call(mut app, mut mgr, Call { name: "bash", args: "{\"cmd\":\"echo hi\"}" }, true).starts_with("error: unknown parameter \"cmd\"")
+        assert run_call(mut app, mut mgr, Call { name: "bash", args: "{\"command\":\"echo hi\"}" }, true) == "hi\n"
+        assert run_call(mut app, mut mgr, Call { name: "bash", args: "{\"command\":\"true\"}" }, true) == "(no output)"
+        assert run_call(mut app, mut mgr, Call { name: "bash", args: "{\"command\":\"true\",\"timeout\":\"1\"}" }, true) == "(no output)"
+        assert run_call(mut app, mut mgr, Call { name: "agent", args: "{\"prompt\":\"recurse\"}" }, false) == "error: nested subagents are not allowed"
+        assert run_call(mut app, mut mgr, Call { name: "agent", args: "{\"prompt\":\"   \"}" }, true) == "error: prompt is required"
+        mcp_close_all(move mgr)
+    }
+}
+
+test "TestRunCallSavesCutOutput" {
+    let stub_cfg = http.ClientStubConfig.empty()
+    provide { std.sys.Host, http.Client.Stub(move stub_cfg) } {
+        let app = AppState {}
+        let script = "seq 1 20000 | sed 's/^/line-/'"
+        let args = j_obj([("command", j_str(script))])
+        let full = tool_bash(args.clone(), 0i64)?
+        assert full.len() > 30000u64
+        let mgr = McpManager {}
+        let got = run_call(mut app, mut mgr, Call { name: "bash", args: j_encode(args) }, true)
+        mcp_close_all(move mgr)
+        let marker = "bytes cut; full output in "
+        let i = got.find(marker)?
+        let rest = got[i + marker.len()..got.len()]
+        let j = rest.find("]…")?
+        let path = rest[0..j].clone()
+        let data = std.sys.Fs.read_text(path.clone())?
+        assert data == full
+        std.sys.Fs.remove(path)?
+    }
+}
+
+// ============================================================================
+// Compaction tests
+// ============================================================================
+
+priv fn agent_t_compact_services_setup() -> () {}
+
+test "TestCompact" {
+    let stub_cfg = http.ClientStubConfig.empty()
+    let env = agent_t_env("/home/agent")?
+    provide {
+        http.Client.Stub(move stub_cfg),
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+    } {
+        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"did X; next Y\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n"
+        http.ClientStubCtrl.on_post("/chat/completions", 200u16, body)
+        let app = AppState {
+            cfg: Config { base_url: "http://local.test", model: "m", effort: "low", key: "k" },
+            stats: Usage { last_input: 123 },
+        }
+        let history: Vec<std.json.Value> = [
+            j_obj([("role", j_str("user")), ("content", j_str("do the thing"))]),
+            j_obj([("role", j_str("assistant")), ("content", j_str("done"))]),
+        ]
+        compact(mut app, mut history)?
+        assert history.len() == 1u64
+        assert j_get_str(history[0], "role") == "user"
+        assert j_get_str(history[0], "content") == "Summary of the conversation so far:\ndid X; next Y"
+        assert app.stats.last_input == 0i64
+        assert app.stats.input == 40i64 && app.stats.output == 5i64
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("compacted 2 messages")
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        let body_text = agent_t_req_body(reqs[0])
+        let root = j_parse(body_text)?
+        let msgs = agent_t_obj_get(root, "messages")
+        assert msgs.len() == 4u64
+        let first = agent_t_arr_get(msgs, 0u64)
+        assert j_get_str(first, "role") == "system"
+        assert !j_get_str(first, "content").is_empty()
+        assert j_get_str(agent_t_arr_get(msgs, 1u64), "content") == "do the thing"
+        assert j_get_str(agent_t_arr_get(msgs, 2u64), "content") == "done"
+        assert j_get_str(agent_t_arr_get(msgs, 3u64), "content") == SUMMARY_PROMPT
+        assert j_has(root, "tools")
+        assert j_get_str(root, "tool_choice") == "none"
+        assert j_get_str(root, "reasoning_effort") == "low"
+    }
+}
+
+test "TestCompactFailure" {
+    let stub_cfg = http.ClientStubConfig.empty()
+    let env = agent_t_env("/home/agent")?
+    provide {
+        http.Client.Stub(move stub_cfg),
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+    } {
+        http.ClientStubCtrl.on_post("/chat/completions", 400u16, "boom")
+        let app = AppState {
+            cfg: Config { base_url: "http://local.test", model: "m", effort: "none", key: "k" },
+        }
+        let history: Vec<std.json.Value> = [
+            j_obj([("role", j_str("user")), ("content", j_str("hi"))]),
+        ]
+        let failed = false
+        try {
+            compact(mut app, mut history)?
+        } catch {
+            _ => failed = true
+        }
+        assert failed
+        assert history.len() == 1u64 && j_get_str(history[0], "content") == "hi"
+    }
+}
+
+test "TestCompactEmpty" {
+    let stub_cfg = http.ClientStubConfig.empty()
+    let env = agent_t_env("/home/agent")?
+    provide {
+        http.Client.Stub(move stub_cfg),
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+    } {
+        let app = AppState {}
+        let history: Vec<std.json.Value> = []
+        compact(mut app, mut history)?
+        assert history.is_empty()
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "TestCompactWithInstructions" {
+    let stub_cfg = http.ClientStubConfig.empty()
+    let env = agent_t_env("/home/agent")?
+    provide {
+        http.Client.Stub(move stub_cfg),
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+    } {
+        http.ClientStubCtrl.on_post(
+            "/chat/completions",
+            200u16,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"summary\"}}]}\ndata: [DONE]\n\n",
+        )
+        let app = AppState {
+            cfg: Config { base_url: "http://local.test", model: "m", effort: "off", key: "k" },
+        }
+        let history: Vec<std.json.Value> = [
+            j_obj([("role", j_str("user")), ("content", j_str("hi"))]),
+        ]
+        compact_with(mut app, mut history, "keep paths")?
+        assert history.len() == 1u64
+        let reqs = http.ClientStubCtrl.requests()
+        let root = j_parse(agent_t_req_body(reqs[0]))?
+        let msgs = agent_t_obj_get(root, "messages")
+        let last = agent_t_arr_get(msgs, msgs.len() - 1u64)
+        let content = j_get_str(last, "content")
+        assert content.starts_with(SUMMARY_PROMPT)
+        assert content.contains("Additional instructions from the user about what to keep:\nkeep paths")
+    }
+}
+
+test "TestCompactEmptySummaryFails" {
+    let stub_cfg = http.ClientStubConfig.empty()
+    let env = agent_t_env("/home/agent")?
+    provide {
+        http.Client.Stub(move stub_cfg),
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+    } {
+        http.ClientStubCtrl.on_post(
+            "/chat/completions",
+            200u16,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"   \"}}]}\ndata: [DONE]\n\n",
+        )
+        let app = AppState {
+            cfg: Config { base_url: "http://local.test", model: "m", effort: "off", key: "k" },
+        }
+        let history: Vec<std.json.Value> = [
+            j_obj([("role", j_str("user")), ("content", j_str("hi"))]),
+        ]
+        let failed = false
+        try {
+            compact(mut app, mut history)?
+        } catch {
+            _ => failed = true
+        }
+        assert failed
+        assert history.len() == 1u64 && j_get_str(history[0], "content") == "hi"
+    }
+}
+
+// ============================================================================
+// run_agent tests
+// ============================================================================
+
+test "TestRunAgentCancelled" {
+    let stub_cfg = http.ClientStubConfig.empty()
+    let env = agent_t_env("/home/agent")?
+    provide {
+        http.Client.Stub(move stub_cfg),
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let app = AppState {
+            cfg: Config { base_url: "http://local.test", model: "m", effort: "off", key: "k" },
+        }
+        let mgr = McpManager {}
+        let history: Vec<std.json.Value> = [
+            j_obj([("role", j_str("user")), ("content", j_str("hello"))]),
+        ]
+        let cs = std.tasks.CancelSource.new()
+        let tok = cs.token()
+        cs.cancel()
+        let cancelled = false
+        try {
+            run_agent_with_cancel(mut app, mut mgr, mut history, Option.Some(tok))?
+        } catch {
+            e => {
+                match e {
+                    MiniError.Cancelled => cancelled = true,
+                    _ => (),
+                }
+            }
+        }
+        cs.close()
+        mcp_close_all(move mgr)
+        assert cancelled
+        assert http.ClientStubCtrl.request_count() == 0u64
+        assert history.len() == 1u64
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("0 steps")
+    }
+}
+
+
+
+// ============================================================================
+// Streaming agent loop tests
+// ============================================================================
+
+test "TestRunAgentStreamingToolCalls" {
+    let env = agent_t_env("/home/agent")?
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        AgentTSeqCtlMem,
+        AgentTSeqClient,
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+    } {
+        agent_t_write("/work/file.txt", "hello\n")?
+        let read_args = j_encode(j_obj([("path", j_str("/work/file.txt"))]))
+        AgentTSeqCtl.push(agent_t_tool_reply("c1", "read", read_args, 10i64, 2i64))
+        AgentTSeqCtl.push(agent_t_text_reply("the answer is 33", 20i64, 4i64))
+
+        let app = AppState {
+            cfg: Config { base_url: "http://local.test", model: "m", effort: "off", key: "k" },
+        }
+        let mgr = McpManager {}
+        let history: Vec<std.json.Value> = [
+            j_obj([("role", j_str("user")), ("content", j_str("read it"))]),
+        ]
+        let run_err: Option<MiniError> = try {
+            run_agent(mut app, mut mgr, mut history)?
+            Option.None
+        } catch {
+            e => Option.Some(e)
+        }
+        mcp_close_all(move mgr)
+        assert run_err is .None
+        assert history.len() == 4u64
+        assert j_get_str(history[0], "role") == "user"
+        assert j_get_str(history[1], "role") == "assistant"
+        assert j_has(history[1], "tool_calls")
+        assert j_get_str(history[2], "role") == "tool"
+        assert j_get_str(history[2], "tool_call_id") == "c1"
+        assert j_get_str(history[2], "content").contains("hello")
+        assert j_get_str(history[3], "role") == "assistant"
+        assert j_get_str(history[3], "content") == "the answer is 33"
+        assert app.stats.input == 30i64 && app.stats.output == 6i64
+        assert app.stats.last_input == 20i64
+        assert !app.undo.active && app.undo.turns.is_empty()
+        assert app.system_prompt_cache is .Some(_)
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert out == "the answer is 33\n"
+        assert err.contains("● read")
+        assert err.contains("2 steps")
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        let root1 = j_parse(agent_t_req_body(reqs[0]))?
+        assert agent_t_obj_get(root1, "messages").len() == 2u64
+        let root2 = j_parse(agent_t_req_body(reqs[1]))?
+        let msgs2 = agent_t_obj_get(root2, "messages")
+        assert msgs2.len() == 4u64
+        assert j_get_str(agent_t_arr_get(msgs2, 2u64), "role") == "assistant"
+        assert j_get_str(agent_t_arr_get(msgs2, 3u64), "role") == "tool"
+        assert j_get_str(agent_t_arr_get(msgs2, 3u64), "tool_call_id") == "c1"
+        assert j_get_str(agent_t_arr_get(msgs2, 3u64), "content").contains("hello")
+    }
+}
+
+test "TestRunAgentWriteUndo" {
+    let env = agent_t_env("/home/agent")?
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        AgentTSeqCtlMem,
+        AgentTSeqClient,
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+    } {
+        std.sys.Fs.make_dir_all("/work")?
+        let write_args = j_encode(j_obj([
+            ("path", j_str("/work/new.txt")),
+            ("content", j_str("data")),
+        ]))
+        AgentTSeqCtl.push(agent_t_tool_reply("w1", "write", write_args, 5i64, 2i64))
+        AgentTSeqCtl.push(agent_t_text_reply("written", 7i64, 1i64))
+        let app = AppState {
+            cfg: Config { base_url: "http://local.test", model: "m", effort: "off", key: "k" },
+        }
+        let mgr = McpManager {}
+        let history: Vec<std.json.Value> = [
+            j_obj([("role", j_str("user")), ("content", j_str("write it"))]),
+        ]
+        let run_err: Option<MiniError> = try {
+            run_agent(mut app, mut mgr, mut history)?
+            Option.None
+        } catch {
+            e => Option.Some(e)
+        }
+        mcp_close_all(move mgr)
+        assert run_err is .None
+        assert std.sys.Fs.read_text("/work/new.txt")? == "data"
+        assert !app.undo.active
+        assert app.undo.turns.len() == 1u64
+        let (restored, removed) = undo_pop(mut app.undo)?
+        assert restored.is_empty()
+        assert removed.len() == 1u64 && removed[0] == "/work/new.txt"
+        assert !std.sys.Fs.exists("/work/new.txt")?
+    }
+}
+
+test "TestRunAgentStepLimit" {
+    let stub_cfg = http.ClientStubConfig.empty().with_default_reply(agent_t_tool_reply(
+        "c1",
+        "read",
+        j_encode(j_obj([("path", j_str("/missing.txt"))])),
+        7i64,
+        4i64,
+    ))
+    let env = std.sys.EnvMap.from([("HOME", "/home/agent"), ("MINI_STEPS", "2")])?
+    provide {
+        http.Client.Stub(move stub_cfg),
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+    } {
+        let app = AppState {
+            cfg: Config { base_url: "http://local.test", model: "m", effort: "off", key: "k" },
+        }
+        let mgr = McpManager {}
+        let history: Vec<std.json.Value> = [
+            j_obj([("role", j_str("user")), ("content", j_str("go"))]),
+        ]
+        let err_text = ""
+        let run_err: Option<MiniError> = try {
+            run_agent(mut app, mut mgr, mut history)?
+            Option.None
+        } catch {
+            e => Option.Some(e)
+        }
+        mcp_close_all(move mgr)
+        let .Some(e) = run_err else { assert false; return }
+        err_text = e.text()
+        assert err_text == "step limit (2) reached"
+        assert http.ClientStubCtrl.request_count() == 2u64
+        assert history.len() == 5u64
+        assert app.stats.input == 14i64 && app.stats.output == 8i64
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("2 steps")
+    }
+}
+
+test "TestRunAgentAutoCompact" {
+    let stub_cfg = http.ClientStubConfig.empty().with_default_reply(agent_t_text_reply("done", 100i64, 5i64))
+    let env = std.sys.EnvMap.from([("HOME", "/home/agent"), ("MINI_CONTEXT", "50")])?
+    provide {
+        http.Client.Stub(move stub_cfg),
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+    } {
+        let app = AppState {
+            cfg: Config { base_url: "http://local.test", model: "m", effort: "off", key: "k" },
+        }
+        let mgr = McpManager {}
+        let history: Vec<std.json.Value> = [
+            j_obj([("role", j_str("user")), ("content", j_str("hi"))]),
+        ]
+        let run_err: Option<MiniError> = try {
+            run_agent(mut app, mut mgr, mut history)?
+            Option.None
+        } catch {
+            e => Option.Some(e)
+        }
+        mcp_close_all(move mgr)
+        assert run_err is .None
+        assert history.len() == 1u64
+        assert j_get_str(history[0], "content") == "Summary of the conversation so far:\ndone"
+        assert app.stats.input == 200i64 && app.stats.output == 10i64
+        assert app.stats.last_input == 0i64
+        assert http.ClientStubCtrl.request_count() == 2u64
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("compacted 2 messages")
+        let reqs = http.ClientStubCtrl.requests()
+        let root2 = j_parse(agent_t_req_body(reqs[1]))?
+        let msgs = agent_t_obj_get(root2, "messages")
+        assert msgs.len() == 4u64
+        assert j_get_str(agent_t_arr_get(msgs, 3u64), "content") == SUMMARY_PROMPT
+    }
+}
+
+test "TestRunAgent401RefreshesOnce" {
+    let env = agent_t_env("/home/agent")?
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        AgentTSeqCtlMem,
+        AgentTSeqClient,
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+    } {
+        std.sys.Fs.make_dir_all("/home/agent/.config/mini")?
+        oauth_save_token("supergrok", OAuthToken {
+            access_token: "old-tok",
+            refresh_token: "old-ref",
+            expires_at: 100000i64,
+            ..OAuthToken {}
+        })?
+        AgentTSeqCtl.push(agent_t_http_reply(401u16, "unauthorized"))
+        AgentTSeqCtl.push(agent_t_http_reply(
+            200u16,
+            "{\"access_token\":\"fresh-tok\",\"refresh_token\":\"fresh-ref\",\"expires_in\":3600}",
+        ))
+        AgentTSeqCtl.push(agent_t_text_reply("refreshed answer", 12i64, 3i64))
+
+        let app = AppState {
+            cfg: Config {
+                provider: "supergrok",
+                base_url: "http://local.test",
+                model: "m",
+                effort: "off",
+                key: "",
+            },
+        }
+        let mgr = McpManager {}
+        let history: Vec<std.json.Value> = [
+            j_obj([("role", j_str("user")), ("content", j_str("hello"))]),
+        ]
+        let run_err: Option<MiniError> = try {
+            run_agent(mut app, mut mgr, mut history)?
+            Option.None
+        } catch {
+            e => Option.Some(e)
+        }
+        mcp_close_all(move mgr)
+        assert run_err is .None
+        assert history.len() == 2u64
+        assert j_get_str(history[1], "content") == "refreshed answer"
+        assert http.ClientStubCtrl.request_count() == 3u64
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs[0].url == "http://local.test/chat/completions"
+        assert reqs[0].headers.get("Authorization") == .Some("Bearer old-tok")
+        assert reqs[1].url == "https://auth.x.ai/oauth2/token"
+        assert agent_t_req_body(reqs[1]).contains("grant_type=refresh_token")
+        assert agent_t_req_body(reqs[1]).contains("refresh_token=old-ref")
+        assert reqs[2].url == "http://local.test/chat/completions"
+        assert reqs[2].headers.get("Authorization") == .Some("Bearer fresh-tok")
+        let .Some(saved) = oauth_get_token("supergrok") else { assert false; return }
+        assert saved.access_token == "fresh-tok"
+        assert saved.refresh_token == "fresh-ref"
+    }
+}
+
+// ============================================================================
+// Subagent tests
+// ============================================================================
+
+test "TestSubagentReadOnlyAndIsolation" {
+    let env = agent_t_env("/home/agent")?
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        AgentTSeqCtlMem,
+        AgentTSeqClient,
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+    } {
+        agent_t_write("/work/secret.txt", "42\n")?
+        let read_args = j_encode(j_obj([("path", j_str("/work/secret.txt"))]))
+        AgentTSeqCtl.push(agent_t_tool_reply("r1", "read", read_args, 6i64, 2i64))
+        AgentTSeqCtl.push(agent_t_text_reply("the answer is 42", 9i64, 4i64))
+
+        let app = AppState {
+            cfg: Config { base_url: "http://local.test", model: "m", effort: "off", key: "k" },
+            stats: Usage { last_input: 77i64 },
+        }
+        let mgr = McpManager {}
+        let res: Result<str, MiniError> = try {
+            Result.Ok(run_subagent(mut app, mut mgr, "read secret.txt", true)?)
+        } catch {
+            e => Result.Err(e)
+        }
+        mcp_close_all(move mgr)
+        assert res is .Ok(_)
+        let answer = match res {
+            .Ok(s) => s,
+            .Err(_) => "",
+        }
+        assert answer == "the answer is 42"
+        // Subagent usage accumulates without overwriting parent context size.
+        assert app.stats.input == 15i64 && app.stats.output == 6i64
+        assert app.stats.last_input == 77i64
+        assert http.ClientStubCtrl.request_count() == 2u64
+        let reqs = http.ClientStubCtrl.requests()
+        let root1 = j_parse(agent_t_req_body(reqs[0]))?
+        let tools = agent_t_obj_get(root1, "tools")
+        assert tools.len() > 0u64
+        let saw_read = false
+        for i in 0..tools.len() {
+            let t = agent_t_arr_get(tools, i)
+            let fnv = agent_t_obj_get(t, "function")
+            let name = j_get_str(fnv, "name")
+            assert name != "bash" && name != "write" && name != "edit" && name != "agent"
+            if name == "read" {
+                saw_read = true
+            }
+        }
+        assert saw_read
+        // Non-read-only subagent still excludes agent but includes bash.
+        let all_tools = subagent_tools(false, [])
+        let has_bash = false
+        for t in all_tools {
+            assert t.name != "agent"
+            if t.name == "bash" {
+                has_bash = true
+            }
+        }
+        assert has_bash
+
+        // Agent tool dispatch runs the subagent and returns its final text.
+        AgentTSeqCtl.push(agent_t_tool_reply("r2", "read", read_args, 6i64, 2i64))
+        AgentTSeqCtl.push(agent_t_text_reply("via agent tool", 9i64, 4i64))
+        let args = j_obj([
+            ("prompt", j_str("read secret.txt")),
+            ("read_only", j_bool(true)),
+        ])
+        let call = Call { id: "a1", name: "agent", args: j_encode(args) }
+        let mgr2 = McpManager {}
+        let got = run_call(mut app, mut mgr2, call, true)
+        mcp_close_all(move mgr2)
+        assert got == "via agent tool"
+        assert http.ClientStubCtrl.request_count() == 4u64
+        assert app.stats.last_input == 77i64
+    }
+}
+
+test "TestSubagentStepLimit" {
+    let stub_cfg = http.ClientStubConfig.empty().with_default_reply(agent_t_tool_reply(
+        "r1",
+        "read",
+        j_encode(j_obj([("path", j_str("/missing.txt"))])),
+        3i64,
+        1i64,
+    ))
+    let env = std.sys.EnvMap.from([("HOME", "/home/agent"), ("MINI_STEPS", "1")])?
+    provide {
+        http.Client.Stub(move stub_cfg),
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Test,
+        std.sys.Process.Test,
+        std.sys.Stdio.Capture,
+    } {
+        let app = AppState {
+            cfg: Config { base_url: "http://local.test", model: "m", effort: "off", key: "k" },
+        }
+        let mgr = McpManager {}
+        let err_text = ""
+        let sub_res: Result<str, MiniError> = try {
+            Result.Ok(run_subagent(mut app, mut mgr, "loop", true)?)
+        } catch {
+            e => Result.Err(e)
+        }
+        mcp_close_all(move mgr)
+        let .Err(e) = sub_res else { assert false; return }
+        err_text = e.text()
+        assert err_text == "subagent step limit (1) reached"
+        assert http.ClientStubCtrl.request_count() == 1u64
+        assert app.stats.input == 3i64 && app.stats.last_input == 0i64
+    }
+}

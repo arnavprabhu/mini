@@ -1,0 +1,1398 @@
+namespace mini
+
+// Port of commands_test.go and commands2_test.go.
+
+// ============================================================================
+// Test helpers
+// ============================================================================
+
+priv fn cmd_t_user(content: str) -> std.json.Value {
+    j_obj([("role", j_str("user")), ("content", j_str(content))])
+}
+
+priv fn cmd_t_assistant(content: str) -> std.json.Value {
+    j_obj([("role", j_str("assistant")), ("content", j_str(content))])
+}
+
+priv fn cmd_t_write_config(content: str) -> () needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let p = cfg_path()
+    std.sys.Fs.make_dir_all(path_dir(p.clone()))?
+    std.sys.Fs.write(p, std.bytes.of_str(content))?
+}
+
+priv fn cmd_t_read_config() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(cfg_path())?
+}
+
+priv fn cmd_t_models_json(ids: Vec<str>) -> str {
+    let out = "{\"data\":["
+    for i in 0..ids.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push("{\"id\":\"${ids[i]}\",\"name\":\"${ids[i]} model\",\"capabilities\":{\"reasoning\":{\"effort\":[\"low\",\"high\"]}}}")
+    }
+    out.push("]}")
+    out
+}
+
+priv fn cmd_t_models_route(url: str, body: str) -> http.StubRoute {
+    http.StubRoute.text(
+        http.Method.Get,
+        http.StubMatch.Url { url: url.clone() },
+        200u16,
+        body,
+    )
+}
+
+priv fn cmd_t_error_route(url: str, status: u16, body: str) -> http.StubRoute {
+    http.StubRoute.text(
+        http.Method.Get,
+        http.StubMatch.Url { url: url.clone() },
+        status,
+        body,
+    )
+}
+
+priv fn cmd_t_contains(xs: Vec<str>, want: str) -> bool {
+    for x in xs {
+        if x == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cmd_t_model(id: str, levels: Vec<str>) -> ModelInfo {
+    ModelInfo { id: id.clone(), name: "", levels: levels.clone() }
+}
+
+// ============================================================================
+// Menu and completion
+// ============================================================================
+
+test "slash menu and completion" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Net.Live,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        cmd_t_write_config("[openrouter]\nkey=stored\n[opencode]\nurl=http://models\n")?
+        let app0 = AppState {
+            cfg: Config {
+                provider: "opencode",
+                base_url: "http://models",
+                model: "m1",
+                effort: "high",
+                key: "k",
+            },
+        }
+        app0.model_cache.insert("http://models", [
+            cmd_t_model("m1", ["low", "high"]),
+            ModelInfo { id: "m2" },
+        ])
+        let defs = cmd_defs()
+        let menu = cmd_menu_items()
+        assert menu.len() == defs.len()
+        let labels: Vec<str> = []
+        let all = cmd_all_names()
+        for i in 0..defs.len() {
+            assert menu[i].label == defs[i].name
+            assert !menu[i].note.is_empty()
+            labels.push(menu[i].label.clone())
+            assert cmd_t_contains(all.clone(), defs[i].name.clone())
+            for a in defs[i].aliases.clone() {
+                assert cmd_t_contains(all.clone(), a.clone())
+                for label in labels.clone() {
+                    if label != a {
+                        assert !label.starts_with(a.clone())
+                    }
+                }
+            }
+        }
+        assert !cmd_t_contains(all.clone(), "/think")
+        assert !cmd_t_contains(all, "//think")
+
+        let model_args = cmd_slash_args("/model", app0.clone())
+        for want in ["m1", "m2", "opencode/", "clinepass/", "codex/", "supergrok/", "openrouter/"] {
+            assert cmd_t_contains(model_args.clone(), want)
+        }
+        for cmd in ["/thinking", "/effort"] {
+            let args = cmd_slash_args(cmd, app0.clone())
+            let levels = model_levels(app0.cfg.clone(), app0.model_cache.clone())
+            assert std.text.join(args, ",") == std.text.join(levels, ",")
+        }
+        let login_args = cmd_slash_args("/login", app0.clone())
+        for want in ["opencode", "clinepass", "codex", "supergrok", "openrouter"] {
+            assert cmd_t_contains(login_args.clone(), want)
+        }
+        let logout_args = cmd_slash_args("/logout", app0.clone())
+        assert logout_args.len() == 1 && logout_args[0] == "openrouter"
+        assert cmd_slash_args("/help", app0.clone()).is_empty()
+        assert cmd_slash_args("/export", app0.clone()).is_empty()
+    }
+}
+
+test "slash model id completion and picker" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Net.Live,
+        http.Client.Stub(
+            http.ClientStubConfig.empty().with_route(cmd_t_models_route(
+                "http://models/models",
+                "{\"data\":[{\"id\":\"deepseek/deepseek-chat\",\"name\":\"DeepSeek Chat\",\"capabilities\":{\"reasoning\":{\"effort\":[\"low\",\"high\"]}}}]}",
+            )),
+        ),
+    } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        cmd_t_write_config("[openrouter]\nurl=http://models\nkey=k\n")?
+        let app0 = AppState {
+            cfg: Config {
+                provider: "openrouter",
+                base_url: "http://models",
+                model: "old",
+                effort: "high",
+                key: "k",
+            },
+        }
+        app0.model_cache.insert("http://models", [
+            cmd_t_model("deepseek/deepseek-chat", ["low", "high"]),
+        ])
+        let args = cmd_slash_args("/model", app0.clone())
+        assert cmd_t_contains(args.clone(), "openrouter/deepseek/deepseek-chat")
+        assert !cmd_t_contains(args, "deepseek/deepseek-chat")
+
+        let app = app0.clone()
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = []
+        std.sys.Stdio.Capture.feed_text("deepseek/deepseek-chat\r")
+        let _ = cmd_exec(mut app, mut sess, mut history, "/model")
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("model for openrouter")
+        assert app.cfg.provider == "openrouter"
+        assert app.cfg.model == "deepseek/deepseek-chat"
+        let conf = cmd_t_read_config()?
+        assert conf.contains("MINI_PROVIDER=openrouter")
+        assert conf.contains("MINI_MODEL=deepseek/deepseek-chat")
+    }
+}
+
+// ============================================================================
+// Thinking
+// ============================================================================
+
+test "thinking command levels and picker" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Net.Live,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        let app = AppState {
+            cfg: Config {
+                provider: "opencode",
+                base_url: "http://models",
+                model: "m",
+                effort: "high",
+                key: "",
+            },
+        }
+        app.model_cache.insert("http://models", [
+            cmd_t_model("m", ["low", "high", "max"]),
+        ])
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = []
+        let out = cmd_exec(mut app, mut sess, mut history, "/thinking low")
+        assert out is .Handled
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("thinking: low")
+        assert app.cfg.effort == "low"
+        assert cmd_t_read_config()?.contains("MINI_EFFORT=low")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let _ = cmd_exec(mut app, mut sess, mut history, "/thinking bogus")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("not available")
+        assert app.cfg.effort == "low"
+
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Stdio.Capture.feed_text("max\r")
+        let _ = cmd_exec(mut app, mut sess, mut history, "/thinking")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("thinking: max")
+        assert app.cfg.effort == "max"
+
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Stdio.Capture.feed_text("\x1b")
+        let _ = cmd_exec(mut app, mut sess, mut history, "/thinking")
+        assert app.cfg.effort == "max"
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let _ = cmd_exec(mut app, mut sess, mut history, "/effort high")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("thinking: high")
+        assert app.cfg.effort == "high"
+    }
+}
+
+test "thinking picker fetches levels and falls back on failure" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Net.Live,
+        http.Client.Stub(
+            http.ClientStubConfig.empty().with_route(cmd_t_models_route(
+                "http://one.test/models",
+                "{\"data\":[{\"id\":\"m\",\"name\":\"M\",\"capabilities\":{\"reasoning\":{\"effort\":[\"low\",\"medium\"]}}}]}",
+            )),
+        ),
+    } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        cmd_t_write_config("[openai]\nurl=http://one.test\nkey=k\n")?
+        let app = AppState {
+            cfg: Config {
+                provider: "openai",
+                base_url: "http://one.test",
+                model: "m",
+                effort: "high",
+                key: "k",
+            },
+        }
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = []
+        std.sys.Stdio.Capture.feed_text("medium\r")
+        let _ = cmd_exec(mut app, mut sess, mut history, "/thinking")
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("thinking level")
+        assert !std.sys.Stdio.Capture.stdout_text()?.contains("high")
+        assert app.cfg.effort == "medium"
+    }
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Net.Live,
+        http.Client.Stub(
+            http.ClientStubConfig.empty().with_route(cmd_t_error_route("http://two.test/models", 500u16, "boom")),
+        ),
+    } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        cmd_t_write_config("[openai]\nurl=http://two.test\nkey=k\n")?
+        let app = AppState {
+            cfg: Config {
+                provider: "openai",
+                base_url: "http://two.test",
+                model: "m",
+                effort: "high",
+                key: "k",
+            },
+        }
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = []
+        std.sys.Stdio.Capture.feed_text("max\r")
+        let _ = cmd_exec(mut app, mut sess, mut history, "/thinking")
+        assert app.cfg.effort == "max"
+        assert !std.sys.Stdio.Capture.stderr_text()?.contains("error:")
+    }
+}
+
+// ============================================================================
+// Model command
+// ============================================================================
+
+test "model command clamps level and warns about env override" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Net.Live,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        cmd_t_write_config("[opencode]\nurl=http://models\n")?
+        let app = AppState {
+            cfg: Config {
+                provider: "opencode",
+                base_url: "http://models",
+                model: "m",
+                effort: "high",
+                key: "",
+            },
+        }
+        app.model_cache.insert("http://models", [
+            cmd_t_model("m2", ["low", "medium"]),
+        ])
+        std.sys.Env.Test.set("MINI_MODEL", "env-model")
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = []
+        let _ = cmd_exec(mut app, mut sess, mut history, "/model m2")
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("model: opencode/m2 · thinking: medium")
+        assert err.contains("clamped")
+        assert err.contains("MINI_MODEL")
+        assert err.contains("next start")
+        assert app.cfg.model == "m2" && app.cfg.effort == "medium"
+        let conf = cmd_t_read_config()?
+        assert conf.contains("MINI_MODEL=m2") && conf.contains("MINI_EFFORT=medium")
+    }
+}
+
+test "model picker switches providers and logs in" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Net.Live,
+        http.Client.Stub(
+            http.ClientStubConfig.empty()
+                .with_route(cmd_t_models_route("http://one.test/models", cmd_t_models_json(["m1", "m2"])))
+                .with_route(cmd_t_models_route("http://two.test/models", cmd_t_models_json(["o1", "o2"]))),
+        ),
+    } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        cmd_t_write_config("MINI_PROVIDER=opencode\nMINI_MODEL=m1\n[opencode]\nurl=http://one.test\n[openrouter]\nurl=http://two.test\n")?
+        let app = AppState {
+            cfg: Config {
+                provider: "opencode",
+                base_url: "http://one.test",
+                model: "m1",
+                effort: "high",
+                key: "k",
+            },
+        }
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = []
+        std.sys.Stdio.Capture.feed_text("\x1b[B\r")
+        let _ = cmd_exec(mut app, mut sess, mut history, "/model")
+        let out1 = std.sys.Stdio.Capture.stdout_text()?
+        assert out1.contains("model for opencode")
+        assert out1.contains("no key")
+        assert out1.contains("openrouter/")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("model: opencode/m2")
+        assert app.cfg.model == "m2"
+        assert cmd_t_read_config()?.contains("MINI_MODEL=m2")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Stdio.Capture.feed_text("openrouter/\rokey\ro2\r")
+        let _ = cmd_exec(mut app, mut sess, mut history, "/model")
+        let err2 = std.sys.Stdio.Capture.stderr_text()?
+        assert err2.contains("logged in to openrouter (2 models)")
+        assert err2.contains("model: openrouter/o2")
+        assert app.cfg.provider == "openrouter"
+        assert app.cfg.model == "o2"
+        assert app.cfg.key == "okey"
+        assert app.cfg.base_url == "http://two.test"
+        let conf = cmd_t_read_config()?
+        assert conf.contains("MINI_PROVIDER=openrouter") && conf.contains("key=okey")
+    }
+}
+
+test "model picker handles list failures and failed switch hint" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Net.Live,
+        http.Client.Stub(
+            http.ClientStubConfig.empty()
+                .with_route(cmd_t_error_route("http://bad.test/models", 500u16, "boom"))
+                .with_route(cmd_t_models_route("http://good.test/models", cmd_t_models_json(["gm"]))),
+        ),
+    } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        cmd_t_write_config("[opencode]\nurl=http://bad.test\nkey=k\n[openai]\nurl=http://good.test\nkey=ok\n")?
+        let app = AppState {
+            cfg: Config {
+                provider: "opencode",
+                base_url: "http://bad.test",
+                model: "m",
+                effort: "high",
+                key: "k",
+            },
+        }
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = []
+        std.sys.Stdio.Capture.feed_text("openai/\rgm\r")
+        let _ = cmd_exec(mut app, mut sess, mut history, "/model")
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("type /model <id> to set a model by name")
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("model for opencode")
+        assert out.contains("openai/")
+        assert out.contains("model for openai")
+        assert app.cfg.provider == "openai" && app.cfg.model == "gm"
+    }
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Net.Live,
+        http.Client.Stub(
+            http.ClientStubConfig.empty()
+                .with_route(cmd_t_models_route("http://good.test/models", cmd_t_models_json(["m"])))
+                .with_route(cmd_t_error_route("http://bad.test/models", 500u16, "boom")),
+        ),
+    } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        cmd_t_write_config("[opencode]\nurl=http://good.test\nkey=k\n[bad]\nurl=http://bad.test\n")?
+        let app = AppState {
+            cfg: Config {
+                provider: "opencode",
+                base_url: "http://good.test",
+                model: "m",
+                effort: "high",
+                key: "k",
+            },
+        }
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = []
+        std.sys.Stdio.Capture.feed_text("bad/\r\x1b")
+        let _ = cmd_exec(mut app, mut sess, mut history, "/model")
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("type /model bad/<id> to set a model by name")
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("model for opencode")
+        assert out.contains("opencode/")
+        assert app.cfg.provider == "opencode" && app.cfg.model == "m"
+    }
+}
+
+// ============================================================================
+// Login / logout
+// ============================================================================
+
+test "login provider picker and optional keys" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Net.Live,
+        http.Client.Stub(
+            http.ClientStubConfig.empty().with_route(cmd_t_models_route(
+                "http://one.test/models",
+                cmd_t_models_json(["m1", "m2"]),
+            )),
+        ),
+    } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        cmd_t_write_config("[opencode]\nurl=http://one.test\n")?
+        let app = AppState {
+            cfg: Config {
+                provider: "opencode",
+                base_url: "http://one.test",
+                model: "old",
+                effort: "high",
+                key: "",
+            },
+        }
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = []
+        std.sys.Stdio.Capture.feed_text("\rtest-key\r")
+        let _ = cmd_exec(mut app, mut sess, mut history, "/login")
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("add a custom provider")
+        assert out.contains("OAuth · not signed in")
+        assert out.contains("no key")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("logged in to opencode (2 models)")
+        assert app.cfg.key == "test-key"
+        assert app.cfg.provider == "opencode"
+        assert app.cfg.model == "deepseek-v4.1-flash"
+        let conf = cmd_t_read_config()?
+        assert conf.contains("key=test-key")
+        let reqs = http.ClientStubCtrl.requests()
+        assert !reqs.is_empty()
+        assert reqs[reqs.len() - 1].headers.get("Authorization") == .Some("Bearer test-key")
+    }
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Net.Live,
+        http.Client.Stub(
+            http.ClientStubConfig.empty().with_route(cmd_t_error_route(
+                "http://bad.test/models",
+                401u16,
+                "denied",
+            )),
+        ),
+    } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        cmd_t_write_config("[opencode]\nurl=http://bad.test\n")?
+        let app = AppState {
+            cfg: Config {
+                provider: "opencode",
+                base_url: "http://bad.test",
+                model: "old",
+                effort: "high",
+                key: "",
+            },
+        }
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = []
+        std.sys.Stdio.Capture.feed_text("\rtest-key\r")
+        let _ = cmd_exec(mut app, mut sess, mut history, "/login")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("the key was saved; /logout opencode removes it")
+    }
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Net.Live,
+        http.Client.Stub(
+            http.ClientStubConfig.empty().with_route(cmd_t_models_route(
+                "http://two.test/models",
+                cmd_t_models_json(["m1"]),
+            )),
+        ),
+    } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        cmd_t_write_config("[opencode]\nurl=http://two.test\n")?
+        let app = AppState {
+            cfg: Config {
+                provider: "opencode",
+                base_url: "http://two.test",
+                model: "m1",
+                effort: "high",
+                key: "",
+            },
+        }
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = []
+        std.sys.Stdio.Capture.feed_text("\r\r")
+        let _ = cmd_exec(mut app, mut sess, mut history, "/login")
+        assert app.cfg.key == ""
+        assert !cmd_t_read_config()?.contains("key=")
+    }
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Net.Live,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        for tc in [("ollama", "om"), ("local", "lm")] {
+            cmd_t_write_config("[${tc.0}]\nurl=http://127.0.0.1:1\nmodel=${tc.1}\n")?
+            let app = AppState {
+                cfg: Config {
+                    provider: "opencode",
+                    base_url: "http://old",
+                    model: "m",
+                    effort: "high",
+                    key: "k",
+                },
+            }
+            let sess = SessionState {}
+            let history: Vec<std.json.Value> = []
+            std.sys.Stdio.Capture.feed_text("${tc.0}\r\r")
+            let _ = cmd_exec(mut app, mut sess, mut history, "/login")
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("API key for ${tc.0} (optional, Enter to skip): ")
+            assert app.cfg.provider == tc.0
+            assert !cmd_t_read_config()?.contains("key=")
+        }
+        cmd_t_write_config("[ollama]\nurl=http://127.0.0.1:1\nmodel=om\n")?
+        let app = AppState {
+            cfg: Config {
+                provider: "opencode",
+                base_url: "http://old",
+                model: "m",
+                effort: "high",
+                key: "k",
+            },
+        }
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = []
+        std.sys.Stdio.Capture.feed_text("ollama\r\x1b")
+        let _ = cmd_exec(mut app, mut sess, mut history, "/login")
+        assert app.cfg.provider == "opencode"
+    }
+}
+
+test "login custom provider validation and switch" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Net.Live,
+        http.Client.Stub(
+            http.ClientStubConfig.empty().with_route(cmd_t_models_route(
+                "http://custom.test/models",
+                cmd_t_models_json(["c1", "c2"]),
+            )),
+        ),
+    } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        cmd_t_write_config("[opencode]\nurl=http://old\nkey=k\n")?
+        let app = AppState {
+            cfg: Config {
+                provider: "opencode",
+                base_url: "http://old",
+                model: "m",
+                effort: "high",
+                key: "k",
+            },
+        }
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = []
+        std.sys.Stdio.Capture.feed_text("add\rmyprov\rhttp://custom.test/\rck\rc2\r")
+        let _ = cmd_exec(mut app, mut sess, mut history, "/login")
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("model for myprov")
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("logged in to myprov (2 models)")
+        assert err.contains("model: myprov/c2")
+        let conf = cmd_t_read_config()?
+        assert conf.contains("[myprov]")
+        assert conf.contains("url=http://custom.test\n")
+        assert conf.contains("key=ck")
+        assert conf.contains("model=c2")
+        assert !conf.contains("http://custom.test/")
+        assert app.cfg.provider == "myprov"
+        assert app.cfg.model == "c2"
+        assert app.cfg.key == "ck"
+    }
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Net.Live,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        cmd_t_write_config("[opencode]\nkey=k\n")?
+        let app = AppState {
+            cfg: Config {
+                provider: "opencode",
+                model: "m",
+                effort: "high",
+                key: "k",
+            },
+        }
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = []
+        std.sys.Stdio.Capture.feed_text("add\rmyprov\rftp://example.com/\r")
+        let _ = cmd_exec(mut app, mut sess, mut history, "/login")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("base URL must start with http:// or https://")
+        assert !cmd_t_read_config()?.contains("[myprov]")
+    }
+}
+
+test "logout current key file and env fallback" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Net.Live,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        cmd_t_write_config("[opencode]\nurl=http://one.test\nkey=stored\n")?
+        let key_path = path_join(home_dir(), ".config/mini/key")
+        std.sys.Fs.make_dir_all(path_dir(key_path.clone()))?
+        std.sys.Fs.write(key_path.clone(), std.bytes.of_str("file-key\n"))?
+        let app = AppState {
+            cfg: Config {
+                provider: "opencode",
+                base_url: "http://one.test",
+                model: "m1",
+                effort: "high",
+                key: "stored",
+            },
+        }
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = []
+        std.sys.Stdio.Capture.feed_text("\r")
+        let _ = cmd_exec(mut app, mut sess, mut history, "/logout")
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("logged out of opencode")
+        assert err.contains("still comes from the environment or ~/.config/mini/key")
+        assert app.cfg.key == "file-key"
+        assert std.sys.Fs.read_text(key_path)? == "file-key\n"
+        assert !cmd_t_read_config()?.contains("key=stored")
+    }
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Net.Live,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        cmd_t_write_config("[openrouter]\nurl=http://one.test\nkey=old\n")?
+        std.sys.Env.Test.set("OPENROUTER_API_KEY", "env-key")
+        let app = AppState {
+            cfg: Config {
+                provider: "openrouter",
+                base_url: "http://one.test",
+                model: "m1",
+                effort: "high",
+                key: "old",
+            },
+        }
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = []
+        let _ = cmd_exec(mut app, mut sess, mut history, "/logout openrouter")
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("logged out of openrouter")
+        assert err.contains("still comes from the environment")
+        assert app.cfg.key == "env-key"
+        assert !cmd_t_read_config()?.contains("key=old")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let _ = cmd_exec(mut app, mut sess, mut history, "/logout")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("no saved provider credentials")
+        std.sys.Stdio.Capture.clear_stderr()
+        let _ = cmd_exec(mut app, mut sess, mut history, "/logout nope")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown provider nope")
+    }
+}
+
+// ============================================================================
+// Compact, copy, export, reload, simple commands
+// ============================================================================
+
+test "compact returns action and blocks without key" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Net.Live,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        cmd_t_write_config("[openai]\nurl=http://one.test\nkey=k\n")?
+        let app = AppState {
+            cfg: Config {
+                provider: "openai",
+                base_url: "http://one.test",
+                model: "m",
+                effort: "off",
+                key: "k",
+            },
+        }
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = [cmd_t_user("do it")]
+        let out = cmd_exec(mut app, mut sess, mut history, "/compact keep the plan")
+        match out {
+            .Compact { instructions } => assert instructions == "keep the plan",
+            _ => assert false,
+        }
+    }
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Net.Live,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        cmd_t_write_config("[openrouter]\nurl=http://127.0.0.1:1\n")?
+        let app = AppState {
+            cfg: Config {
+                provider: "openrouter",
+                base_url: "http://127.0.0.1:1",
+                model: "m",
+                effort: "high",
+                key: "",
+            },
+        }
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = [cmd_t_user("keep")]
+        let out = cmd_exec(mut app, mut sess, mut history, "/compact")
+        assert out is .Handled
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("no API key")
+        assert history.len() == 1
+    }
+}
+
+test "copy and export commands" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Net.Live,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        let app = AppState {}
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = [cmd_t_user("no answer")]
+        let _ = cmd_exec(mut app, mut sess, mut history, "/copy")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("nothing to copy")
+
+        history.push(cmd_t_assistant("answer text"))
+        std.sys.Stdio.Capture.clear_stderr()
+        let _ = cmd_exec(mut app, mut sess, mut history, "/copy")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("copied")
+
+        save_session(mut sess, history.clone())
+        std.sys.Stdio.Capture.clear_stderr()
+        let _ = cmd_exec(mut app, mut sess, mut history, "/export out.md")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("out.md")
+        assert std.sys.Fs.read_text("out.md")?.contains("export me") || std.sys.Fs.read_text("out.md")?.contains("no answer")
+        std.sys.Stdio.Capture.clear_stderr()
+        let _ = cmd_exec(mut app, mut sess, mut history, "/export ~/home-export.md")
+        let want = path_join(home_dir(), "home-export.md")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains(want)
+        assert std.sys.Fs.exists(want)?
+        std.sys.Stdio.Capture.clear_stderr()
+        let _ = cmd_exec(mut app, mut sess, mut history, "/export out.md")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("already exists")
+    }
+}
+
+test "reload config preserves session and updates settings" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Net.Live,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        cmd_t_write_config("MINI_PROVIDER=openai\nMINI_MODEL=newmodel\nMINI_EFFORT=high\nMINI_CONTEXT=12345\nMINI_STEPS=7\nMINI_THINK=1\nMINI_CODE=1\n[openai]\nkey=newkey\nurl=http://new\n")?
+        let app = AppState {
+            cfg: Config {
+                provider: "opencode",
+                base_url: "http://old",
+                model: "old",
+                effort: "low",
+                key: "oldkey",
+                session: "keepme",
+            },
+        }
+        app.system_prompt_cache = .Some("cached".clone())
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = []
+        let out = cmd_exec(mut app, mut sess, mut history, "/reload")
+        assert out is .Reload
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("model: openai/newmodel · thinking: high")
+        assert app.cfg.provider == "openai"
+        assert app.cfg.model == "newmodel"
+        assert app.cfg.effort == "high"
+        assert app.cfg.key == "newkey"
+        assert app.cfg.session == "keepme"
+        assert app.system_prompt_cache is .None
+        assert app.settings_cache is .None
+        assert app.code_mode && app.ui.show_reasoning
+        assert setting_env_or_file("MINI_CONTEXT", "") == "12345"
+        assert setting_env_or_file("MINI_STEPS", "") == "7"
+        assert setting_env_or_file("MINI_THINK", "") == "1"
+        assert setting_env_or_file("MINI_CODE", "") == "1"
+    }
+}
+
+test "hotkeys help code reasoning and quit" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Net.Live,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        let app = AppState {
+            cfg: Config {
+                provider: "opencode",
+                model: "m",
+                effort: "high",
+            },
+        }
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = []
+        let _ = cmd_exec(mut app, mut sess, mut history, "/hotkeys")
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        for want in [
+            "Alt+Enter", "Backspace", "Ctrl-W", "Ctrl-U", "Ctrl-K", "Ctrl-A",
+            "Ctrl-E", "Ctrl-L", "Ctrl-C", "Ctrl-D", "Tab", "Esc", "Alt-B/Alt-F",
+            "Ctrl-Left/Ctrl-Right", "Home/End", "Up/Down",
+        ] {
+            assert err.contains(want)
+        }
+        std.sys.Stdio.Capture.clear_stderr()
+        let _ = cmd_exec(mut app, mut sess, mut history, "/help")
+        let help = std.sys.Stdio.Capture.stderr_text()?
+        for d in cmd_defs() {
+            assert help.contains(d.name)
+            assert help.contains(d.note)
+        }
+        std.sys.Stdio.Capture.clear_stderr()
+        let _ = cmd_exec(mut app, mut sess, mut history, "/code")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("codemode on")
+        assert app.code_mode
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let _ = cmd_exec(mut app, mut sess, mut history, "/reasoning")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("reasoning on")
+        assert app.ui.show_reasoning
+        assert cmd_t_read_config()?.contains("MINI_THINK=1")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let _ = cmd_exec(mut app, mut sess, mut history, "/reasoning off")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("reasoning off")
+        assert !app.ui.show_reasoning
+        assert cmd_t_read_config()?.contains("MINI_THINK=0")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let _ = cmd_exec(mut app, mut sess, mut history, "/show-thinking on")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("reasoning on")
+        assert app.ui.show_reasoning
+        assert cmd_t_read_config()?.contains("MINI_THINK=1")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let _ = cmd_exec(mut app, mut sess, mut history, "/reasoning bogus")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("use /reasoning [on|off]")
+        assert app.ui.show_reasoning
+
+        let out1 = cmd_exec(mut app, mut sess, mut history, "/quit")
+        assert out1 is .Quit
+        let out2 = cmd_exec(mut app, mut sess, mut history, "/exit")
+        assert out2 is .Quit
+    }
+}
+
+test "session status and settings picker" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Net.Live,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        cmd_t_write_config("[opencode]\nurl=http://models\nkey=k\n")?
+        let app = AppState {
+            cfg: Config {
+                provider: "opencode",
+                base_url: "http://models",
+                model: "m",
+                effort: "high",
+                key: "k",
+            },
+        }
+        app.model_cache.insert("http://models", [
+            cmd_t_model("m", ["low", "high"]),
+        ])
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = [cmd_t_user("hi")]
+        set_session_name(mut sess, "mysess", history.clone())
+        let _ = cmd_exec(mut app, mut sess, mut history, "/status")
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("provider: opencode")
+        assert err.contains("thinking: high")
+        assert err.contains("session id: ")
+        assert err.contains("session name: mysess")
+        assert err.contains("session file: ${cmd_session_path(mut sess)}")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text("codemode\rreasoning\rthinking\rlow\r\x1b")
+        let _ = cmd_exec(mut app, mut sess, mut history, "/settings")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("thinking: low")
+        assert app.code_mode && app.ui.show_reasoning && app.cfg.effort == "low"
+    }
+}
+
+// ============================================================================
+// Session commands
+// ============================================================================
+
+test "session new keeps old file and name" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Net.Live,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        let app = AppState {
+            cfg: Config { session: "old".clone() },
+        }
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = [cmd_t_user("old message")]
+        save_session(mut sess, history.clone())
+        let old_id = session_current_id(mut sess)
+        let old_path = cmd_session_path(mut sess)
+        app.stats = Usage { input: 99, output: 0, cached: 0, last_input: 88 }
+        app.system_prompt_cache = .Some("cached".clone())
+        let _ = cmd_exec(mut app, mut sess, mut history, "/clear")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("new session")
+        assert history.is_empty()
+        assert app.stats == Usage {}
+        assert app.cfg.session != "old"
+        assert app.system_prompt_cache is .None
+        assert session_current_id(mut sess) == ""
+        assert std.sys.Fs.exists(old_path)?
+
+        history.push(cmd_t_user("new message"))
+        save_session(mut sess, history.clone())
+        let new_id = session_current_id(mut sess)
+        assert !new_id.is_empty() && new_id != old_id
+        let got = load_latest_session(mut sess)
+        assert got.len() == 1 && session_content(got[0].clone()) == "new message"
+    }
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Net.Live,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        let app = AppState {}
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = [cmd_t_user("hi")]
+        let _ = cmd_exec(mut app, mut sess, mut history, "/name")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("this session has no name; use /name <name>")
+        std.sys.Stdio.Capture.clear_stderr()
+        let _ = cmd_exec(mut app, mut sess, mut history, "/name my session")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("session name: my session")
+        std.sys.Stdio.Capture.clear_stderr()
+        let _ = cmd_exec(mut app, mut sess, mut history, "/name")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("my session")
+        assert session_current_name(mut sess) == "my session"
+    }
+}
+
+test "session resume fork and clone" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Net.Live,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        let app = AppState {}
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = []
+        let _ = cmd_exec(mut app, mut sess, mut history, "/resume")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("no saved sessions for this directory")
+
+        let h1: Vec<std.json.Value> = [
+            cmd_t_user("first task"),
+            cmd_t_assistant("done"),
+        ]
+        session_new(mut sess)
+        save_session(mut sess, h1)
+        let id1 = session_current_id(mut sess)
+        let h2: Vec<std.json.Value> = [
+            cmd_t_user("second task"),
+            cmd_t_assistant("ok"),
+            cmd_t_user("more"),
+        ]
+        session_new(mut sess)
+        save_session(mut sess, h2)
+        let id2 = session_current_id(mut sess)
+        history.push(cmd_t_user("current"))
+        app.stats = Usage { input: 5 }
+        std.sys.Stdio.Capture.feed_text("\x1b[B\r")
+        let _ = cmd_exec(mut app, mut sess, mut history, "/resume")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("resumed 2 messages")
+        assert history.len() == 2
+        assert session_current_id(mut sess) == id1
+        assert id2 != id1
+        assert app.stats == Usage {}
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("first task")
+        assert out.contains("2 messages")
+    }
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Net.Live,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        let full = "first line\nsecond line"
+        let app = AppState {}
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = [
+            cmd_t_user(full),
+            cmd_t_assistant("a1"),
+            cmd_t_user("newer"),
+            cmd_t_assistant("a2"),
+        ]
+        std.sys.Stdio.Capture.feed_text("\x1b[B\r")
+        let out = cmd_exec(mut app, mut sess, mut history, "/fork")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("forked; edit the message and press Enter to send it")
+        match out {
+            .NextPrompt { text } => assert text == full,
+            _ => assert false,
+        }
+        assert history.is_empty()
+        let stdout = std.sys.Stdio.Capture.stdout_text()?
+        assert stdout.contains("newer")
+        assert stdout.contains("first line second line")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let empty_history: Vec<std.json.Value> = []
+        let _ = cmd_exec(mut app, mut sess, mut empty_history, "/fork")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("no messages to fork")
+    }
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Net.Live,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        let app = AppState {}
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = [cmd_t_user("copy me")]
+        save_session(mut sess, history.clone())
+        let old_id = session_current_id(mut sess)
+        let old_path = cmd_session_path(mut sess)
+        let _ = cmd_exec(mut app, mut sess, mut history, "/clone")
+        let new_id = session_current_id(mut sess)
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("cloned to ${new_id}")
+        assert !new_id.is_empty() && new_id != old_id
+        assert std.sys.Fs.exists(old_path)?
+        assert std.sys.Fs.exists(cmd_session_path(mut sess))?
+    }
+}
+
+test "session report unsaved" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Net.Live,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        let app = AppState {
+            cfg: Config {
+                provider: "opencode",
+                model: "m",
+                effort: "high",
+            },
+        }
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = []
+        let _ = cmd_exec(mut app, mut sess, mut history, "/session")
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("session: not saved yet")
+        assert !err.contains("session id:")
+        assert !err.contains("session file:")
+    }
+}
+
+test "first run setup prints welcome and opens login" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Net.Live,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        cmd_t_write_config("[opencode]\nurl=http://old\n")?
+        let app = AppState {
+            cfg: Config {
+                provider: "opencode",
+                base_url: "http://old",
+                model: "old",
+                effort: "high",
+                key: "",
+            },
+        }
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = []
+        std.sys.Stdio.Capture.feed_text("\x1b")
+        let out = first_run_setup(mut app, mut sess, mut history)
+        assert out is .Handled
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("no API key is set for opencode")
+        assert err.contains("pick a provider to log in, or press Esc to continue")
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("provider login")
+
+        let app2 = AppState {
+            cfg: Config {
+                provider: "opencode",
+                base_url: "http://old",
+                model: "old",
+                effort: "high",
+                key: "k",
+            },
+        }
+        let sess2 = SessionState {}
+        let history2: Vec<std.json.Value> = []
+        let out2 = first_run_setup(mut app2, mut sess2, mut history2)
+        assert out2 is .Handled
+    }
+}
+
+test "skills list activate clear trust and prompt" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Net.Live,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        let sk_path = "/home/u/.mini/skills/review/SKILL.md"
+        std.sys.Fs.make_dir_all(path_dir(sk_path.clone()))?
+        std.sys.Fs.write(
+            sk_path,
+            std.bytes.of_str("---\nname: review\ndescription: Review code\n---\ncheck it\n"),
+        )?
+        let app = AppState {
+            cfg: Config {
+                provider: "opencode",
+                model: "m",
+                effort: "high",
+                key: "k",
+            },
+        }
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = []
+        let _ = cmd_exec(mut app, mut sess, mut history, "/skills list")
+        let listed = std.sys.Stdio.Capture.stderr_text()?
+        assert listed.contains("review")
+        assert listed.contains("Review code")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        let _ = cmd_exec(mut app, mut sess, mut history, "/skills review")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("activated skill: review")
+        assert app.active_skills.len() == 1 && app.active_skills[0] == "review"
+        assert app.system_prompt_cache is .None
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let _ = cmd_exec(mut app, mut sess, mut history, "/skills off review")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("deactivated skill: review")
+        assert app.active_skills.is_empty()
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let out = cmd_exec(mut app, mut sess, mut history, "/skills review please check")
+        match out {
+            .RunPrompt { text } => assert text == "please check",
+            _ => assert false,
+        }
+        assert history.len() == 1
+        assert session_content(history[0].clone()) == "please check"
+        assert app.active_skills.len() == 1 && app.active_skills[0] == "review"
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let _ = cmd_exec(mut app, mut sess, mut history, "/skills clear")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("cleared active skills")
+        assert app.active_skills.is_empty()
+
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Stdio.Capture.feed_text("\r")
+        let _ = cmd_exec(mut app, mut sess, mut history, "/skills")
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("review")
+        assert app.active_skills.len() == 1 && app.active_skills[0] == "review"
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let _ = cmd_exec(mut app, mut sess, mut history, "/skills trust")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("trusted")
+        assert is_project_trusted(current_dir())
+        std.sys.Stdio.Capture.clear_stderr()
+        let _ = cmd_exec(mut app, mut sess, mut history, "/skills untrust")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("untrusted")
+        assert !is_project_trusted(current_dir())
+    }
+}
+
+test "undo command reports restored and removed files" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Net.Live,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Fs.write("/a.txt", std.bytes.of_str("original"))?
+        let app = AppState {}
+        undo_begin_turn(mut app.undo)
+        undo_record(mut app.undo, "/a.txt")
+        undo_record(mut app.undo, "/new.txt")
+        std.sys.Fs.write("/a.txt", std.bytes.of_str("changed"))?
+        std.sys.Fs.write("/new.txt", std.bytes.of_str("fresh"))?
+        undo_commit_turn(mut app.undo)
+        let sess = SessionState {}
+        let history: Vec<std.json.Value> = []
+        let _ = cmd_exec(mut app, mut sess, mut history, "/undo")
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("restored /a.txt")
+        assert err.contains("removed /new.txt")
+        assert std.sys.Fs.read_text("/a.txt")? == "original"
+        assert !std.sys.Fs.exists("/new.txt")?
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let _ = cmd_exec(mut app, mut sess, mut history, "/undo")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("nothing to undo")
+    }
+}

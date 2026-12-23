@@ -1,0 +1,260 @@
+namespace mini
+
+// Port of commands2.go: session commands and the /session report.
+
+/// Current session file path, "" when there is no active session.
+pub fn cmd_session_path(mut sess: SessionState) -> str needs { std.sys.Env, std.sys.Fs } {
+    let id = session_current_id(mut sess)
+    if id.is_empty() {
+        return ""
+    }
+    if id == "legacy" {
+        let path = session_path_in(session_dir(), id.clone())
+        let exists = try { std.sys.Fs.exists(path.clone())? } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !exists {
+            return session_legacy_path()
+        }
+    }
+    session_path_in(session_dir(), id)
+}
+
+/// Format how long ago updated_ns was relative to now_ns, e.g. "5m ago".
+pub fn cmd_age(updated_ns: i64, now_ns: i64) -> str {
+    if updated_ns == 0 {
+        return "unknown"
+    }
+    let d = now_ns - updated_ns
+    if d < 0 {
+        d = 0
+    }
+    let minute: i64 = 60_000_000_000
+    let hour: i64 = 3_600_000_000_000
+    let day: i64 = 86_400_000_000_000
+    if d < minute {
+        "just now"
+    } else if d < hour {
+        "${d / minute}m ago"
+    } else if d < day {
+        "${d / hour}h ago"
+    } else {
+        "${d / day}d ago"
+    }
+}
+
+/// Start a fresh session, keeping the old session file on disk.
+pub fn cmd_new(
+    mut app: AppState,
+    mut sess: SessionState,
+    mut history: Vec<std.json.Value>,
+) needs { std.sys.Random, std.sys.Stdio } {
+    session_new(mut sess)
+    history.clear()
+    app.stats = Usage {}
+    app.cfg.session = random_hex(8)
+    skill_clear_active_state(mut app)
+    undo_clear(mut app.undo)
+    app.system_prompt_cache = .None
+    cmd_print_err("new session")
+}
+
+/// Show the session picker and load the chosen session into history.
+pub fn cmd_resume(
+    mut app: AppState,
+    mut sess: SessionState,
+    mut input: CmdInput,
+    mut history: Vec<std.json.Value>,
+) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Clock,
+} {
+    let infos = list_sessions()
+    if infos.is_empty() {
+        cmd_print_err("no saved sessions for this directory")
+        return
+    }
+    let items: Vec<PickItem> = Vec.with_capacity(infos.len())
+    let now_ns = std.sys.Clock.wall().ns
+    for i in 0..infos.len() {
+        let info = infos[i].clone()
+        let label = info.name.clone()
+        if label.is_empty() {
+            label = cut_width(one_line(info.preview.clone()), 60)
+        }
+        if label.is_empty() {
+            label = info.id.clone()
+        }
+        let word = if info.messages == 1 { "message" } else { "messages" }
+        items.push(PickItem {
+            label,
+            note: "${cmd_age(info.updated, now_ns)} · ${info.messages} ${word}",
+        })
+    }
+    let picked = cmd_pick(
+        mut input,
+        "resume a session",
+        items,
+        0,
+        cmd_width(app.clone()),
+    )
+    if picked is .None {
+        return
+    }
+    let idx = picked ?? 0u64
+    let res: Result<Vec<std.json.Value>, MiniError> = try {
+        Result.Ok(load_session_file(mut sess, infos[idx].id.clone())?)
+    } catch {
+        e => Result.Err(e)
+    }
+    if res is .Err(e) {
+        cmd_err(e)
+        return
+    }
+    let h: Vec<std.json.Value> = match res {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+    let n = h.len()
+    history.clear()
+    for m in h {
+        history.push(m.clone())
+    }
+    app.stats = Usage {}
+    cmd_print_err("resumed ${n} messages")
+}
+
+/// Set the current session name, or print the current name.
+pub fn cmd_name(
+    mut sess: SessionState,
+    history: Vec<std.json.Value>,
+    rest: str,
+) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+} {
+    if !rest.is_empty() {
+        set_session_name(mut sess, rest.clone(), history)
+        cmd_print_err("session name: ${rest}")
+        return
+    }
+    let name = session_current_name(mut sess)
+    if !name.is_empty() {
+        cmd_print_err(name)
+        return
+    }
+    cmd_print_err("this session has no name; use /name <name>")
+}
+
+/// Fork before the chosen typed user message and return its full text as the
+/// next prompt's initial text.
+pub fn cmd_fork(
+    mut sess: SessionState,
+    mut input: CmdInput,
+    mut history: Vec<std.json.Value>,
+) -> CmdOutcome needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+} {
+    let h = history.clone()
+    let turns = session_user_turns(h.clone())
+    if turns.is_empty() {
+        cmd_print_err("no messages to fork")
+        return CmdOutcome.Handled
+    }
+    let items: Vec<PickItem> = Vec.with_capacity(turns.len())
+    for i in 0..turns.len() {
+        let t = turns[turns.len() - 1 - i].clone()
+        items.push(PickItem { label: t.text.clone(), note: "" })
+    }
+    let picked = cmd_pick(
+        mut input,
+        "fork from a message",
+        items,
+        0,
+        cmd_width(AppState {}),
+    )
+    if picked is .None {
+        return CmdOutcome.Handled
+    }
+    let idx = picked ?? 0u64
+    let turn = turns[turns.len() - 1 - idx].clone()
+    let full = session_content(h[turn.index].clone())
+    let forked = fork_session(mut sess, h.clone(), turn.index)
+    history.clear()
+    for m in forked {
+        history.push(m.clone())
+    }
+    cmd_print_err("forked; edit the message and press Enter to send it")
+    CmdOutcome.NextPrompt { text: full }
+}
+
+/// Copy the history into a new session and print its id.
+pub fn cmd_clone(
+    mut sess: SessionState,
+    history: Vec<std.json.Value>,
+) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+} {
+    clone_session(mut sess, history)
+    let id = session_current_id(mut sess)
+    cmd_print_err("cloned to ${id}")
+}
+
+/// The /session report: settings, session details, history size and totals.
+pub fn status_text(
+    app: AppState,
+    sess: SessionState,
+    history: Vec<std.json.Value>,
+) -> str needs { std.sys.Env, std.sys.Fs } {
+    let code = if app.code_mode { "on" } else { "off" }
+    let raw_lim = setting_env_or_file("MINI_CONTEXT", "200000")
+    let parsed_lim: i64 = try {
+        std.text.parse_i64(raw_lim)?
+    } catch {
+        _ => 200000i64
+    }
+    let lim = if parsed_lim < 1 { 200000 } else { parsed_lim }
+    let last = app.stats.last_input
+    let pct: i64 = if lim > 0 && last > 0 {
+        (last * 100) / lim
+    } else {
+        0
+    }
+    let out = ""
+    out.push("model: ${app.cfg.model}\n")
+    out.push("provider: ${app.cfg.provider}\n")
+    out.push("thinking: ${app.cfg.effort}\n")
+    out.push("codemode: ${code}\n")
+    out.push("messages: ${history.len()}\n")
+    out.push("context: ${fmt_count(last)} / ${fmt_count(lim)} (${pct}%)\n")
+    out.push("session: ${fmt_count(app.stats.input)} in")
+    if app.stats.cached > 0 {
+        out.push(" (${fmt_count(app.stats.cached)} cached)")
+    }
+    out.push(" · ${fmt_count(app.stats.output)} out")
+    let s = sess.clone()
+    let id = session_current_id(mut s)
+    if !id.is_empty() {
+        out.push("\nsession id: ${id}")
+        let name = session_current_name(mut s)
+        out.push("\nsession name: ${name}")
+        let path = cmd_session_path(mut s)
+        out.push("\nsession file: ${path}")
+    } else {
+        out.push("\nsession: not saved yet")
+    }
+    out
+}
