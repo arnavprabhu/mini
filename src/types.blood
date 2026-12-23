@@ -1,0 +1,523 @@
+namespace mini
+
+// Version constant for mini (overridable for release builds).
+pub const VERSION: str = "0.7.0-blood"
+
+// Common domain error type used across mini modules.
+@derive(Eq, Show)
+pub enum MiniError {
+    NoKey { msg: str },
+    Message { msg: str },
+    Cancelled,
+    Exit { code: u8 },
+}
+
+pub fn MiniError.text(e: MiniError) -> str {
+    match e {
+        .NoKey { msg } => msg.clone()
+        .Message { msg } => msg.clone()
+        .Cancelled => "cancelled"
+        .Exit { code } => "exit $code"
+    }
+}
+
+pub fn err_msg(msg: str) -> MiniError {
+    MiniError.Message { msg: msg.clone() }
+}
+
+pub fn err_no_key(msg: str) -> MiniError {
+    MiniError.NoKey { msg: msg.clone() }
+}
+
+// ============================================================================
+// Core data structures shared across mini modules
+// ============================================================================
+
+@derive(Eq)
+pub struct Config {
+    pub provider: str = "opencode",
+    pub base_url: str = "",
+    pub model: str = "",
+    pub effort: str = "high",
+    pub key: str = "",
+    pub session: str = "",
+}
+
+@derive(Eq)
+pub struct CfgSection {
+    pub url: str = "",
+    pub key: str = "",
+    pub model: str = "",
+}
+
+pub struct CfgData {
+    pub settings: Map<str, str> = Map.new(),
+    pub sections: Map<str, CfgSection> = Map.new(),
+}
+
+@derive(Eq)
+pub struct Provider {
+    pub name: str = "",
+    pub label: str = "",
+    pub url: str = "",
+    pub key: str = "",
+    pub model: str = "",
+    pub key_env: str = "",
+    pub extra_key_env: str = "",
+    pub wire: str = "chat",
+    pub oauth: bool = false,
+    pub needs_key: bool = false,
+    pub builtin: bool = false,
+}
+
+@derive(Eq)
+pub struct AuthToken {
+    pub access_token: str = "",
+    pub refresh_token: str = "",
+    pub expires_at: i64 = 0,
+    pub account_id: str = "",
+}
+
+@derive(Eq)
+pub struct ModelInfo {
+    pub id: str = "",
+    pub name: str = "",
+    pub levels: Vec<str> = [],
+}
+
+@derive(Eq)
+pub struct Call {
+    pub id: str = "",
+    pub name: str = "",
+    pub args: str = "",
+}
+
+@derive(Copy, Eq)
+pub struct Usage {
+    pub input: i64 = 0,
+    pub output: i64 = 0,
+    pub cached: i64 = 0,
+    pub last_input: i64 = 0,
+}
+
+pub fn Usage.add(mut u: Usage, v: Usage) {
+    u.input += v.input
+    u.output += v.output
+    u.cached += v.cached
+    if v.last_input > 0 {
+        u.last_input = v.last_input
+    }
+}
+
+@derive(Eq)
+pub struct ParamDef {
+    pub name: str = "",
+    pub typ: str = "string",
+    pub desc: str = "",
+    pub req: bool = false,
+}
+
+@derive(Eq)
+pub struct ToolDef {
+    pub name: str = "",
+    pub desc: str = "",
+    pub params: Vec<ParamDef> = [],
+    pub read_only: bool = false,
+    pub raw_schema: Option<std.json.Value> = .None,
+}
+
+@derive(Eq)
+pub struct Skill {
+    pub name: str = "",
+    pub desc: str = "",
+    pub path: str = "",
+    pub source: str = "",
+}
+
+@derive(Eq)
+pub struct SessionMeta {
+    pub id: str = "",
+    pub name: str = "",
+    pub path: str = "",
+    pub created: i64 = 0,
+    pub updated: i64 = 0,
+    pub cwd: str = "",
+    pub model: str = "",
+    pub provider: str = "",
+    pub messages: u64 = 0,
+    pub preview: str = "",
+    pub legacy: bool = false,
+}
+
+@derive(Eq)
+pub struct UndoSnap {
+    pub path: str = "",
+    pub existed: bool = false,
+    pub data: Vec<u8> = [],
+}
+
+@derive(Eq)
+pub struct UndoTurn {
+    pub snaps: Vec<UndoSnap> = [],
+}
+
+pub struct UndoState {
+    pub turns: Vec<UndoTurn> = [],
+    pub active: bool = false,
+    pub current: UndoTurn = UndoTurn {},
+}
+
+@derive(Eq)
+pub struct McpToolMeta {
+    pub server: str = "",
+    pub orig_name: str = "",
+    pub full_name: str = "",
+    pub desc: str = "",
+    pub input_schema: std.json.Value = std.json.Value.Null,
+}
+
+pub struct UiState {
+    pub ended_nl: bool = true,
+    pub reasoning: bool = false,
+    pub show_reasoning: bool = false,
+    pub answer_seen: bool = false,
+    pub answer_nl: bool = true,
+    pub width_override: u64 = 0,
+    pub is_tty_override: Option<bool> = .None,
+}
+
+// Root mutable runtime state passed through the application (replaces Go package globals).
+pub struct AppState {
+    pub cfg: Config = Config {},
+    pub code_mode: bool = false,
+    pub ui: UiState = UiState {},
+    pub stats: Usage = Usage {},
+    pub undo: UndoState = UndoState {},
+    pub model_cache: Map<str, Vec<ModelInfo>> = Map.new(),
+    pub system_prompt_cache: Option<str> = .None,
+    pub session_id: str = "",
+    pub session_name: str = "",
+    pub session_path: str = "",
+    pub session_created: i64 = 0,
+    pub active_skills: Vec<str> = [],
+    pub mcp_tools: Vec<McpToolMeta> = [],
+    pub settings_cache: Option<Map<str, str>> = .None,
+}
+
+// ============================================================================
+// JSON DOM helpers (ergonomic bridge over std.json.Value)
+// ============================================================================
+
+pub fn j_null() -> std.json.Value {
+    std.json.Value.Null
+}
+
+pub fn j_bool(v: bool) -> std.json.Value {
+    std.json.Value.Bool { value: v }
+}
+
+pub fn j_int(n: i64) -> std.json.Value {
+    std.json.Value.from_i64(n)
+}
+
+pub fn j_u64(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+pub fn j_f64(n: f64) -> std.json.Value {
+    std.json.Value.from_f64(n)
+}
+
+pub fn j_str(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+pub fn j_list(move items: Vec<std.json.Value>) -> std.json.Value {
+    std.json.Value.List { items: items.items }
+}
+
+pub fn j_empty_obj() -> std.json.Value {
+    let ks: Vec<str> = []
+    let vs: Vec<std.json.Value> = []
+    std.json.Value.Object { keys: ks.items, values: vs.items }
+}
+
+pub fn j_obj(move pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let ks: Vec<str> = Vec.with_capacity(pairs.len())
+    let vs: Vec<std.json.Value> = Vec.with_capacity(pairs.len())
+    for p in move pairs {
+        ks.push(move p.0)
+        vs.push(move p.1)
+    }
+    std.json.Value.Object { keys: ks.items, values: vs.items }
+}
+
+pub fn j_set(move obj: std.json.Value, key: str, move val: std.json.Value) -> std.json.Value {
+    match move obj {
+        .Object { keys, values } => {
+            let ks = Vec { items: move keys }
+            let vs = Vec { items: move values }
+            let found_idx: Option<u64> = .None
+            for i in 0..ks.len() {
+                if ks[i] == key {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+            if found_idx is .Some(idx) {
+                let _ = try { Vec.replace(mut vs, idx, move val)? } catch {
+                    NotFound { .. } => std.json.Value.Null
+                }
+            } else {
+                ks.push(key.clone())
+                vs.push(move val)
+            }
+            std.json.Value.Object { keys: ks.items, values: vs.items }
+        }
+        _ => {
+            let ks: Vec<str> = [key.clone()]
+            let vs: Vec<std.json.Value> = [move val]
+            std.json.Value.Object { keys: ks.items, values: vs.items }
+        }
+    }
+}
+
+pub fn j_push(move list: std.json.Value, move val: std.json.Value) -> std.json.Value {
+    match move list {
+        .List { items } => {
+            let vs = Vec { items: move items }
+            vs.push(move val)
+            std.json.Value.List { items: vs.items }
+        }
+        _ => {
+            let vs: Vec<std.json.Value> = [move val]
+            std.json.Value.List { items: vs.items }
+        }
+    }
+}
+
+pub fn j_get_str(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(sub) {
+        sub.as_str() ?? ""
+    } else {
+        ""
+    }
+}
+
+pub fn j_get_i64(v: std.json.Value, key: str) -> i64 {
+    if v.get_view(key) is .Some(sub) {
+        if sub.as_i64() is .Some(n) {
+            return n
+        }
+        if sub.as_f64() is .Some(f) {
+            return f.to_i64()
+        }
+        0
+    } else {
+        0
+    }
+}
+
+pub fn j_get_bool(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(sub) {
+        sub.as_bool() ?? false
+    } else {
+        false
+    }
+}
+
+pub fn j_has(v: std.json.Value, key: str) -> bool {
+    v.get_view(key).is_some()
+}
+
+pub fn j_parse(text: str) -> std.json.Value fails { MiniError } {
+    try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => fail err_msg("invalid JSON")
+    }
+}
+
+pub fn j_encode(v: std.json.Value) -> str {
+    v.encode()
+}
+
+// ============================================================================
+// Common text, path, and filesystem helpers
+// ============================================================================
+
+pub fn home_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("HOME") is .Some(h) {
+        if !h.is_empty() {
+            return h
+        }
+    }
+    if std.sys.Env.var("USERPROFILE") is .Some(h) {
+        if !h.is_empty() {
+            return h
+        }
+    }
+    "."
+}
+
+pub fn current_dir() -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.resolve(".")? } catch {
+        std.sys.IoError { .. } => "."
+    }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn trim_suffix(s: str, suffix: str) -> str {
+    if s.ends_with(suffix) {
+        let n = s.len() - suffix.len()
+        let v: view str = s[0..n]
+        v.to_owned()
+    } else {
+        s.clone()
+    }
+}
+
+pub fn trim_prefix(s: str, prefix: str) -> str {
+    if s.starts_with(prefix) {
+        let v: view str = s[prefix.len()..s.len()]
+        v.to_owned()
+    } else {
+        s.clone()
+    }
+}
+
+pub fn split_once(s: str, sep: str) -> Option<(str, str)> {
+    let idx = try { s.find(sep)? } catch {
+        NotFound { .. } => return .None
+    }
+    let left: view str = s[0..idx]
+    let right: view str = s[idx + sep.len()..s.len()]
+    .Some((left.to_owned(), right.to_owned()))
+}
+
+pub fn rfind_byte(s: str, needle: u8) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    loop (i: u64 = s.len()) {
+        if i == 0 {
+            break .None
+        }
+        let j = i - 1
+        if s.byte(j) == needle {
+            break .Some(j)
+        }
+        continue(j)
+    }
+}
+
+pub fn path_join(a: str, b: str) -> str {
+    std.path.join(a, b)
+}
+
+pub fn path_dir(p: str) -> str {
+    std.path.parent(p) ?? "."
+}
+
+pub fn path_base(p: str) -> str {
+    let trimmed = trim_suffix(p, "/")
+    if trimmed.is_empty() {
+        if p.starts_with("/") {
+            return "/"
+        }
+        return "."
+    }
+    if rfind_byte(trimmed, '/') is .Some(idx) {
+        let v: view str = trimmed[idx + 1..trimmed.len()]
+        v.to_owned()
+    } else {
+        trimmed
+    }
+}
+
+// Write a file atomically with specified POSIX mode (e.g., 0o600 for secrets).
+pub fn write_file_atomic_mode(path: str, data: [u8], mode: u32) needs { std.sys.Fs, std.sys.Random } fails { MiniError } {
+    let dir = path_dir(path)
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { .. } => fail err_msg("mkdir failed: $dir")
+    }
+    let rand_bytes: Vec<u8> = try { std.sys.Random.bytes(8)? } catch {
+        std.os.Errno { .. } => {
+            let fb: Vec<u8> = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8]
+            fb
+        }
+    }
+    let suffix = std.enc.hex_str(rand_bytes)
+    let tmp = "$path.$suffix.tmp"
+    let os_tmp = std.path.OsPath.from_str(tmp)
+    let fd = try { std.sys.Fs.open_mode_os(os_tmp, std.sys.OpenHow.Truncate, mode)? } catch {
+        std.sys.IoError { .. } => fail err_msg("open temp file failed: $tmp")
+    }
+    let w_ok = try {
+        std.sys.Fs.write_all(fd, data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if !w_ok {
+        let _ = try { std.sys.Fs.remove(tmp)? } catch { std.sys.IoError { .. } => () }
+        fail err_msg("write failed: $path")
+    }
+    try { std.sys.Fs.rename(tmp, path)? } catch {
+        std.sys.IoError { .. } => {
+            let _ = try { std.sys.Fs.remove(tmp)? } catch { std.sys.IoError { .. } => () }
+            fail err_msg("rename failed: $path")
+        }
+    }
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    std.enc.hex_32(digest)
+}
+
+pub fn random_hex(num_bytes: u64) -> str needs { std.sys.Random } {
+    let bs = try { std.sys.Random.bytes(num_bytes)? } catch {
+        std.os.Errno { .. } => {
+            let fallback: Vec<u8> = []
+            for i in 0..num_bytes {
+                fallback.push((i % 251).to_u8())
+            }
+            fallback
+        }
+    }
+    std.enc.hex_str(bs)
+}
+
+pub fn now_unix_secs() -> i64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    ts.ns / 1000000000
+}
+
+pub fn now_mono_ns() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}

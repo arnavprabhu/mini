@@ -1,0 +1,33 @@
+namespace mini
+
+test "json helpers roundtrip" {
+    let obj = j_obj([("name", j_str("mini")), ("steps", j_int(42)), ("ok", j_bool(true))])
+    let obj = j_set(move obj, "extra", j_str("blood"))
+    assert j_get_str(obj, "name") == "mini"
+    assert j_get_i64(obj, "steps") == 42
+    assert j_get_bool(obj, "ok")
+    assert j_get_str(obj, "extra") == "blood"
+    let enc = j_encode(obj)
+    let dec = j_parse(enc)?
+    assert j_get_str(dec, "name") == "mini"
+    assert j_get_i64(dec, "steps") == 42
+}
+
+test "text and path helpers" {
+    assert ascii_lower("HeLLo-123") == "hello-123"
+    assert ascii_upper("HeLLo-123") == "HELLO-123"
+    assert trim_suffix("foo.jsonl", ".jsonl") == "foo"
+    assert trim_prefix("opencode/deepseek", "opencode/") == "deepseek"
+    assert path_base("/a/b/c.txt") == "c.txt"
+    assert sha256_hex("abc").len() == 64
+}
+
+test "usage add accumulates" {
+    let u = Usage {}
+    u.add(Usage { input: 100, output: 50, cached: 20, last_input: 100 })
+    u.add(Usage { input: 200, output: 80, cached: 40, last_input: 200 })
+    assert u.input == 300
+    assert u.output == 130
+    assert u.cached == 60
+    assert u.last_input == 200
+}
