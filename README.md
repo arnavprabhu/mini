@@ -53,17 +53,22 @@ Configuration). The legacy key file `%USERPROFILE%\.config\mini\key` still works
 for `opencode`. Commands run through Git Bash when it is installed; otherwise
 `mini` uses PowerShell, and the model is told to write PowerShell in the `bash`
 tool. Use a terminal with ANSI support: Windows Terminal, or any console on
-Windows 10 version 1511 or later.
+Windows 10 version 1511 or later. Note that Blood's Windows compiler target is
+experimental in `0.x`; you can also build locally with `$env:MINI_FROM_SOURCE = '1'`.
 
 ## Build & Test
 
 Requires [Blood](https://github.com/anomalyco/blood) (`v0.0.19+`) and Clang 16+.
+Sources live in `src/` (22 source modules and 18 test suites) declared by
+`package.blood` with first-party Blood `http` and `regex` dependencies pinned in
+`package.lock`.
 
     blood pkg fetch
     blood check
+    blood lint
     blood test
     blood build -o mini
-    strip mini               # smaller binary
+    strip mini               # optional (Blood strips release binaries by default)
 
 ## Usage
 

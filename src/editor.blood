@@ -1,6 +1,6 @@
 namespace mini
 
-// Interactive multiline terminal line editor, ported from editor.go.
+// Interactive multiline terminal line editor.
 
 pub const ED_MENU_ROWS: u64 = 8
 
