@@ -1,6 +1,6 @@
 # mini
 
-`mini` is a terminal coding agent written in [Blood](https://github.com/anomalyco/blood) (`v0.0.19+`, Clang 16+, LLD).
+`mini` is a terminal coding agent written in [Blood](https://github.com/anomalyco/blood) (`v0.0.20+`, Clang 16+, LLD).
 
 ## Commands
 

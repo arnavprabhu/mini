@@ -37,7 +37,7 @@ available; set `MINI_NO_UPDATE_CHECK=1` to turn that check off. To uninstall,
 delete the `mini` binary (and `mini.exe` on Windows) and the line that ends with
 `# mini` from your shell's start-up file.
 
-Build and install from source with [Blood](https://github.com/anomalyco/blood) (`v0.0.19+`, Clang 16+, LLD on Linux):
+Build and install from source with [Blood](https://github.com/anomalyco/blood) (`v0.0.20+`, Clang 16+, LLD on Linux):
 
     curl -fsSL https://github.com/arnavprabhu/mini/releases/latest/download/install.sh | MINI_FROM_SOURCE=1 sh
 
@@ -60,7 +60,7 @@ Windows, build locally with `$env:MINI_FROM_SOURCE = '1'`.
 
 ## Build & Test
 
-Requires [Blood](https://github.com/anomalyco/blood) (`v0.0.19+`), Clang 16+,
+Requires [Blood](https://github.com/anomalyco/blood) (`v0.0.20+`), Clang 16+,
 and LLD (on Linux). Sources live in `src/` (22 source modules and 18 test
 suites) declared by `package.blood` with first-party Blood `http` and `regex`
 dependencies pinned in `package.lock`.

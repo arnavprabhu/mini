@@ -118,7 +118,7 @@ Then re-run with MINI_FROM_SOURCE=1."
 	fi
 	(
 		cd "$src_dir"
-		"$blood_bin" pkg fetch
+		"$blood_bin" pkg fetch || "$blood_bin" pkg update
 		"$blood_bin" build -o "$tmp/$asset"
 	)
 }

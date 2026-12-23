@@ -102,7 +102,10 @@
             Push-Location $srcDir
             try {
                 & $bloodBin pkg fetch
-                if ($LASTEXITCODE -ne 0) { Fail 'blood pkg fetch failed' }
+                if ($LASTEXITCODE -ne 0) {
+                    & $bloodBin pkg update
+                    if ($LASTEXITCODE -ne 0) { Fail 'blood pkg fetch/update failed' }
+                }
                 & $bloodBin build -o (Join-Path $tmp $asset)
                 if ($LASTEXITCODE -ne 0) { Fail 'blood build failed' }
             } finally {
