@@ -1,0 +1,944 @@
+namespace mini
+
+priv fn api_test_repeat(s: str, n: u64) -> str {
+    let out: str = ""
+    for i in 0..n {
+        let _ = i
+        out.push(s)
+    }
+    out
+}
+
+priv fn api_test_strs_eq(got: Vec<str>, want: Vec<str>) -> bool {
+    if got.len() != want.len() {
+        return false
+    }
+    for i in 0..want.len() {
+        if got[i] != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn api_test_obj_get(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(sub) {
+        sub.to_owned()
+    } else {
+        j_null()
+    }
+}
+
+priv fn api_test_arr_get(v: std.json.Value, i: u64) -> std.json.Value {
+    if v.at_view(i) is .Some(sub) {
+        sub.to_owned()
+    } else {
+        j_null()
+    }
+}
+
+priv fn api_test_noop(_s: str) -> () {
+    ()
+}
+
+// ============================================================================
+// OpenAI Chat Completions stream parsing
+// ============================================================================
+
+test "parse stream reasoning content" {
+    let s: str = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"think \"}}]}\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"more\",\"content\":\"answer\"}}]}\ndata: [DONE]\n"
+    let got_text: Vec<str> = []
+    let got_reason: Vec<str> = []
+    let result: StreamResult = parse_stream_sse(
+        s,
+        |s: str| { got_text.push(s.clone()) },
+        |s: str| { got_reason.push(s.clone()) },
+    )?
+    assert result.text == "answer"
+    assert result.reason == "think more"
+    assert result.reason_field == "reasoning_content"
+    assert result.calls.len() == 0u64
+    assert got_text.len() == 1u64 && got_text[0] == "answer"
+    assert got_reason.len() == 2u64 && got_reason[0] == "think " && got_reason[1] == "more"
+}
+
+test "parse stream reasoning last field wins" {
+    let s: str = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"a\",\"reasoning_content\":\"b\"}}]}\ndata: [DONE]\n"
+    let result: StreamResult = parse_stream_sse(s, api_test_noop, api_test_noop)?
+    assert result.reason == "ab"
+    assert result.reason_field == "reasoning_content"
+}
+
+test "parse stream tool calls and usage" {
+    let s: str = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"I'll list\",\"tool_calls\":[{\"index\":0,\"id\":\"call-f98\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\"}}]}}]}\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"ls -la\\\"}\"}}]}}]}\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":315,\"completion_tokens\":92,\"prompt_tokens_details\":{\"cached_tokens\":40}}}\ndata: [DONE]\n"
+    let result: StreamResult = parse_stream_sse(s, api_test_noop, api_test_noop)?
+    assert result.text == "I'll list"
+    assert result.calls.len() == 1u64
+    assert result.calls[0].id == "call-f98"
+    assert result.calls[0].name == "bash"
+    assert result.calls[0].args == "{\"cmd\":\"ls -la\"}"
+    assert result.usage.input == 315
+    assert result.usage.output == 92
+    assert result.usage.cached == 40
+    assert result.usage.last_input == 315
+}
+
+test "parse stream error event and malformed json" {
+    let err1: str = try {
+        let _ = parse_stream_sse("data: {\"error\":{\"message\":\"boom\"}}\ndata: [DONE]\n", api_test_noop, api_test_noop)?
+        ""
+    } catch {
+        err => err.text()
+    }
+    assert err1 == "boom"
+    let err2: str = try {
+        let _ = parse_stream_sse("data: not json\ndata: [DONE]\n", api_test_noop, api_test_noop)?
+        ""
+    } catch {
+        err => err.text()
+    }
+    assert !err2.is_empty()
+}
+
+test "chat sse state streams incremental chunks" {
+    let s: str = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"think \"}}]}\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"more\",\"content\":\"answer\"}}]}\ndata: [DONE]\n"
+    let got_text: Vec<str> = []
+    let got_reason: Vec<str> = []
+    let st: ChatSseState = chat_sse_new()
+    for i in 0..s.len() {
+        let piece: str = s[i..i + 1]
+        chat_sse_feed(
+            mut st,
+            piece,
+            |s: str| { got_text.push(s.clone()) },
+            |s: str| { got_reason.push(s.clone()) },
+        )?
+        if chat_sse_done(st) {
+            break
+        }
+    }
+    chat_sse_feed(mut st, "\n", api_test_noop, api_test_noop)?
+    let result: StreamResult = chat_sse_finish(move st)
+    assert result.text == "answer"
+    assert result.reason == "think more"
+    assert result.reason_field == "reasoning_content"
+    assert got_text.len() == 1u64 && got_text[0] == "answer"
+    assert got_reason.len() == 2u64
+}
+
+// ============================================================================
+// Codex Responses API stream parsing
+// ============================================================================
+
+test "parse responses stream parses reasoning text calls and usage" {
+    let s: str = "event: response.reasoning_summary_text.delta\ndata: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"thinking...\"}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hello \"}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"world\"}\n\nevent: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_42\",\"name\":\"read\",\"arguments\":\"\"}}\n\nevent: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"output_index\":1,\"delta\":\"{\\\"path\\\":\\\"a.go\\\"}\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":120,\"output_tokens\":30,\"input_tokens_details\":{\"cached_tokens\":40}}}}\n"
+    let got_text: Vec<str> = []
+    let got_reason: Vec<str> = []
+    let result: StreamResult = parse_responses_stream_sse(
+        s,
+        |s: str| { got_text.push(s.clone()) },
+        |s: str| { got_reason.push(s.clone()) },
+    )?
+    assert result.text == "hello world"
+    assert result.reason == "thinking..."
+    assert result.reason_field == "reasoning"
+    assert result.calls.len() == 1u64
+    assert result.calls[0].id == "call_42"
+    assert result.calls[0].name == "read"
+    assert result.calls[0].args == "{\"path\":\"a.go\"}"
+    assert result.usage.input == 120
+    assert result.usage.output == 30
+    assert result.usage.cached == 40
+    assert result.usage.last_input == 120
+    assert got_text.len() == 2u64 && got_text[0] == "hello " && got_text[1] == "world"
+    assert got_reason.len() == 1u64 && got_reason[0] == "thinking..."
+}
+
+test "parse responses stream failed and error events" {
+    let s1: str = "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"quota exceeded\"}}}\n"
+    let err1: str = try {
+        let _ = parse_responses_stream_sse(s1, api_test_noop, api_test_noop)?
+        ""
+    } catch {
+        err => err.text()
+    }
+    assert err1 == "quota exceeded"
+
+    let s2: str = "data: {\"type\":\"response.failed\"}\n"
+    let err2: str = try {
+        let _ = parse_responses_stream_sse(s2, api_test_noop, api_test_noop)?
+        ""
+    } catch {
+        err => err.text()
+    }
+    assert err2 == "response failed"
+
+    let s3: str = "data: {\"type\":\"error\",\"message\":\"boom\"}\n"
+    let err3: str = try {
+        let _ = parse_responses_stream_sse(s3, api_test_noop, api_test_noop)?
+        ""
+    } catch {
+        err => err.text()
+    }
+    assert err3 == "boom"
+
+    let s4: str = "data: {\"type\":\"error\"}\n"
+    let err4: str = try {
+        let _ = parse_responses_stream_sse(s4, api_test_noop, api_test_noop)?
+        ""
+    } catch {
+        err => err.text()
+    }
+    assert err4 == "stream error"
+}
+
+test "responses sse state streams incremental chunks" {
+    let s: str = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_9\",\"type\":\"function_call\",\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\\\"pwd\\\"}\"}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n"
+    let got_text: Vec<str> = []
+    let st: ResponsesSseState = responses_sse_new()
+    for i in 0..s.len() {
+        let piece: str = s[i..i + 1]
+        responses_sse_feed(mut st, piece, |s: str| { got_text.push(s.clone()) }, api_test_noop)?
+    }
+    responses_sse_feed(mut st, "\n", api_test_noop, api_test_noop)?
+    let result: StreamResult = responses_sse_finish(move st)
+    assert result.text == "hi"
+    assert got_text.len() == 1u64 && got_text[0] == "hi"
+    assert result.calls.len() == 1u64
+    assert result.calls[0].id == "fc_9"
+    assert result.calls[0].name == "bash"
+    assert result.calls[0].args == "{\"cmd\":\"pwd\"}"
+    assert result.usage.input == 5 && result.usage.output == 2
+}
+
+// ============================================================================
+// Bodies, schemas and cache control
+// ============================================================================
+
+test "chat body effort off omits reasoning effort" {
+    let body_off: std.json.Value = chat_body(Config { model: "m", effort: "off" }, [], [], "")
+    assert !j_has(body_off, "reasoning_effort")
+    let body_none: std.json.Value = chat_body(Config { model: "m", effort: "none" }, [], [], "")
+    assert !j_has(body_none, "reasoning_effort")
+    let body_high: std.json.Value = chat_body(Config { model: "m", effort: "high" }, [], [], "")
+    assert j_get_str(body_high, "reasoning_effort") == "high"
+    assert j_get_str(body_high, "model") == "m"
+    assert j_get_bool(body_high, "stream")
+    let so: std.json.Value = api_test_obj_get(body_high, "stream_options")
+    assert j_get_bool(so, "include_usage")
+}
+
+test "messages for and chat body tool choice" {
+    let history: Vec<std.json.Value> = [j_obj([("role", j_str("user")), ("content", j_str("hi"))])]
+    let msgs: Vec<std.json.Value> = messages_for(history, "sys prompt")
+    assert msgs.len() == 2u64
+    assert j_get_str(msgs[0], "role") == "system"
+    assert j_get_str(msgs[0], "content") == "sys prompt"
+    assert j_get_str(msgs[1], "role") == "user"
+    let schemas: Vec<std.json.Value> = [j_obj([("type", j_str("function"))])]
+    let body: std.json.Value = chat_body(Config { model: "m" }, msgs, schemas, "auto")
+    assert j_get_str(body, "tool_choice") == "auto"
+    assert j_has(body, "tools")
+    let body2: std.json.Value = chat_body(Config { model: "m" }, msgs, schemas, "")
+    assert !j_has(body2, "tool_choice")
+}
+
+test "tool schemas built-in and raw" {
+    let t: ToolDef = ToolDef {
+        name: "bash",
+        desc: "run a command",
+        params: [
+            ParamDef { name: "command", typ: "string", desc: "cmd", req: true },
+            ParamDef { name: "timeout", typ: "integer", desc: "secs", req: false },
+        ],
+        read_only: false,
+        raw_schema: .None,
+    }
+    let schema: std.json.Value = tool_params_schema(t)
+    assert j_get_str(schema, "type") == "object"
+    let props: std.json.Value = api_test_obj_get(schema, "properties")
+    let p0: std.json.Value = api_test_obj_get(props, "command")
+    assert j_get_str(p0, "type") == "string"
+    assert j_get_str(p0, "description") == "cmd"
+    let req: std.json.Value = api_test_obj_get(schema, "required")
+    assert req.is_array() && req.len() == 1u64
+    assert (api_test_arr_get(req, 0u64).as_str() ?? "") == "command"
+
+    let empty_params: ToolDef = ToolDef { name: "noop", desc: "none" }
+    let empty_schema: std.json.Value = tool_params_schema(empty_params)
+    assert api_test_obj_get(empty_schema, "required").is_null()
+
+    let schemas: Vec<std.json.Value> = tool_schemas_for([t.clone()])
+    assert schemas.len() == 1u64
+    assert j_get_str(schemas[0], "type") == "function"
+    let fn_obj: std.json.Value = api_test_obj_get(schemas[0], "function")
+    assert j_get_str(fn_obj, "name") == "bash"
+    assert j_get_str(fn_obj, "description") == "run a command"
+    assert j_get_str(api_test_obj_get(fn_obj, "parameters"), "type") == "object"
+
+    let rschemas: Vec<std.json.Value> = responses_tool_schemas_for([t.clone()])
+    assert rschemas.len() == 1u64
+    assert j_get_str(rschemas[0], "type") == "function"
+    assert j_get_str(rschemas[0], "name") == "bash"
+    assert !j_has(rschemas[0], "function")
+    let params_obj: std.json.Value = api_test_obj_get(api_test_obj_get(rschemas[0], "parameters"), "properties")
+    assert !api_test_obj_get(params_obj, "command").is_null()
+
+    let raw_schema: std.json.Value = j_obj([
+        ("type", j_str("object")),
+        ("properties", j_empty_obj()),
+        ("custom", j_str("kept")),
+    ])
+    let mcp: ToolDef = ToolDef {
+        name: "mcp_demo_echo",
+        desc: "echo",
+        params: [],
+        raw_schema: .Some(raw_schema),
+    }
+    let mcp_schema: std.json.Value = tool_params_schema(mcp)
+    assert j_get_str(mcp_schema, "custom") == "kept"
+    assert !j_has(mcp_schema, "required")
+}
+
+test "prompt cache control applies to claude and openrouter gemini" {
+    let msgs: Vec<std.json.Value> = [
+        j_obj([("role", j_str("system")), ("content", j_str("sys prompt"))]),
+        j_obj([("role", j_str("user")), ("content", j_str("first"))]),
+        j_obj([("role", j_str("assistant")), ("content", j_str("reply"))]),
+        j_obj([("role", j_str("user")), ("content", j_str("second"))]),
+    ]
+    assert !needs_cache_control(Config { provider: "opencode", model: "deepseek-v4.1-flash" })
+    assert needs_cache_control(Config { provider: "openrouter", model: "anthropic/claude-sonnet-4" })
+    assert needs_cache_control(Config { provider: "opencode", model: "claude-sonnet-4" })
+    assert needs_cache_control(Config { provider: "openrouter", model: "google/gemini-2.5-pro" })
+    assert !needs_cache_control(Config { provider: "opencode", model: "google/gemini-2.5-pro" })
+
+    let plain: Vec<std.json.Value> = apply_cache_control(
+        Config { provider: "opencode", model: "deepseek-v4.1-flash" }, msgs,
+    )
+    let plain_content: std.json.Value = api_test_obj_get(plain[0], "content")
+    assert plain_content.is_str()
+
+    let cached: Vec<std.json.Value> = apply_cache_control(
+        Config { provider: "openrouter", model: "anthropic/claude-sonnet-4" }, msgs,
+    )
+    let sys_parts: std.json.Value = api_test_obj_get(cached[0], "content")
+    assert sys_parts.is_array() && sys_parts.len() == 1u64
+    let sys_part: std.json.Value = api_test_arr_get(sys_parts, 0u64)
+    assert j_get_str(sys_part, "type") == "text"
+    assert j_get_str(api_test_obj_get(sys_part, "cache_control"), "type") == "ephemeral"
+    let prev_parts: std.json.Value = api_test_obj_get(cached[2], "content")
+    assert prev_parts.is_array() && prev_parts.len() == 1u64
+    let prev_part: std.json.Value = api_test_arr_get(prev_parts, 0u64)
+    assert j_get_str(api_test_obj_get(prev_part, "cache_control"), "type") == "ephemeral"
+    // Original messages are not mutated.
+    assert api_test_obj_get(msgs[0], "content").is_str()
+}
+
+test "responses body and input translation" {
+    let history: Vec<std.json.Value> = [
+        j_obj([("role", j_str("system")), ("content", j_str("sys prompt"))]),
+        j_obj([("role", j_str("user")), ("content", j_str("list files"))]),
+        j_obj([
+            ("role", j_str("assistant")),
+            ("content", j_str("checking")),
+            ("tool_calls", j_list([
+                j_obj([
+                    ("id", j_str("call_1")),
+                    ("type", j_str("function")),
+                    ("function", j_obj([
+                        ("name", j_str("bash")),
+                        ("arguments", j_str("{\"command\":\"ls\"}")),
+                    ])),
+                ]),
+            ])),
+        ]),
+        j_obj([("role", j_str("tool")), ("tool_call_id", j_str("call_1")), ("content", j_str("a.go\n"))]),
+    ]
+    let tool: ToolDef = ToolDef {
+        name: "bash",
+        desc: "run",
+        params: [ParamDef { name: "command", typ: "string", desc: "cmd", req: true }],
+    }
+    let cfg: Config = Config { provider: "codex", model: "gpt-6.3-astra", effort: "high" }
+    let body: std.json.Value = responses_body(cfg, history, responses_tool_schemas_for([tool]), "")
+    assert j_get_str(body, "instructions") == "sys prompt"
+    assert j_has(body, "store") && !j_get_bool(body, "store")
+    assert j_get_bool(body, "stream")
+    assert j_get_bool(body, "parallel_tool_calls")
+    assert j_get_str(body, "tool_choice") == "auto"
+    let reasoning: std.json.Value = api_test_obj_get(body, "reasoning")
+    assert j_get_str(reasoning, "effort") == "high"
+    assert j_get_str(reasoning, "summary") == "auto"
+    assert j_has(body, "include")
+    let input: std.json.Value = api_test_obj_get(body, "input")
+    assert input.is_array() && input.len() == 4u64
+    assert j_get_str(api_test_arr_get(input, 0u64), "role") == "user"
+    assert j_get_str(api_test_arr_get(input, 1u64), "role") == "assistant"
+    let fc: std.json.Value = api_test_arr_get(input, 2u64)
+    assert j_get_str(fc, "type") == "function_call"
+    assert j_get_str(fc, "call_id") == "call_1"
+    assert j_get_str(fc, "name") == "bash"
+    assert j_get_str(fc, "arguments") == "{\"command\":\"ls\"}"
+    let fco: std.json.Value = api_test_arr_get(input, 3u64)
+    assert j_get_str(fco, "type") == "function_call_output"
+    assert j_get_str(fco, "call_id") == "call_1"
+    assert j_get_str(fco, "output") == "a.go\n"
+}
+
+test "responses input multimodal image parts" {
+    let msg: std.json.Value = j_obj([
+        ("role", j_str("user")),
+        ("content", j_list([
+            j_obj([("type", j_str("text")), ("text", j_str("check image"))]),
+            j_obj([
+                ("type", j_str("image_url")),
+                ("image_url", j_obj([("url", j_str("data:image/png;base64,AAAA"))])),
+            ]),
+        ])),
+    ])
+    let (instructions, input): (str, Vec<std.json.Value>) = responses_input([msg])
+    assert instructions == ""
+    assert input.len() == 1u64
+    let parts: std.json.Value = api_test_obj_get(input[0], "content")
+    assert parts.is_array() && parts.len() == 2u64
+    assert j_get_str(api_test_arr_get(parts, 1u64), "type") == "input_image"
+    assert j_get_str(api_test_arr_get(parts, 1u64), "image_url") == "data:image/png;base64,AAAA"
+}
+
+// ============================================================================
+// Model lists / caching
+// ============================================================================
+
+test "fallback models and default catalogs" {
+    let cline: Vec<ModelInfo> = clinepass_default_models()
+    assert cline.len() == 14u64
+    assert cline[0].id == "cline-pass/deepseek-v4.1-flash"
+    assert cline[0].name == "DeepSeek V4.1 Flash"
+
+    let codex: Vec<ModelInfo> = codex_default_models()
+    assert codex.len() == 6u64
+    assert codex[0].id == "gpt-6.3-astra"
+    assert codex[0].levels.len() == 5u64
+    assert codex[3].id == "gpt-6-luna"
+    assert codex[3].levels.len() == 4u64
+
+    let grok: Vec<ModelInfo> = supergrok_default_models()
+    assert grok.len() == 4u64
+    assert grok[0].id == "grok-4.7"
+
+    let cp_fb: Vec<ModelInfo> = fallback_models(Config {
+        provider: "clinepass",
+        base_url: "https://api.cline.bot/api/v1",
+    })
+    assert cp_fb.len() == 14u64
+    let codex_fb: Vec<ModelInfo> = fallback_models(Config {
+        provider: "codex",
+        base_url: "https://chatgpt.com/backend-api/codex",
+    })
+    assert codex_fb.len() == 6u64
+    let grok_fb: Vec<ModelInfo> = fallback_models(Config {
+        provider: "supergrok",
+        base_url: "https://cli-chat-proxy.grok.com/v1",
+    })
+    assert grok_fb.len() == 4u64
+    let none_fb: Vec<ModelInfo> = fallback_models(Config { provider: "other", base_url: "http://local.test" })
+    assert none_fb.is_empty()
+}
+
+test "parse reasoning levels handles strings and objects" {
+    let raw: Vec<std.json.Value> = [
+        j_str(" low "),
+        j_obj([("effort", j_str("high"))]),
+        j_str(""),
+        j_obj([("effort", j_str("  "))]),
+        j_int(3),
+    ]
+    let levels: Vec<str> = parse_reasoning_levels(raw)
+    assert levels.len() == 2u64
+    assert levels[0] == "low"
+    assert levels[1] == "high"
+}
+
+test "thinking levels from models" {
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move stub_cfg), std.sys.Env.Empty, std.sys.Clock.Test } {
+        http.ClientStubCtrl.on_get(
+            "/models",
+            200u16,
+            "{\"data\":[{\"id\":\"deepseek-v4.1-flash\",\"capabilities\":{\"reasoning\":{\"supported\":true,\"effort\":[\"low\",\"high\"]}}},{\"id\":\"gpt-x\",\"capabilities\":{\"reasoning\":{\"supported\":true,\"effort\":[\"none\",\"max\"]}}},{\"id\":\"mix\",\"capabilities\":{\"reasoning\":{\"supported\":true,\"effort\":[\"none\",\"low\",\"off\",\"high\"]}}}]}",
+        )
+        let cfg: Config = Config {
+            provider: "opencode",
+            base_url: "http://local.test",
+            model: "deepseek-v4.1-flash",
+            effort: "high",
+        }
+        let cache: Map<str, Vec<ModelInfo>> = Map.new()
+        let models: Vec<ModelInfo> = list_models(cfg, "", mut cache)?
+        assert models.len() == 3u64
+        assert api_test_strs_eq(model_levels(cfg, cache), ["off", "low", "high"])
+        let gpt: Config = Config {
+            provider: "opencode",
+            base_url: "http://local.test",
+            model: "gpt-x",
+            effort: "high",
+        }
+        assert api_test_strs_eq(model_levels(gpt, cache), ["off", "max"])
+        let mix: Config = Config {
+            provider: "opencode",
+            base_url: "http://local.test",
+            model: "mix",
+            effort: "high",
+        }
+        assert api_test_strs_eq(model_levels(mix, cache), ["off", "low", "high"])
+        let other: Config = Config { base_url: "http://unknown", model: "x" }
+        assert api_test_strs_eq(model_levels(other, cache), [
+            "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent",
+        ])
+    }
+}
+
+test "list models extra fields headers and cache" {
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move stub_cfg), std.sys.Env.Empty, std.sys.Clock.Test } {
+        http.ClientStubCtrl.on_get(
+            "/models",
+            200u16,
+            "{\"object\":\"list\",\"data\":[{\"id\":\"plain\",\"name\":\"Plain Model\",\"capabilities\":{\"reasoning\":{\"supported\":true,\"effort\":[\"low\",\"high\"]}}},{\"id\":\"bare\",\"extra\":\"ignored\"},{\"id\":\"noreason\",\"name\":\"No Reason\",\"capabilities\":{\"reasoning\":{\"supported\":false}}}]}",
+        )
+        let cfg: Config = Config { base_url: "http://local.test", model: "plain", key: "test-key" }
+        let cache: Map<str, Vec<ModelInfo>> = Map.new()
+        let models: Vec<ModelInfo> = list_models(cfg, "", mut cache)?
+        assert models.len() == 3u64
+        assert models[0].id == "plain" && models[0].name == "Plain Model"
+        assert api_test_strs_eq(models[0].levels, ["low", "high"])
+        assert models[1].id == "bare" && models[1].name == "" && models[1].levels.len() == 0u64
+        assert models[2].id == "noreason" && models[2].name == "No Reason" && models[2].levels.len() == 0u64
+        assert api_test_strs_eq(model_levels(cfg, cache), ["off", "low", "high"])
+        let bare: Config = Config { base_url: "http://local.test", model: "bare" }
+        assert api_test_strs_eq(model_levels(bare, cache), [
+            "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent",
+        ])
+        assert api_test_strs_eq(model_cached_ids(cfg, cache), ["plain", "bare", "noreason"])
+
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert sent.len() == 1u64
+        assert sent[0].method == http.Method.Get
+        assert sent[0].url == "http://local.test/models"
+        assert sent[0].headers.get("Authorization") == .Some("Bearer test-key")
+        assert sent[0].headers.get("User-Agent") == .Some("mini/$VERSION")
+
+        // A failed refresh keeps the last successful list.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/models", 401u16, "unauthorized")
+        let err_text: str = try {
+            let _ = list_models(cfg, "", mut cache)?
+            ""
+        } catch {
+            err => err.text()
+        }
+        assert err_text.contains("401")
+        assert api_test_strs_eq(model_levels(cfg, cache), ["off", "low", "high"])
+    }
+}
+
+test "list models plain list and empty key no auth header" {
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move stub_cfg), std.sys.Env.Empty, std.sys.Clock.Test } {
+        http.ClientStubCtrl.on_get("/models", 200u16, "{\"data\":[{\"id\":\"m1\"},{\"id\":\"m2\"}]}")
+        let cfg: Config = Config { base_url: "http://local.test" }
+        let cache: Map<str, Vec<ModelInfo>> = Map.new()
+        let models: Vec<ModelInfo> = list_models(cfg, "", mut cache)?
+        assert models.len() == 2u64
+        assert models[0].id == "m1" && models[0].name == "" && models[0].levels.len() == 0u64
+        assert models[1].id == "m2"
+        let m1: Config = Config { base_url: "http://local.test", model: "m1" }
+        assert api_test_strs_eq(model_levels(m1, cache), [
+            "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent",
+        ])
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert sent.len() == 1u64
+        assert sent[0].headers.get("Authorization") is .None
+    }
+}
+
+test "list models 401 error clips body and bad json fails" {
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move stub_cfg), std.sys.Env.Empty, std.sys.Clock.Test } {
+        let body: str = api_test_repeat("x", 200u64)
+        body.push("TAIL")
+        http.ClientStubCtrl.on_get("/models", 401u16, body)
+        let cfg: Config = Config { base_url: "http://local.test", key: "k" }
+        let cache: Map<str, Vec<ModelInfo>> = Map.new()
+        let err_text: str = try {
+            let _ = list_models(cfg, "", mut cache)?
+            ""
+        } catch {
+            err => err.text()
+        }
+        assert err_text.contains("401")
+        assert err_text.contains(api_test_repeat("x", 200u64))
+        assert !err_text.contains("TAIL")
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/models", 200u16, "not json")
+        let err2: str = try {
+            let _ = list_models(cfg, "", mut cache)?
+            ""
+        } catch {
+            err => err.text()
+        }
+        assert !err2.is_empty()
+    }
+}
+
+test "list models codex visibility and client version query" {
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move stub_cfg), std.sys.Env.Empty, std.sys.Clock.Test } {
+        http.ClientStubCtrl.on_get(
+            "/models",
+            200u16,
+            "{\"models\":[{\"slug\":\"codex-auto-review\",\"display_name\":\"Codex Auto Review\",\"visibility\":\"hide\",\"supported_reasoning_levels\":[\"high\"]},{\"slug\":\"gpt-6.3-astra\",\"display_name\":\"GPT-6.3 Astra\",\"visibility\":\"list\",\"supported_reasoning_levels\":[{\"effort\":\"low\"},{\"effort\":\"high\"}]}]}",
+        )
+        let cfg: Config = Config {
+            provider: "codex",
+            base_url: "http://local.test",
+            model: "gpt-6.3-astra",
+            key: "tok",
+        }
+        let cache: Map<str, Vec<ModelInfo>> = Map.new()
+        let models: Vec<ModelInfo> = list_models(cfg, "acct_123", mut cache)?
+        assert models.len() == 1u64
+        assert models[0].id == "gpt-6.3-astra"
+        assert models[0].name == "GPT-6.3 Astra"
+        assert api_test_strs_eq(models[0].levels, ["low", "high"])
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert sent.len() == 1u64
+        assert sent[0].url.contains("/models?client_version=0.177.4")
+        assert sent[0].headers.get("Authorization") == .Some("Bearer tok")
+        assert sent[0].headers.get("ChatGPT-Account-Id") == .Some("acct_123")
+        assert sent[0].headers.get("OpenAI-Beta") == .Some("responses=experimental")
+    }
+}
+
+test "list models clinepass 404 falls back to default catalog" {
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move stub_cfg), std.sys.Env.Empty, std.sys.Clock.Test } {
+        http.ClientStubCtrl.on_get("/api/v1/models", 404u16, "not found")
+        let cfg: Config = Config {
+            provider: "clinepass",
+            base_url: "https://api.cline.bot/api/v1",
+        }
+        let cache: Map<str, Vec<ModelInfo>> = Map.new()
+        let models: Vec<ModelInfo> = list_models(cfg, "", mut cache)?
+        assert models.len() == 14u64
+        assert models[0].id == "cline-pass/deepseek-v4.1-flash"
+        let ids: Vec<str> = model_cached_ids(cfg, cache)
+        assert ids.len() == 14u64
+        assert ids[0] == "cline-pass/deepseek-v4.1-flash"
+    }
+}
+
+// ============================================================================
+// Provider headers
+// ============================================================================
+
+test "apply provider headers for built-in providers" {
+    provide { std.sys.Env.Empty } {
+        let codex: http.ClientRequest = apply_provider_headers(
+            http.ClientRequest.get("http://local.test"),
+            Config { provider: "codex", session: "sess-3" },
+            "tok-codex",
+            "acct-123",
+        )?
+        assert codex.headers.get("Authorization") == .Some("Bearer tok-codex")
+        assert codex.headers.get("ChatGPT-Account-Id") == .Some("acct-123")
+        assert codex.headers.get("OpenAI-Beta") == .Some("responses=experimental")
+        assert codex.headers.get("originator") == .Some("codex_cli_rs")
+        assert codex.headers.get("session_id") == .Some("sess-3")
+        assert codex.headers.get("User-Agent") == .Some("mini/$VERSION")
+
+        let opencode: http.ClientRequest = apply_provider_headers(
+            http.ClientRequest.get("http://local.test"),
+            Config { provider: "opencode", session: "op-sess-1" },
+            "tok-oc",
+            "",
+        )?
+        assert opencode.headers.get("X-Title") == .Some("mini")
+        assert opencode.headers.get("x-opencode-session") == .Some("op-sess-1")
+        assert opencode.headers.get("Authorization") == .Some("Bearer tok-oc")
+
+        let clinepass: http.ClientRequest = apply_provider_headers(
+            http.ClientRequest.get("http://local.test"),
+            Config { provider: "clinepass" },
+            "cp-key",
+            "",
+        )?
+        assert clinepass.headers.get("X-Response-Format") == .Some("openai")
+        assert clinepass.headers.get("X-Title") == .Some("mini")
+
+        let grok: http.ClientRequest = apply_provider_headers(
+            http.ClientRequest.get("http://local.test"),
+            Config { provider: "supergrok" },
+            "tok-grok",
+            "",
+        )?
+        assert grok.headers.get("x-grok-client-identifier") == .Some("grok-shell")
+        assert grok.headers.get("x-grok-client-version") == .Some("1.0.106")
+        assert grok.headers.get("User-Agent") == .Some("xai-grok-cli")
+        assert grok.headers.get("Authorization") == .Some("Bearer tok-grok")
+
+        let openrouter: http.ClientRequest = apply_provider_headers(
+            http.ClientRequest.get("http://local.test"),
+            Config { provider: "openrouter" },
+            "",
+            "",
+        )?
+        assert openrouter.headers.get("X-Title") == .Some("mini")
+        assert openrouter.headers.get("HTTP-Referer") == .Some("https://github.com/arnavprabhu/mini")
+        assert openrouter.headers.get("Authorization") is .None
+
+        let custom: http.ClientRequest = apply_provider_headers(
+            http.ClientRequest.get("http://local.test"),
+            Config { provider: "custom" },
+            "",
+            "",
+        )?
+        assert custom.headers.get("X-Title") == .Some("mini")
+    }
+}
+
+test "apply provider headers honors grok version env override" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("MINI_GROK_VERSION", "9.9.9")
+        let grok: http.ClientRequest = apply_provider_headers(
+            http.ClientRequest.get("http://local.test"),
+            Config { provider: "supergrok" },
+            "tok",
+            "",
+        )?
+        assert grok.headers.get("x-grok-client-version") == .Some("9.9.9")
+    }
+}
+
+// ============================================================================
+// Live HTTP streaming via Client.Stub
+// ============================================================================
+
+test "stream chat with tools sends auth header" {
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move stub_cfg), std.sys.Env.Empty, std.sys.Clock.Test } {
+        http.ClientStubCtrl.on_post(
+            "/chat/completions",
+            200u16,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
+        )
+        let cfg0: Config = Config {
+            base_url: "http://local.test",
+            model: "m",
+            effort: "off",
+            key: "",
+        }
+        let r0: StreamResult = stream_chat_with_tools(
+            cfg0, "", "sys prompt", [], [], api_test_noop, api_test_noop,
+        )?
+        assert r0.text == "ok"
+        let cfg1: Config = Config {
+            base_url: "http://local.test",
+            model: "m",
+            effort: "off",
+            key: "secret-key",
+        }
+        let r1: StreamResult = stream_chat_with_tools(
+            cfg1, "", "sys prompt", [], [], api_test_noop, api_test_noop,
+        )?
+        assert r1.text == "ok"
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert sent.len() == 2u64
+        assert sent[0].headers.get("Authorization") is .None
+        assert sent[1].headers.get("Authorization") == .Some("Bearer secret-key")
+        assert sent[0].url == "http://local.test/chat/completions"
+        assert sent[0].method == http.Method.Post
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "stream chat with tools streaming callbacks and chunked utf8" {
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty().with_chunk_size(1u64)
+    provide { http.Client.Stub(move stub_cfg), std.sys.Env.Empty, std.sys.Clock.Test } {
+        http.ClientStubCtrl.on_post(
+            "/chat/completions",
+            200u16,
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hé\"}}]}\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"llo 😀\"}}]}\ndata: [DONE]\n\n",
+        )
+        let got_text: Vec<str> = []
+        let cfg: Config = Config {
+            base_url: "http://local.test",
+            model: "m",
+            effort: "off",
+        }
+        let result: StreamResult = stream_chat_with_tools(
+            cfg,
+            "",
+            "sys",
+            [j_obj([("role", j_str("user")), ("content", j_str("hi"))])],
+            [],
+            |s: str| { got_text.push(s.clone()) },
+            api_test_noop,
+        )?
+        assert result.text == "héllo 😀"
+        assert got_text.len() == 2u64 && got_text[0] == "hé" && got_text[1] == "llo 😀"
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "stream chat with tools codex responses path headers and body" {
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move stub_cfg), std.sys.Env.Empty, std.sys.Clock.Test } {
+        http.ClientStubCtrl.on_post(
+            "/responses",
+            200u16,
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":9,\"output_tokens\":3}}}\n",
+        )
+        let cfg: Config = Config {
+            provider: "codex",
+            base_url: "http://local.test",
+            model: "gpt-6.3-astra",
+            effort: "high",
+            key: "tok",
+            session: "s1",
+        }
+        let result: StreamResult = stream_chat_with_tools(
+            cfg,
+            "acct_stream",
+            "sys prompt",
+            [j_obj([("role", j_str("user")), ("content", j_str("hi"))])],
+            [],
+            api_test_noop,
+            api_test_noop,
+        )?
+        assert result.text == "hello"
+        assert result.usage.input == 9 && result.usage.output == 3
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert sent.len() == 1u64
+        assert sent[0].url == "http://local.test/responses"
+        assert sent[0].headers.get("Authorization") == .Some("Bearer tok")
+        assert sent[0].headers.get("ChatGPT-Account-Id") == .Some("acct_stream")
+        assert sent[0].headers.get("OpenAI-Beta") == .Some("responses=experimental")
+        assert sent[0].headers.get("Accept") == .Some("text/event-stream")
+        assert sent[0].headers.get("session_id") == .Some("s1")
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "stream 429 inference cap fails fast without retry" {
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move stub_cfg), std.sys.Env.Empty, std.sys.Clock.Test } {
+        http.ClientStubCtrl.on_post(
+            "/chat/completions",
+            429u16,
+            "{\"error\":{\"code\":\"INFERENCE_CAP_ERROR\",\"message\":\"monthly ClinePass cap reached\"}}",
+        )
+        let cfg: Config = Config {
+            provider: "clinepass",
+            base_url: "http://local.test",
+            model: "m",
+            effort: "off",
+            key: "plain-key",
+        }
+        let err_text: str = try {
+            let _ = stream_chat_with_tools(cfg, "", "sys", [], [], api_test_noop, api_test_noop)?
+            ""
+        } catch {
+            err => err.text()
+        }
+        assert err_text.contains("429")
+        assert err_text.contains("INFERENCE_CAP_ERROR")
+        assert http.ClientStubCtrl.request_count() == 1u64
+        assert std.sys.Clock.TestControl.reading() == 0u64
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "stream retryable status retries then succeeds" {
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move stub_cfg), std.sys.Env.Empty, std.sys.Clock.Test } {
+        // First route matches and fails 500; second identical route is not reached until first removed.
+        http.ClientStubCtrl.on_post("/chat/completions", 500u16, "server error")
+        let cfg: Config = Config {
+            base_url: "http://local.test",
+            model: "m",
+            effort: "off",
+        }
+        let err_text: str = try {
+            // All four attempts see the 500 route; the error names the clipped HTTP status.
+            let _ = stream_chat_with_tools(cfg, "", "sys", [], [], api_test_noop, api_test_noop)?
+            ""
+        } catch {
+            err => err.text()
+        }
+        assert err_text.contains("500")
+        assert err_text.contains("server error")
+        assert http.ClientStubCtrl.request_count() == 4u64
+        // Three retry sleeps of 1s, 2s, 4s against Clock.Test.
+        assert std.sys.Clock.TestControl.reading() == 7_000_000_000u64
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "complete chat uses chat completions and returns text and usage" {
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move stub_cfg), std.sys.Env.Empty, std.sys.Clock.Test } {
+        http.ClientStubCtrl.on_post(
+            "/chat/completions",
+            200u16,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3,\"prompt_tokens_details\":{\"cached_tokens\":2}}}\ndata: [DONE]\n\n",
+        )
+        let cfg: Config = Config {
+            base_url: "http://local.test",
+            model: "m",
+            effort: "off",
+            key: "k",
+        }
+        let msgs: Vec<std.json.Value> = [
+            j_obj([("role", j_str("system")), ("content", j_str("sys"))]),
+            j_obj([("role", j_str("user")), ("content", j_str("question"))]),
+        ]
+        let (text, usage): (str, Usage) = complete_chat(cfg, "", msgs)?
+        assert text == "done"
+        assert usage.input == 7 && usage.output == 3 && usage.cached == 2
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert sent.len() == 1u64
+        assert sent[0].url == "http://local.test/chat/completions"
+        assert sent[0].headers.get("Content-Type") == .Some("application/json")
+    }
+}
+
+test "complete chat codex responses path" {
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move stub_cfg), std.sys.Env.Empty, std.sys.Clock.Test } {
+        http.ClientStubCtrl.on_post(
+            "/responses",
+            200u16,
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"answer\"}\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":11,\"output_tokens\":4,\"input_tokens_details\":{\"cached_tokens\":6}}}}\n",
+        )
+        let cfg: Config = Config {
+            provider: "codex",
+            base_url: "http://local.test",
+            model: "gpt-6.3-astra",
+            effort: "high",
+            key: "tok",
+        }
+        let msgs: Vec<std.json.Value> = [
+            j_obj([("role", j_str("system")), ("content", j_str("sys"))]),
+            j_obj([("role", j_str("user")), ("content", j_str("question"))]),
+        ]
+        let (text, usage): (str, Usage) = complete_chat(cfg, "acct", msgs)?
+        assert text == "answer"
+        assert usage.input == 11 && usage.output == 4 && usage.cached == 6
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert sent[0].url == "http://local.test/responses"
+        assert sent[0].headers.get("Accept") == .Some("text/event-stream")
+    }
+}

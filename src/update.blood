@@ -1,0 +1,464 @@
+namespace mini
+
+// ============================================================================
+// Self-updater (port of update.go)
+// ============================================================================
+
+pub const UPDATE_API_URL: str = "https://api.github.com/repos/arnavprabhu/mini/releases/latest"
+pub const UPDATE_DOWNLOAD_URL: str = "https://github.com/arnavprabhu/mini/releases"
+pub const UPDATE_CHECK_TTL_SECS: i64 = 21_600
+pub const UPDATE_CHECK_WAIT_MS: u64 = 350u64
+
+/// Runtime configuration for update checks (replaceable in tests).
+@derive(Eq, Show)
+pub struct UpdateConfig {
+    pub api_url: str = UPDATE_API_URL
+    pub download_url: str = UPDATE_DOWNLOAD_URL
+    pub check_ttl_secs: i64 = UPDATE_CHECK_TTL_SECS
+    pub check_wait_ms: u64 = UPDATE_CHECK_WAIT_MS
+    pub fetch_timeout_ms: u64 = 15_000u64
+    pub version: str = VERSION
+    /// Optional cache file override; empty uses update_cache_path().
+    pub cache_path: str = ""
+    /// Optional wall-clock override (Unix seconds); negative uses std.sys.Clock.
+    pub now_unix: i64 = -1i64
+}
+
+pub fn UpdateConfig.default() -> UpdateConfig {
+    UpdateConfig {}
+}
+
+/// Cached update check loaded from disk.
+@derive(Eq, Show)
+pub struct UpdateCache {
+    pub latest: str = ""
+    pub checked_at: i64 = 0i64
+}
+
+/// Parsed semantic version tuple: (major, minor, patch, prerelease, valid).
+pub fn parse_semver(v: str) -> (i64, i64, i64, str, bool) {
+    let v0 = v.trim()
+    let v1 = trim_prefix(v0, "v")
+    let plus = find_idx_or(v1, "+", v1.len())
+    let v2: str = if plus < v1.len() { update_owned_slice(v1, 0u64, plus) } else { v1 }
+    let dash = find_idx_or(v2, "-", v2.len())
+    let pre = ""
+    let core: str = if dash < v2.len() {
+        let pre_part = update_owned_slice(v2, dash + 1u64, v2.len())
+        pre = pre_part
+        update_owned_slice(v2, 0u64, dash)
+    } else {
+        v2
+    }
+    let parts = std.text.split(core, ".")
+    if parts.len() != 3u64 { return (0i64, 0i64, 0i64, "", false) }
+    let a = update_parse_i64_opt(parts[0])
+    let b = update_parse_i64_opt(parts[1])
+    let c = update_parse_i64_opt(parts[2])
+    if a is .None || b is .None || c is .None {
+        return (0i64, 0i64, 0i64, "", false)
+    }
+    let av = a ?? 0i64
+    let bv = b ?? 0i64
+    let cv = c ?? 0i64
+    if av < 0i64 || bv < 0i64 || cv < 0i64 {
+        return (0i64, 0i64, 0i64, "", false)
+    }
+    (av, bv, cv, pre, true)
+}
+
+priv fn update_owned_slice(s: str, a: u64, b: u64) -> str {
+    let v: view str = s[a..b]
+    v.to_owned()
+}
+
+priv fn update_parse_i64_opt(s: str) -> Option<i64> {
+    try { .Some(std.text.parse_i64(s)?) } catch { _ => .None }
+}
+
+priv fn find_idx_or(s: str, needle: str, def: u64) -> u64 {
+    try { s.find(needle)? } catch { std.NotFound { .. } => def }
+}
+
+/// Returns whether latest is strictly newer than current. Invalid semver (e.g. "dev")
+/// compares as not newer.
+pub fn version_newer(latest: str, current: str) -> bool {
+    let (la, lb, lc, lpre, lok) = parse_semver(latest)
+    let (ca, cb, cc, cpre, cok) = parse_semver(current)
+    if !lok || !cok { return false }
+    if la != ca { return la > ca }
+    if lb != cb { return lb > cb }
+    if lc != cc { return lc > cc }
+    if !cpre.is_empty() && lpre.is_empty() { return true }
+    if cpre.is_empty() && !lpre.is_empty() { return false }
+    lpre > cpre
+}
+
+/// Returns the GitHub release asset filename for an OS/architecture pair.
+pub fn update_asset_name(os_name: str, arch_name: str) -> str fails { MiniError } {
+    if os_name == "darwin" || os_name == "linux" {
+        if arch_name == "arm64" || arch_name == "amd64" {
+            return "mini-$os_name-$arch_name"
+        }
+    } else if os_name == "windows" {
+        if arch_name == "arm64" || arch_name == "amd64" {
+            return "mini-windows-$arch_name.exe"
+        }
+    }
+    fail err_msg("unsupported platform $os_name/$arch_name")
+}
+
+pub fn host_os_name() -> str {
+    match std.os.target() {
+        .Linux => "linux",
+        .MacOs => "darwin",
+        .Windows => "windows",
+        .Wasm => "wasm",
+    }
+}
+
+pub fn host_arch_name() -> str {
+    match std.os.host_arch_raw() {
+        .Some(.X86_64) => "amd64",
+        .Some(.Aarch64) => "arm64",
+        .None => "unknown",
+    }
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let n = s.len()
+    while n > 0u64 && s.byte(n - 1u64) == '/' {
+        n -= 1u64
+    }
+    if n == s.len() { s.clone() } else { update_owned_slice(s, 0u64, n) }
+}
+
+/// Returns the base release URL, honoring MINI_DOWNLOAD_URL.
+pub fn update_base_download_url() -> str needs { std.sys.Env } {
+    update_base_download_url_with(UpdateConfig.default())
+}
+
+pub fn update_base_download_url_with(cfg: UpdateConfig) -> str needs { std.sys.Env } {
+    let u = if cfg.download_url.is_empty() { UPDATE_DOWNLOAD_URL.clone() } else { cfg.download_url.clone() }
+    if std.sys.Env.var("MINI_DOWNLOAD_URL") is .Some(env) {
+        let trimmed = env.trim()
+        if !trimmed.is_empty() { u = trimmed }
+    }
+    trim_trailing_slashes(u)
+}
+
+/// Returns ~/.local/share/mini/update-check.json.
+pub fn update_cache_path() -> str needs { std.sys.Env } {
+    let home = home_dir()
+    let p1 = path_join(home, ".local")
+    let p2 = path_join(p1, "share")
+    let p3 = path_join(p2, "mini")
+    path_join(p3, "update-check.json")
+}
+
+priv fn cfg_cache_path(cfg: UpdateConfig) -> str needs { std.sys.Env } {
+    if cfg.cache_path.is_empty() { update_cache_path() } else { cfg.cache_path.clone() }
+}
+
+priv fn cfg_now_unix(cfg: UpdateConfig) -> i64 needs { std.sys.Clock } {
+    if cfg.now_unix >= 0i64 { cfg.now_unix } else { now_unix_secs() }
+}
+
+/// Reads the cached update check; missing or invalid returns the zero value.
+pub fn update_read_cache() -> UpdateCache needs { std.sys.Fs, std.sys.Env } {
+    update_read_cache_at(UpdateConfig.default())
+}
+
+pub fn update_read_cache_at(cfg: UpdateConfig) -> UpdateCache needs { std.sys.Fs, std.sys.Env } {
+    let path = cfg_cache_path(cfg)
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return UpdateCache {},
+        std.Malformed { .. } => return UpdateCache {},
+    }
+    let val: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return UpdateCache {},
+    }
+    UpdateCache {
+        latest: j_get_str(val, "latest"),
+        checked_at: j_get_i64(val, "checked_at"),
+    }
+}
+
+/// Writes the update check cache atomically.
+pub fn update_write_cache(c: UpdateCache) -> () needs { std.sys.Fs, std.sys.Random, std.sys.Env } fails { MiniError } {
+    update_write_cache_at(UpdateConfig.default(), c)?
+}
+
+pub fn update_write_cache_at(cfg: UpdateConfig, c: UpdateCache) -> () needs { std.sys.Fs, std.sys.Random, std.sys.Env } fails { MiniError } {
+    let path = cfg_cache_path(cfg)
+    let val = j_obj([
+        ("latest", j_str(c.latest)),
+        ("checked_at", j_int(c.checked_at)),
+    ])
+    let data = "${j_encode(val)}\n"
+    let bytes = std.bytes.of_str(data)
+    write_file_atomic_mode(path, bytes.view_of(), 0o644u32)?
+}
+
+/// Finds the expected lowercase SHA-256 hex digest for asset in checksums.txt.
+pub fn parse_checksum(data: str, asset: str) -> str fails { MiniError } {
+    let normalized = data.replace("\r", "")
+    let lines = std.text.split(normalized, "\n")
+    for line in lines {
+        let fields = std.text.split_whitespace(line)
+        if fields.len() >= 2u64 && fields[1] == asset {
+            return ascii_lower(fields[0])
+        }
+    }
+    fail err_msg("checksums.txt has no entry for $asset")
+}
+
+/// Returns the latest release tag from GitHub (API with redirect fallback).
+pub fn fetch_latest_version(cfg: UpdateConfig) -> str needs { http.Client, std.sys.Env } fails { MiniError } {
+    fetch_latest_version_with_timeout(cfg, cfg.fetch_timeout_ms)?
+}
+
+pub fn fetch_latest_version_with_timeout(cfg: UpdateConfig, timeout_ms: u64) -> str needs { http.Client, std.sys.Env } fails { MiniError } {
+    let tag = fetch_latest_from_api(cfg, timeout_ms) ?? ""
+    if !tag.is_empty() { return tag }
+    fetch_latest_from_redirect(cfg, timeout_ms)?
+}
+
+/// Queries the GitHub latest-release JSON API.
+pub fn fetch_latest_from_api(cfg: UpdateConfig, timeout_ms: u64) -> str needs { http.Client } fails { MiniError } {
+    if cfg.api_url.is_empty() { fail err_msg("API URL empty") }
+    let resp = http_get_bytes(cfg.api_url, timeout_ms, 65_536u64)?
+    if resp.status != 200u16 { fail err_msg("HTTP ${resp.status}") }
+    let text = std.text.from_utf8_lossy(resp.body.view_of())
+    let val: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail err_msg("invalid JSON"),
+    }
+    let tag = j_get_str(val, "tag_name").trim()
+    if tag.is_empty() { fail err_msg("empty tag_name") }
+    tag
+}
+
+/// Resolves <downloadURL>/latest without following redirects to read the tag.
+pub fn fetch_latest_from_redirect(cfg: UpdateConfig, timeout_ms: u64) -> str needs { http.Client, std.sys.Env } fails { MiniError } {
+    let base = update_base_download_url_with(cfg)
+    let resp = http_get_nofollow("${base}/latest", timeout_ms, 65_536u64)?
+    if resp.location.is_empty() {
+        fail err_msg("no redirect from releases/latest (HTTP ${resp.status})")
+    }
+    let loc = trim_trailing_slashes(resp.location)
+    if rfind_byte(loc, '/') is .Some(i) {
+        let tag = ""
+        if i + 1u64 <= loc.len() {
+            let part = update_owned_slice(loc, i + 1u64, loc.len())
+            tag = part.trim()
+        }
+        if !tag.is_empty() && tag != "latest" { return tag }
+    }
+    fail err_msg("could not parse version from ${std.text.fmt_quoted(loc)}")
+}
+
+/// Fetches a URL into memory up to maxBytes, following redirects.
+pub fn download_url_bytes(raw_url: str, max_bytes: u64) -> Vec<u8> needs { http.Client } fails { MiniError } {
+    download_url_bytes_timeout(raw_url, max_bytes, 120_000u64)?
+}
+
+pub fn download_url_bytes_timeout(raw_url: str, max_bytes: u64, timeout_ms: u64) -> Vec<u8> needs { http.Client } fails { MiniError } {
+    let resp = http_get_bytes(raw_url, timeout_ms, max_bytes + 1u64)?
+    if resp.status != 200u16 {
+        let text = std.text.from_utf8_lossy(resp.body.view_of()).trim()
+        let end = if text.len() > 200u64 { std.text.floor_char_boundary(text, 200u64) } else { text.len() }
+        let preview = update_owned_slice(text, 0u64, end)
+        fail err_msg("download $raw_url failed (HTTP ${resp.status}): $preview")
+    }
+    if resp.body.len() > max_bytes {
+        fail err_msg("download $raw_url exceeded $max_bytes bytes")
+    }
+    resp.body
+}
+
+/// Atomically replaces targetPath with data, leaving it executable on Unix.
+pub fn replace_executable(target_path: str, data: [u8]) -> () needs { std.sys.Fs, std.sys.Random } fails { MiniError } {
+    let dir = path_dir(target_path)
+    let tmp = path_join(dir, ".mini-update-${random_hex(8u64)}.tmp")
+    let os_tmp = std.path.OsPath.from_str(tmp)
+    let fd = try {
+        std.sys.Fs.open_mode_os(os_tmp, std.sys.OpenHow.CreateNew, 0o755u32)?
+    } catch {
+        std.sys.IoError { .. } => fail err_msg("create temp file failed: $tmp"),
+    }
+    let write_ok = try {
+        std.sys.Fs.write_all(fd, data)?;
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let close_ok = try {
+        std.sys.Fs.close(move fd)?;
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !write_ok || !close_ok {
+        let _ = try { std.sys.Fs.remove(tmp)? } catch { std.sys.IoError { .. } => () }
+        fail err_msg("write temp file failed: $tmp")
+    }
+    if std.os.windows() {
+        let backup = "${target_path}.old"
+        let _ = try { std.sys.Fs.remove(backup)? } catch { std.sys.IoError { .. } => () }
+        let has_target = try { std.sys.Fs.exists(target_path)? } catch { std.sys.IoError { .. } => false }
+        if has_target {
+            let moved = try {
+                std.sys.Fs.rename(target_path, backup)?;
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !moved {
+                let _ = try { std.sys.Fs.remove(tmp)? } catch { std.sys.IoError { .. } => () }
+                fail err_msg("install to $target_path failed")
+            }
+        }
+        let installed = try {
+            std.sys.Fs.rename(tmp, target_path)?;
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !installed {
+            if has_target {
+                let _ = try { std.sys.Fs.rename(backup, target_path)? } catch { std.sys.IoError { .. } => () }
+            }
+            let _ = try { std.sys.Fs.remove(tmp)? } catch { std.sys.IoError { .. } => () }
+            fail err_msg("install to $target_path failed")
+        }
+        let _ = try { std.sys.Fs.remove(backup)? } catch { std.sys.IoError { .. } => () }
+        return ()
+    }
+    let renamed = try {
+        std.sys.Fs.rename(tmp, target_path)?;
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !renamed {
+        let _ = try { std.sys.Fs.remove(tmp)? } catch { std.sys.IoError { .. } => () }
+        fail err_msg("install to $target_path failed")
+    }
+}
+
+priv fn current_exe_path() -> str needs { std.sys.Fs, std.sys.Env } fails { MiniError } {
+    let proc_exe = try { std.sys.Fs.resolve("/proc/self/exe")? } catch { std.sys.IoError { .. } => "" }
+    if !proc_exe.is_empty() { return proc_exe }
+    let args = std.os.args()
+    if args.len() > 0u64 {
+        let a0: str = args[0].clone()
+        if a0.contains("/") {
+            let resolved = try { std.sys.Fs.resolve(a0)? } catch { std.sys.IoError { .. } => "" }
+            if !resolved.is_empty() { return resolved }
+        }
+        if std.sys.which(a0, std.sys.WhichMode.BinaryOnly) is .Some(p) {
+            return p
+        }
+    }
+    fail err_msg("could not determine executable path")
+}
+
+/// Downloads, verifies, and installs the target (or latest) release of mini.
+pub fn run_update(
+    cfg: UpdateConfig,
+    target_version: str,
+    target_path: str,
+    mut out: str,
+) -> () needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Env } fails { MiniError } {
+    let asset = update_asset_name(host_os_name(), host_arch_name())?
+    let arg_version = target_version.trim()
+    let explicit = if !arg_version.is_empty() {
+        arg_version
+    } else if std.sys.Env.var("MINI_VERSION") is .Some(v) {
+        v.trim()
+    } else {
+        ""
+    }
+    let tag = if !explicit.is_empty() {
+        explicit
+    } else {
+        let fetched = try {
+            fetch_latest_version_with_timeout(cfg, 15_000u64)?
+        } catch {
+            err => fail err_msg("check latest version: ${err.text()}"),
+        }
+        let now = cfg_now_unix(cfg)
+        let _ = update_write_cache_at(cfg, UpdateCache { latest: fetched.clone(), checked_at: now }) ?? ()
+        if cfg.version != "dev" && !version_newer(fetched, cfg.version) {
+            out.push("mini ${cfg.version} is already up to date\n")
+            return ()
+        }
+        fetched
+    }
+    let base = "${update_base_download_url_with(cfg)}/download/$tag"
+    out.push("downloading mini $tag ($asset)...\n")
+    let sums_raw = download_url_bytes_timeout("${base}/checksums.txt", 1_048_576u64, 120_000u64)?
+    let sums_text = std.text.from_utf8_lossy(sums_raw.view_of())
+    let want_sum = parse_checksum(sums_text, asset)?
+    let bin = download_url_bytes_timeout("${base}/$asset", 134_217_728u64, 120_000u64)?
+    let got_sum = sha256_hex(bin.view_of())
+    if got_sum != want_sum {
+        fail err_msg("checksum mismatch for $asset: expected $want_sum, got $got_sum")
+    }
+    let target = if !target_path.is_empty() { target_path.clone() } else { current_exe_path()? }
+    try {
+        replace_executable(target, bin.view_of())?
+    } catch {
+        err => fail err_msg("install to $target: ${err.text()}"),
+    }
+    let now = cfg_now_unix(cfg)
+    let _ = update_write_cache_at(cfg, UpdateCache { latest: tag.clone(), checked_at: now }) ?? ()
+    out.push("updated mini: ${cfg.version} -> $tag ($target)\n")
+}
+
+pub fn run_update_default(
+    target_version: str,
+    target_path: str,
+    mut out: str,
+) -> () needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Env } fails { MiniError } {
+    run_update(UpdateConfig.default(), target_version, target_path, mut out)?
+}
+
+/// Returns a one-line update notice if a newer release is available, or "".
+pub fn update_notice(cur_version: str) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Env } {
+    update_notice_with(UpdateConfig.default(), cur_version)
+}
+
+pub fn update_notice_with(cfg: UpdateConfig, cur_version: str) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Env } {
+    if cur_version.is_empty() || cur_version == "dev" { return "" }
+    if std.sys.Env.var("MINI_NO_UPDATE_CHECK") is .Some(v) && v == "1" { return "" }
+    let UpdateCache { latest: cache_latest, checked_at } = update_read_cache_at(cfg)
+    let now = cfg_now_unix(cfg)
+    let fresh = checked_at > 0i64 && now - checked_at < cfg.check_ttl_secs
+    let latest = cache_latest
+    if !fresh {
+        let timeout = if cfg.check_wait_ms == 0u64 {
+            4_000u64
+        } else if cfg.check_wait_ms < 4_000u64 {
+            cfg.check_wait_ms
+        } else {
+            4_000u64
+        }
+        let tag = fetch_latest_version_with_timeout(cfg, timeout) ?? ""
+        if !tag.is_empty() {
+            latest = tag.clone()
+            let _ = update_write_cache_at(cfg, UpdateCache { latest: tag, checked_at: now }) ?? ()
+        }
+    }
+    if version_newer(latest, cur_version) {
+        "update available: $cur_version → $latest · run 'mini update'"
+    } else {
+        ""
+    }
+}

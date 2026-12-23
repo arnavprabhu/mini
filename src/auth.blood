@@ -1,0 +1,1337 @@
+namespace mini
+
+// OAuth endpoints and client identifiers. Kept in a value type so tests and callers
+// can point the flows at mock servers without module globals.
+@derive(Eq)
+pub struct OAuthEndpoints {
+    pub codex_client_id: str = "app_EMoamEEZ73f0CkXaXp7hrann",
+    pub codex_authorize_url: str = "https://auth.openai.com/oauth/authorize",
+    pub codex_token_url: str = "https://auth.openai.com/oauth/token",
+    pub codex_redirect_addr: str = "127.0.0.1:1455",
+    pub codex_redirect_uri: str = "http://localhost:1455/auth/callback",
+    pub codex_originator: str = "codex_cli_rs",
+    pub codex_client_version: str = "0.177.4",
+
+    pub grok_client_id: str = "b1a00492-073a-47ea-816f-4c329264a828",
+    pub grok_device_auth_url: str = "https://auth.x.ai/oauth2/device/code",
+    pub grok_token_url: str = "https://auth.x.ai/oauth2/token",
+    pub grok_scope: str = "openid profile email offline_access grok-cli:access api:access",
+    pub grok_client_version: str = "1.0.106",
+    pub grok_default_interval_ms: u64 = 5_000u64,
+
+    pub cline_refresh_url: str = "https://api.cline.bot/api/v1/auth/refresh",
+}
+
+pub fn OAuthEndpoints.default() -> OAuthEndpoints {
+    OAuthEndpoints {}
+}
+
+pub const CODEX_REDIRECT_ADDR: str = "127.0.0.1:1455"
+pub const CODEX_REDIRECT_URI: str = "http://localhost:1455/auth/callback"
+pub const CODEX_ORIGINATOR: str = "codex_cli_rs"
+pub const CODEX_CLIENT_VERSION: str = "0.177.4"
+pub const GROK_CLIENT_VERSION: str = "1.0.106"
+pub const CLINE_WORKOS_PREFIX: str = "workos:"
+
+/// OAuth credentials for one subscription provider.
+@derive(Eq, Show, std.Json)
+pub struct OAuthToken {
+    @std.Json(rename: "access_token", omit_empty: true) pub access_token: str = "",
+    @std.Json(rename: "refresh_token", omit_empty: true) pub refresh_token: str = "",
+    @std.Json(rename: "id_token", omit_empty: true) pub id_token: str = "",
+    @std.Json(rename: "account_id", omit_empty: true) pub account_id: str = "",
+    @std.Json(rename: "expires_at") pub expires_at: i64 = 0,
+}
+
+/// Standard OAuth 2.0 token response.
+@derive(Eq, Show, std.Json)
+pub struct OAuthTokenResp {
+    @std.Json(rename: "access_token", omit_empty: true) pub access_token: str = "",
+    @std.Json(rename: "refresh_token", omit_empty: true) pub refresh_token: str = "",
+    @std.Json(rename: "id_token", omit_empty: true) pub id_token: str = "",
+    @std.Json(rename: "expires_in") pub expires_in: i64 = 0,
+    @std.Json(rename: "error", omit_empty: true) pub error: str = "",
+    @std.Json(rename: "error_description", omit_empty: true) pub error_description: str = "",
+}
+
+/// Response of xAI's device authorization endpoint.
+@derive(Eq, Show, std.Json)
+pub struct GrokDeviceCodeResp {
+    @std.Json(rename: "device_code", omit_empty: true) pub device_code: str = "",
+    @std.Json(rename: "user_code", omit_empty: true) pub user_code: str = "",
+    @std.Json(rename: "verification_uri", omit_empty: true) pub verification_uri: str = "",
+    @std.Json(rename: "verification_uri_complete", omit_empty: true) pub verification_uri_complete: str = "",
+    @std.Json(rename: "expires_in") pub expires_in: i64 = 0,
+    @std.Json(rename: "interval") pub interval: i64 = 0,
+}
+
+// ============================================================================
+// ClinePass WorkOS prefix helpers
+// ============================================================================
+
+pub fn with_cline_workos_prefix(tok: str) -> str {
+    if tok.is_empty() || tok.starts_with(CLINE_WORKOS_PREFIX) {
+        tok.clone()
+    } else {
+        std.text.concat(CLINE_WORKOS_PREFIX, tok)
+    }
+}
+
+pub fn cline_oauth_key(key: str) -> bool {
+    key.starts_with(CLINE_WORKOS_PREFIX)
+}
+
+pub fn provider_uses_oauth_key(p: Provider, cfg: Config) -> bool {
+    if p.oauth {
+        return true
+    }
+    p.name == "clinepass" && (cfg.key.is_empty() || cline_oauth_key(cfg.key))
+}
+
+// ============================================================================
+// Token store (~/.config/mini/auth.json)
+// ============================================================================
+
+pub fn auth_path() -> str needs { std.sys.Env } {
+    path_join(path_join(path_join(home_dir(), ".config"), "mini"), "auth.json")
+}
+
+pub fn oauth_read_all() -> Map<str, OAuthToken> needs { std.sys.Env, std.sys.Fs } {
+    let path = auth_path()
+    let bytes: Option<Vec<u8>> = try {
+        Option.Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let .Some(b) = bytes else {
+        return Map.new<str, OAuthToken>()
+    }
+    let parsed: Option<Map<str, OAuthToken>> = try {
+        Option.Some(std.json.decode_bytes<Map<str, OAuthToken>>(b)?)
+    } catch {
+        _ => Option.None
+    }
+    match parsed {
+        .Some(m) => m,
+        .None => Map.new<str, OAuthToken>(),
+    }
+}
+
+pub fn oauth_write_all(m: Map<str, OAuthToken>) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { MiniError } {
+    let encoded: str = std.json.encode(m)
+    let data: str = std.text.concat(encoded, "\n")
+    write_file_atomic_mode(auth_path(), std.bytes.of_str(data), 0o600)?
+}
+
+pub fn oauth_save_token(provider_name: str, tok: OAuthToken) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { MiniError } {
+    let m = oauth_read_all()
+    m.insert(provider_name.clone(), tok.clone())
+    oauth_write_all(m)?
+}
+
+pub fn oauth_delete_token(provider_name: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { MiniError } {
+    let m = oauth_read_all()
+    if !m.contains(provider_name) {
+        return false
+    }
+    let _ = m.remove(provider_name)
+    oauth_write_all(m)?
+    true
+}
+
+pub fn oauth_has_saved_token(provider_name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let m = oauth_read_all()
+    if m.get_view(provider_name) is .Some(tok) {
+        tok.access_token.len() > 0
+    } else {
+        false
+    }
+}
+
+// ============================================================================
+// External CLI auth discovery
+// ============================================================================
+
+pub fn oauth_external_path(provider_name: str) -> str needs { std.sys.Env } {
+    if provider_name == "codex" {
+        if std.sys.Env.var("CODEX_HOME") is .Some(dir) {
+            if !dir.is_empty() {
+                return path_join(dir, "auth.json")
+            }
+        }
+        return path_join(path_join(home_dir(), ".codex"), "auth.json")
+    }
+    if provider_name == "supergrok" {
+        return path_join(path_join(home_dir(), ".grok"), "auth.json")
+    }
+    if provider_name == "clinepass" {
+        return path_join(path_join(path_join(path_join(home_dir(), ".cline"), "data"), "settings"), "providers.json")
+    }
+    ""
+}
+
+priv fn read_file_opt(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let got: Option<Vec<u8>> = try {
+        Option.Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    got
+}
+
+priv fn parse_json_bytes_opt(b: [u8]) -> Option<std.json.Value> {
+    let got: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse_bytes(b)?)
+    } catch {
+        _ => Option.None
+    }
+    got
+}
+
+priv fn parse_json_str_opt(s: str) -> Option<std.json.Value> {
+    let got: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(s)?)
+    } catch {
+        _ => Option.None
+    }
+    got
+}
+
+priv fn json_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(sub) {
+        Option.Some(sub.to_owned())
+    } else {
+        Option.None
+    }
+}
+
+priv fn json_str_field(v: std.json.Value, key: str) -> str {
+    let .Some(sub) = json_field(v, key) else {
+        return ""
+    }
+    let .Some(s) = sub.as_str() else {
+        return ""
+    }
+    s
+}
+
+priv fn json_i64_field(v: std.json.Value, key: str) -> i64 {
+    let .Some(sub) = json_field(v, key) else {
+        return 0
+    }
+    let .Some(n) = sub.as_f64() else {
+        return 0
+    }
+    n.to_i64()
+}
+
+/// Parses a unix timestamp (seconds or milliseconds number) or RFC3339 string.
+pub fn parse_unix_expiry(v: std.json.Value) -> i64 {
+    if v.as_f64() is .Some(n) {
+        if n > 0.0 {
+            let out: i64 = n.to_i64()
+            if out > 1_000_000_000_000i64 {
+                out = out / 1000i64
+            }
+            return out
+        }
+    }
+    if v.as_str() is .Some(s) {
+        if !s.is_empty() {
+            let parsed: Option<std.time.Timestamp> = try {
+                Option.Some(std.time.parse_rfc3339(s)?)
+            } catch {
+                _ => Option.None
+            }
+            if parsed is .Some(ts) {
+                return ts.ns / 1_000_000_000i64
+            }
+        }
+    }
+    0
+}
+
+priv fn json_expiry_field(v: std.json.Value, key: str) -> i64 {
+    let .Some(sub) = json_field(v, key) else {
+        return 0
+    }
+    parse_unix_expiry(sub)
+}
+
+/// Extracts the newest valid Cline OAuth auth entry from providers.json.
+pub fn parse_cline_providers_token(b: [u8]) -> Option<OAuthToken> {
+    let .Some(file) = parse_json_bytes_opt(b) else {
+        return Option.None
+    }
+    let .Some(providers) = json_field(file, "providers") else {
+        return Option.None
+    }
+    if !providers.is_object() {
+        return Option.None
+    }
+    let best = OAuthToken {}
+    let best_exp: i64 = 0
+    let found: bool = false
+    for name in ["cline-pass", "cline"] {
+        let .Some(raw) = json_field(providers, name) else {
+            continue
+        }
+        let .Some(settings) = json_field(raw, "settings") else {
+            continue
+        }
+        let .Some(auth) = json_field(settings, "auth") else {
+            continue
+        }
+        let access_token = json_str_field(auth, "accessToken")
+        if access_token.is_empty() {
+            continue
+        }
+        let refresh_token = json_str_field(auth, "refreshToken")
+        let account_id = json_str_field(auth, "accountId")
+        let exp: i64 = json_expiry_field(auth, "expiresAt")
+        if exp == 0 {
+            exp = jwt_expiry(access_token)
+        }
+        if !found || exp > best_exp {
+            best = OAuthToken {
+                access_token: with_cline_workos_prefix(access_token),
+                refresh_token,
+                id_token: "",
+                account_id,
+                expires_at: exp,
+            }
+            best_exp = exp
+            found = true
+        }
+    }
+    if found {
+        Option.Some(best)
+    } else {
+        Option.None
+    }
+}
+
+priv fn parse_grok_map_entry(e: std.json.Value) -> Option<OAuthToken> {
+    if !e.is_object() {
+        return Option.None
+    }
+    let at = json_str_field(e, "key")
+    if at.is_empty() {
+        at = json_str_field(e, "access_token")
+    }
+    if at.is_empty() {
+        return Option.None
+    }
+    Option.Some(OAuthToken {
+        access_token: at,
+        refresh_token: json_str_field(e, "refresh_token"),
+        id_token: json_str_field(e, "id_token"),
+        account_id: "",
+        expires_at: json_expiry_field(e, "expires_at"),
+    })
+}
+
+/// Reads credentials from an external CLI auth file.
+pub fn oauth_external_token(provider_name: str) -> Option<(OAuthToken, str)> needs { std.sys.Env, std.sys.Fs } {
+    let path = oauth_external_path(provider_name)
+    if path.is_empty() {
+        return Option.None
+    }
+    let .Some(b) = read_file_opt(path) else {
+        return Option.None
+    }
+    if provider_name == "clinepass" {
+        let tok_opt = parse_cline_providers_token(b)
+        let .Some(tok) = tok_opt else {
+            return Option.None
+        }
+        if tok.account_id.is_empty() {
+            tok.account_id = jwt_account_id(tok.access_token.clone(), "")
+        }
+        if tok.expires_at == 0 {
+            tok.expires_at = jwt_expiry(trim_prefix(tok.access_token.clone(), CLINE_WORKOS_PREFIX))
+        }
+        return Option.Some((tok, path))
+    }
+
+    let .Some(root) = parse_json_bytes_opt(b) else {
+        return Option.None
+    }
+    if !root.is_object() {
+        return Option.None
+    }
+    let tok = OAuthToken {
+        access_token: json_str_field(root, "access_token"),
+        refresh_token: json_str_field(root, "refresh_token"),
+        id_token: json_str_field(root, "id_token"),
+        account_id: json_str_field(root, "account_id"),
+        expires_at: json_expiry_field(root, "expires_at"),
+    }
+    if json_field(root, "tokens") is .Some(tokens) {
+        let ta = json_str_field(tokens, "access_token")
+        if !ta.is_empty() {
+            tok.access_token = ta
+            tok.refresh_token = json_str_field(tokens, "refresh_token")
+            tok.id_token = json_str_field(tokens, "id_token")
+            tok.account_id = json_str_field(tokens, "account_id")
+            let te = json_expiry_field(tokens, "expires_at")
+            if te > 0 {
+                tok.expires_at = te
+            }
+        }
+    }
+
+    if tok.access_token.is_empty() && provider_name == "supergrok" {
+        // grok CLI stores auth.json as a map keyed by "<oidc_issuer>::<client_id>".
+        let preferred = "https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828"
+        if json_field(root, preferred) is .Some(entry) {
+            if parse_grok_map_entry(entry) is .Some(found_tok) {
+                tok = found_tok
+            }
+        }
+        if tok.access_token.is_empty() {
+            let entries_ok: bool = match root {
+                .Object { keys, values } => {
+                    let ks = std.buf.view_of(keys)
+                    let vs = std.buf.view_of(values)
+                    let picked: bool = false
+                    for i in 0..ks.len() {
+                        let k = ks[i]
+                        let e = vs[i]
+                        if k.starts_with("https://auth.x.ai::") || json_str_field(e, "oidc_issuer") == "https://auth.x.ai" {
+                            if parse_grok_map_entry(e) is .Some(found_tok) {
+                                tok = found_tok
+                                picked = true
+                                break
+                            }
+                        }
+                    }
+                    picked
+                }
+                _ => false,
+            }
+            let _ = entries_ok
+        }
+    }
+
+    if tok.access_token.is_empty() {
+        return Option.None
+    }
+    if tok.account_id.is_empty() {
+        tok.account_id = jwt_account_id(tok.access_token.clone(), tok.id_token.clone())
+    }
+    if tok.expires_at == 0 {
+        tok.expires_at = jwt_expiry(tok.access_token.clone())
+    }
+    Option.Some((tok, path))
+}
+
+/// Returns the OAuth token from mini's store or an external CLI store.
+pub fn oauth_get_token(provider_name: str) -> Option<OAuthToken> needs { std.sys.Env, std.sys.Fs } {
+    let m = oauth_read_all()
+    let saved: Option<OAuthToken> = if m.get_view(provider_name) is .Some(t) {
+        Option.Some(t.to_owned())
+    } else {
+        Option.None
+    }
+    if saved is .Some(tok0) {
+        let tok = tok0
+        if !tok.access_token.is_empty() {
+            if provider_name == "clinepass" {
+                tok.access_token = with_cline_workos_prefix(tok.access_token.clone())
+                if oauth_external_token(provider_name) is .Some(pair) {
+                    let ext = pair.0
+                    if !ext.access_token.is_empty() {
+                        let tok_exp = tok.expires_at
+                        if tok_exp == 0 {
+                            tok_exp = jwt_expiry(tok.access_token.clone())
+                        }
+                        let ext_exp = ext.expires_at
+                        if ext_exp == 0 {
+                            ext_exp = jwt_expiry(ext.access_token.clone())
+                        }
+                        if tok_exp > 0 && ext_exp > tok_exp {
+                            return Option.Some(ext)
+                        }
+                    }
+                }
+            }
+            return Option.Some(tok)
+        }
+    }
+    if oauth_external_token(provider_name) is .Some(pair) {
+        Option.Some(pair.0)
+    } else {
+        Option.None
+    }
+}
+
+// ============================================================================
+// JWT helpers
+// ============================================================================
+
+pub fn jwt_claims(token: str) -> Option<std.json.Value> {
+    let parts: Vec<str> = token.split(".")
+    if parts.len() != 3u64 {
+        return Option.None
+    }
+    let decoded: Option<Vec<u8>> = try {
+        Option.Some(std.enc.base64_decode_vec_with(parts[1], std.enc.Base64.UrlNoPad, std.enc.Base64Mode.Strict)?)
+    } catch {
+        _ => Option.None
+    }
+    let .Some(raw) = decoded else {
+        return Option.None
+    }
+    let parsed = parse_json_bytes_opt(raw)
+    match parsed {
+        .Some(v) => if v.is_object() { Option.Some(v) } else { Option.None },
+        .None => Option.None,
+    }
+}
+
+pub fn jwt_account_id(token: str, id_token: str = "") -> str {
+    for t in [token.clone(), id_token.clone()] {
+        if t.is_empty() {
+            continue
+        }
+        let .Some(claims) = jwt_claims(t) else {
+            continue
+        }
+        if json_field(claims, "https://api.openai.com/auth") is .Some(auth) {
+            let id = json_str_field(auth, "chatgpt_account_id")
+            if !id.is_empty() {
+                return id
+            }
+        }
+        for key in ["chatgpt_account_id", "account_id"] {
+            let id = json_str_field(claims, key)
+            if !id.is_empty() {
+                return id
+            }
+        }
+    }
+    ""
+}
+
+pub fn jwt_expiry(token: str) -> i64 {
+    let .Some(claims) = jwt_claims(token) else {
+        return 0
+    }
+    let exp: i64 = json_i64_field(claims, "exp")
+    if exp > 0 {
+        exp
+    } else {
+        0
+    }
+}
+
+pub fn oauth_can_refresh(provider_name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if oauth_get_token(provider_name) is .Some(tok) {
+        !tok.refresh_token.is_empty()
+    } else {
+        false
+    }
+}
+
+// ============================================================================
+// HTTP token helpers
+// ============================================================================
+
+priv fn clip_str(s: str, max: u64) -> str {
+    if s.len() <= max {
+        return s.clone()
+    }
+    let bs: [u8] = s
+    std.text.from_utf8_lossy(bs[0..max])
+}
+
+pub fn url_encode_form_pairs(pairs: [(str, str)]) -> str {
+    let out = ""
+    let first = true
+    for p in pairs {
+        if !first {
+            std.text.push(mut out, "&")
+        }
+        first = false
+        std.url.encode_form(mut out, p.0)
+        std.text.push(mut out, "=")
+        std.url.encode_form(mut out, p.1)
+    }
+    out
+}
+
+priv fn http_post_form(endpoint: str, form: str) -> (u16, str) needs { http.Client } fails { MiniError } {
+    let options = http.RequestOptions {
+        headers: [
+            ("Content-Type", "application/x-www-form-urlencoded"),
+            ("Accept", "application/json"),
+            ("User-Agent", "mini/${VERSION}"),
+        ],
+    }
+    let resp: http.ClientResponse = try {
+        http.Client.post(endpoint, http.ClientBody.Text { data: form.clone() }, options)?
+    } catch {
+        err => {
+            let msg = http.ClientError.describe(err)
+            fail err_msg(msg)
+        }
+    }
+    (resp.status, std.text.from_utf8_lossy(resp.body.view_of()))
+}
+
+priv fn http_post_json(endpoint: str, payload: str) -> (u16, str) needs { http.Client } fails { MiniError } {
+    let options = http.RequestOptions {
+        headers: [
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json"),
+            ("User-Agent", "mini/${VERSION}"),
+        ],
+    }
+    let resp: http.ClientResponse = try {
+        http.Client.post(endpoint, http.ClientBody.Json { data: payload.clone() }, options)?
+    } catch {
+        err => {
+            let msg = http.ClientError.describe(err)
+            fail err_msg(msg)
+        }
+    }
+    (resp.status, std.text.from_utf8_lossy(resp.body.view_of()))
+}
+
+pub fn oauth_post_token(endpoint: str, form: str) -> (OAuthTokenResp, u16) needs { http.Client } fails { MiniError } {
+    let (status, body) = http_post_form(endpoint, form)?
+    let decoded: Option<OAuthTokenResp> = try {
+        Option.Some(std.json.decode<OAuthTokenResp>(body)?)
+    } catch {
+        _ => Option.None
+    }
+    let tr = match decoded {
+        .Some(v) => v,
+        .None => OAuthTokenResp {},
+    }
+    if status != 200u16 && tr.error.is_empty() {
+        tr.error = "HTTP ${status}: ${clip_str(std.text.trim(body), 200)}"
+    }
+    (tr, status)
+}
+
+priv fn cline_refresh_token_with(cur: OAuthToken, eps: OAuthEndpoints) -> OAuthToken needs { http.Client } fails { MiniError } {
+    let payload = j_encode(j_obj([
+        ("refreshToken", j_str(cur.refresh_token.clone())),
+        ("grantType", j_str("refresh_token")),
+    ]))
+    let (status, body) = http_post_json(eps.cline_refresh_url, payload)?
+    let root: Option<std.json.Value> = parse_json_str_opt(body)
+
+    let access: str = ""
+    let refresh: str = ""
+    let expires_at: i64 = 0
+    let message: str = ""
+    let error_text: str = ""
+
+    if root is .Some(rv) {
+        message = json_str_field(rv, "message")
+        if json_field(rv, "error") is .Some(ev) {
+            if ev.as_str() is .Some(es) {
+                if !es.is_empty() {
+                    error_text = es
+                }
+            }
+        }
+        if json_field(rv, "data") is .Some(data) {
+            access = json_str_field(data, "accessToken")
+            refresh = json_str_field(data, "refreshToken")
+            expires_at = json_expiry_field(data, "expiresAt")
+        }
+    }
+
+    if status != 200u16 || access.is_empty() {
+        let msg = message
+        if !error_text.is_empty() {
+            msg = error_text
+        }
+        if msg.is_empty() {
+            msg = "HTTP ${status}: ${clip_str(std.text.trim(body), 200)}"
+        }
+        fail err_msg("ClinePass token refresh failed: ${msg}")
+    }
+
+    let next = OAuthToken {
+        access_token: with_cline_workos_prefix(access),
+        refresh_token: refresh,
+        id_token: cur.id_token.clone(),
+        account_id: cur.account_id.clone(),
+        expires_at,
+    }
+    if next.refresh_token.is_empty() {
+        next.refresh_token = cur.refresh_token.clone()
+    }
+    if next.expires_at == 0 {
+        next.expires_at = jwt_expiry(trim_prefix(next.access_token.clone(), CLINE_WORKOS_PREFIX))
+    }
+    next
+}
+
+pub fn cline_refresh_token(cur: OAuthToken) -> OAuthToken needs { http.Client } fails { MiniError } {
+    cline_refresh_token_with(cur, OAuthEndpoints.default())?
+}
+
+pub fn oauth_refresh_token_with(provider_name: str, cur: OAuthToken, eps: OAuthEndpoints) -> OAuthToken needs { http.Client, std.sys.Clock } fails { MiniError } {
+    if provider_name == "clinepass" {
+        return cline_refresh_token_with(cur, eps)?
+    }
+    let endpoint: str = ""
+    let client_id: str = ""
+    if provider_name == "codex" {
+        endpoint = eps.codex_token_url.clone()
+        client_id = eps.codex_client_id.clone()
+    } else if provider_name == "supergrok" {
+        endpoint = eps.grok_token_url.clone()
+        client_id = eps.grok_client_id.clone()
+    } else {
+        fail err_msg("provider ${provider_name} does not support OAuth refresh")
+    }
+    let form = url_encode_form_pairs([
+        ("grant_type", "refresh_token"),
+        ("client_id", client_id),
+        ("refresh_token", cur.refresh_token.clone()),
+    ])
+    let (tr, status) = oauth_post_token(endpoint, form)?
+    if status != 200u16 || tr.access_token.is_empty() {
+        let msg = tr.error
+        if !tr.error_description.is_empty() {
+            msg = "${msg}: ${tr.error_description}"
+        }
+        fail err_msg(msg)
+    }
+    let next = OAuthToken {
+        access_token: tr.access_token,
+        refresh_token: tr.refresh_token,
+        id_token: tr.id_token,
+        account_id: cur.account_id.clone(),
+        expires_at: 0,
+    }
+    if next.refresh_token.is_empty() {
+        next.refresh_token = cur.refresh_token.clone()
+    }
+    if next.id_token.is_empty() {
+        next.id_token = cur.id_token.clone()
+    }
+    if tr.expires_in > 0 {
+        next.expires_at = now_unix_secs() + tr.expires_in
+    } else {
+        next.expires_at = jwt_expiry(next.access_token.clone())
+    }
+    let acct = jwt_account_id(next.access_token.clone(), next.id_token.clone())
+    if !acct.is_empty() {
+        next.account_id = acct
+    }
+    next
+}
+
+pub fn oauth_refresh_token(provider_name: str, cur: OAuthToken) -> OAuthToken needs { http.Client, std.sys.Clock } fails { MiniError } {
+    oauth_refresh_token_with(provider_name, cur, OAuthEndpoints.default())?
+}
+
+priv fn prov_no_key_msg(p: Provider) -> str {
+    if p.oauth {
+        "no key for ${p.name}: run mini and use /login ${p.name} to sign in"
+    } else {
+        let name = p.key_env.clone()
+        if name.is_empty() {
+            name = "MINI_API_KEY"
+        }
+        "no key for ${p.name}: run mini and use /login, or set ${name}"
+    }
+}
+
+pub fn oauth_ensure_token_with(p: Provider, cfg: Config, force_refresh: bool, eps: OAuthEndpoints) -> Result<(str, str), MiniError> needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !p.oauth && p.name != "clinepass" {
+        return Result.Ok((cfg.key.clone(), ""))
+    }
+    if p.name == "clinepass" && !cfg.key.is_empty() && !cline_oauth_key(cfg.key) {
+        return Result.Ok((cfg.key.clone(), ""))
+    }
+    let tok_opt = oauth_get_token(p.name)
+    let .Some(tok0) = tok_opt else {
+        if !cfg.key.is_empty() {
+            return Result.Ok((cfg.key.clone(), jwt_account_id(cfg.key.clone(), "")))
+        }
+        return Result.Err(err_no_key(prov_no_key_msg(p)))
+    }
+    let tok = tok0
+    let exp = tok.expires_at
+    if exp == 0 {
+        exp = jwt_expiry(tok.access_token.clone())
+    }
+    let now = now_unix_secs()
+    let expired = exp > 0 && now >= exp
+    let needs_refresh = force_refresh || (exp > 0 && now >= exp - 60i64)
+    if needs_refresh && !tok.refresh_token.is_empty() {
+        let refreshed_res: Result<OAuthToken, MiniError> = try {
+            Result.Ok(oauth_refresh_token_with(p.name, tok.clone(), eps)?)
+        } catch {
+            e => Result.Err(e)
+        }
+        match refreshed_res {
+            .Ok(refreshed) => {
+                let save_res: Result<(), MiniError> = try {
+                    oauth_save_token(p.name, refreshed.clone())?
+                    Result.Ok(())
+                } catch {
+                    _ => Result.Ok(())
+                }
+                let _ = save_res
+                tok = refreshed
+            }
+            .Err(err) => {
+                if force_refresh || expired {
+                    return Result.Err(err_msg("${p.name} token refresh failed (${err.text()}); run /login ${p.name}"))
+                }
+            }
+        }
+    }
+    let acct = tok.account_id.clone()
+    if acct.is_empty() {
+        acct = jwt_account_id(tok.access_token.clone(), tok.id_token.clone())
+    }
+    let access = tok.access_token.clone()
+    if p.name == "clinepass" {
+        access = with_cline_workos_prefix(access)
+    }
+    Result.Ok((access, acct))
+}
+
+pub fn oauth_ensure_token(p: Provider, cfg: Config, force_refresh: bool) -> Result<(str, str), MiniError> needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    oauth_ensure_token_with(p, cfg, force_refresh, OAuthEndpoints.default())
+}
+
+pub fn oauth_ensure_fresh_with(provider_name: str, eps: OAuthEndpoints) -> Option<OAuthToken> needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let tok_opt = oauth_get_token(provider_name)
+    let .Some(tok0) = tok_opt else {
+        return Option.None
+    }
+    let tok = tok0
+    let exp = tok.expires_at
+    if exp == 0 {
+        exp = jwt_expiry(tok.access_token.clone())
+    }
+    let now = now_unix_secs()
+    let expired = exp > 0 && now >= exp
+    let needs_refresh = exp > 0 && now >= exp - 60i64
+    if needs_refresh && !tok.refresh_token.is_empty() {
+        let refreshed_res: Result<OAuthToken, MiniError> = try {
+            Result.Ok(oauth_refresh_token_with(provider_name, tok.clone(), eps)?)
+        } catch {
+            e => Result.Err(e)
+        }
+        match refreshed_res {
+            .Ok(refreshed) => {
+                let save_res: Result<(), MiniError> = try {
+                    oauth_save_token(provider_name, refreshed.clone())?
+                    Result.Ok(())
+                } catch {
+                    _ => Result.Ok(())
+                }
+                let _ = save_res
+                tok = refreshed
+            }
+            .Err(_) => {
+                if expired {
+                    return Option.None
+                }
+            }
+        }
+    }
+    Option.Some(tok)
+}
+
+pub fn oauth_ensure_fresh(provider_name: str) -> Option<OAuthToken> needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    oauth_ensure_fresh_with(provider_name, OAuthEndpoints.default())
+}
+
+// ============================================================================
+// PKCE and Codex OAuth flow
+// ============================================================================
+
+pub fn pkce_pair() -> (str, str, str) needs { std.sys.Random } fails { MiniError } {
+    let vb: Vec<u8> = try {
+        std.sys.Random.bytes(32u64)?
+    } catch {
+        _ => fail err_msg("random failed")
+    }
+    let verifier = std.enc.base64_str(vb.view_of(), std.enc.Base64.UrlNoPad)
+    let digest = std.crypto.sha256(verifier)
+    let challenge = std.enc.base64_str(digest[0..32], std.enc.Base64.UrlNoPad)
+    let sb: Vec<u8> = try {
+        std.sys.Random.bytes(16u64)?
+    } catch {
+        _ => fail err_msg("random failed")
+    }
+    let state = std.enc.hex_str(sb.view_of())
+    (verifier, challenge, state)
+}
+
+pub fn codex_build_auth_url_with(challenge: str, state: str, eps: OAuthEndpoints) -> str {
+    let q = url_encode_form_pairs([
+        ("client_id", eps.codex_client_id.clone()),
+        ("code_challenge", challenge.clone()),
+        ("code_challenge_method", "S256"),
+        ("codex_cli_simplified_flow", "true"),
+        ("id_token_add_organizations", "true"),
+        ("originator", eps.codex_originator.clone()),
+        ("redirect_uri", eps.codex_redirect_uri.clone()),
+        ("response_type", "code"),
+        ("scope", "openid profile email offline_access"),
+        ("state", state.clone()),
+    ])
+    std.text.concat(std.text.concat(eps.codex_authorize_url.clone(), "?"), q)
+}
+
+pub fn codex_build_auth_url(challenge: str, state: str) -> str {
+    codex_build_auth_url_with(challenge, state, OAuthEndpoints.default())
+}
+
+priv fn query_str(q: str, key: str) -> str {
+    let got: Option<str> = try {
+        Option.Some(std.url.query_param(q, key)?)
+    } catch {
+        _ => Option.None
+    }
+    match got {
+        .Some(v) => v,
+        .None => "",
+    }
+}
+
+/// Extracts an authorization code from a pasted redirect URL or raw code.
+pub fn parse_auth_callback(raw: str, want_state: str) -> str fails { MiniError } {
+    let s = std.text.trim(raw)
+    if s.is_empty() {
+        fail err_msg("empty callback input")
+    }
+    if s.contains("://") || s.contains("code=") {
+        let parsed: Option<std.url.Url> = try {
+            Option.Some(std.url.parse(s)?)
+        } catch {
+            _ => Option.None
+        }
+        if parsed is .Some(u) {
+            let q: str = match u.query {
+                .Some(qs) => qs,
+                .None => "",
+            }
+            let err_param = query_str(q, "error")
+            if !err_param.is_empty() {
+                let desc = query_str(q, "error_description")
+                if !desc.is_empty() {
+                    fail err_msg("${err_param}: ${desc}")
+                } else {
+                    fail err_msg(err_param)
+                }
+            }
+            let st = query_str(q, "state")
+            if !want_state.is_empty() && !st.is_empty() && st != want_state {
+                fail err_msg("OAuth state mismatch")
+            }
+            let code = query_str(q, "code")
+            if !code.is_empty() {
+                return code
+            }
+        }
+    }
+    s
+}
+
+pub fn codex_exchange_code_with(code: str, verifier: str, eps: OAuthEndpoints) -> OAuthToken needs { http.Client, std.sys.Clock } fails { MiniError } {
+    let form = url_encode_form_pairs([
+        ("grant_type", "authorization_code"),
+        ("client_id", eps.codex_client_id.clone()),
+        ("code", code.clone()),
+        ("code_verifier", verifier.clone()),
+        ("redirect_uri", eps.codex_redirect_uri.clone()),
+    ])
+    let (tr, status) = oauth_post_token(eps.codex_token_url.clone(), form)?
+    if status != 200u16 || tr.access_token.is_empty() {
+        let msg = tr.error
+        if !tr.error_description.is_empty() {
+            msg = "${msg}: ${tr.error_description}"
+        }
+        fail err_msg("token exchange failed: ${msg}")
+    }
+    let tok = OAuthToken {
+        access_token: tr.access_token,
+        refresh_token: tr.refresh_token,
+        id_token: tr.id_token,
+        account_id: "",
+        expires_at: 0,
+    }
+    tok.account_id = jwt_account_id(tok.access_token.clone(), tok.id_token.clone())
+    if tr.expires_in > 0 {
+        tok.expires_at = now_unix_secs() + tr.expires_in
+    } else {
+        tok.expires_at = jwt_expiry(tok.access_token.clone())
+    }
+    tok
+}
+
+pub fn codex_exchange_code(code: str, verifier: str) -> OAuthToken needs { http.Client, std.sys.Clock } fails { MiniError } {
+    codex_exchange_code_with(code, verifier, OAuthEndpoints.default())?
+}
+
+priv fn net_err() -> MiniError {
+    err_msg("network error")
+}
+
+priv fn send_http_response(peer: std.os.Fd, status_line: str, body: str) needs { std.sys.Net } {
+    let resp = "HTTP/1.1 ${status_line}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n${body}"
+    let bytes = std.bytes.of_str(resp)
+    let _: Result<(), std.sys.IoError> = try {
+        std.sys.Net.send(peer, bytes.view_of())?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e)
+    }
+}
+
+priv fn read_http_request(peer: std.os.Fd) -> str needs { std.sys.Net } fails { MiniError } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n: u64 = try {
+            std.sys.Net.recv(peer, mut buf)?
+        } catch {
+            _ => break
+        }
+        if n == 0u64 {
+            break
+        }
+        let text = std.text.from_utf8_lossy(buf.view_of())
+        if text.contains("\r\n\r\n") || text.contains("\n\n") {
+            break
+        }
+        if buf.len() > 65_536u64 {
+            break
+        }
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn request_target(req: str) -> str {
+    let lines: Vec<str> = req.split("\r\n")
+    if lines.is_empty() {
+        return ""
+    }
+    let line = lines[0]
+    let parts: Vec<str> = line.split(" ")
+    if parts.len() >= 2u64 {
+        parts[1].clone()
+    } else {
+        ""
+    }
+}
+
+priv fn target_path_query(target: str) -> (str, str) {
+    let abs = if target.starts_with("http://") || target.starts_with("https://") {
+        target.clone()
+    } else {
+        std.text.concat("http://localhost", target)
+    }
+    let parsed: Option<std.url.Url> = try {
+        Option.Some(std.url.parse(abs)?)
+    } catch {
+        _ => Option.None
+    }
+    if parsed is .Some(u) {
+        let q: str = match u.query {
+            .Some(qs) => qs,
+            .None => "",
+        }
+        (u.path.clone(), q)
+    } else {
+        ("", "")
+    }
+}
+
+priv fn handle_callback_peer(move peer: std.os.Fd, state: str) -> Result<Option<str>, MiniError> needs { std.sys.Net } {
+    defer std.sys.Net.close_quiet(move peer)
+    let req = try {
+        read_http_request(peer)?
+    } catch {
+        e => return Result.Err(e)
+    }
+    let target = request_target(req)
+    let (path, q) = target_path_query(target)
+    if path != "/auth/callback" {
+        send_http_response(peer, "404 Not Found", "<html><body>Not Found</body></html>")
+        return Result.Ok(Option.None)
+    }
+    let err_param = query_str(q, "error")
+    if !err_param.is_empty() {
+        let msg = err_param
+        let desc = query_str(q, "error_description")
+        if !desc.is_empty() {
+            msg = "${msg}: ${desc}"
+        }
+        let body = "<html><body><h2>Sign-in failed</h2><p>${msg}</p></body></html>"
+        send_http_response(peer, "400 Bad Request", body)
+        return Result.Err(err_msg(msg))
+    }
+    let st = query_str(q, "state")
+    if st != state {
+        send_http_response(peer, "400 Bad Request", "<html><body><h2>State mismatch</h2></body></html>")
+        return Result.Err(err_msg("OAuth state mismatch"))
+    }
+    let code = query_str(q, "code")
+    if code.is_empty() {
+        send_http_response(peer, "400 Bad Request", "")
+        return Result.Ok(Option.None)
+    }
+    send_http_response(peer, "200 OK", "<html><body><h2>Signed in to mini</h2><p>You can close this tab and return to your terminal.</p></body></html>")
+    Result.Ok(Option.Some(code))
+}
+
+priv fn await_callback(ln: std.os.Fd, state: str) -> str needs { std.sys.Net } fails { MiniError } {
+    loop {
+        let peer_res: Result<std.os.Fd, MiniError> = try {
+            Result.Ok(std.sys.Net.accept(ln)?)
+        } catch {
+            _ => Result.Err(net_err())
+        }
+        let peer = match peer_res {
+            .Ok(p) => p,
+            .Err(e) => fail e,
+        }
+        let handled = try {
+            handle_callback_peer(move peer, state)?
+        } catch {
+            e => fail e
+        }
+        match handled {
+            .Some(code) => return code,
+            .None => continue,
+        }
+    }
+}
+
+priv fn open_browser_quiet(raw_url: str) needs { std.sys.Process } {
+    let res: Result<(), MiniError> = try {
+        open_browser(raw_url)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e)
+    }
+    let _ = res
+}
+
+/// Full browser login with an injected browser opener (used by tests).
+pub fn codex_oauth_login_with_opener(mut out: str, eps: OAuthEndpoints, opener: |str| -> ()) -> OAuthToken needs { std.sys.Net, http.Client, std.sys.Clock, std.sys.Random } fails { MiniError } {
+    let (verifier, challenge, state) = pkce_pair()?
+    let auth_url = codex_build_auth_url_with(challenge, state.clone(), eps.clone())
+    let addr_res: Result<std.sys.SocketAddr, std.Malformed> = try {
+        Result.Ok(std.sys.SocketAddr.parse(eps.codex_redirect_addr.clone())?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let addr = match addr_res {
+        .Ok(a) => a,
+        .Err(_) => fail err_msg("listen ${eps.codex_redirect_addr}: invalid address"),
+    }
+    let ln_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 16 })?)
+    } catch {
+        _ => Option.None
+    }
+    let .Some(ln) = ln_opt else {
+        fail err_msg("listen ${eps.codex_redirect_addr} failed")
+    }
+    defer std.sys.Net.close_quiet(move ln)
+    std.text.push(mut out, "Opening browser for ChatGPT Sub sign-in...\nIf it does not open, visit:\n  ${auth_url}\n")
+    opener(auth_url.clone())
+    let code = await_callback(ln, state)?
+    codex_exchange_code_with(code, verifier, eps)?
+}
+
+pub fn codex_oauth_login(mut out: str, eps: OAuthEndpoints) -> OAuthToken needs { std.sys.Net, http.Client, std.sys.Clock, std.sys.Random, std.sys.Process } fails { MiniError } {
+    codex_oauth_login_with_opener(mut out, eps, |u: str| { open_browser_quiet(u) })?
+}
+
+/// Browser login with manual paste fallback when the loopback port cannot bind.
+pub fn codex_oauth_login_with_fallback(mut out: str, eps: OAuthEndpoints, opener: |str| -> (), prompt_fn: |str| -> Option<str>) -> OAuthToken needs { std.sys.Net, http.Client, std.sys.Clock, std.sys.Random } fails { MiniError } {
+    let (verifier, challenge, state) = pkce_pair()?
+    let auth_url = codex_build_auth_url_with(challenge, state.clone(), eps.clone())
+    let addr_res: Result<std.sys.SocketAddr, std.Malformed> = try {
+        Result.Ok(std.sys.SocketAddr.parse(eps.codex_redirect_addr.clone())?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let ln_opt: Option<std.os.Fd> = match addr_res {
+        .Ok(addr) => try {
+            Option.Some(std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 16 })?)
+        } catch {
+            _ => Option.None
+        },
+        .Err(_) => Option.None,
+    }
+    match ln_opt {
+        .Some(ln) => {
+            defer std.sys.Net.close_quiet(move ln)
+            std.text.push(mut out, "Opening browser for ChatGPT Sub sign-in...\nIf it does not open, visit:\n  ${auth_url}\n")
+            opener(auth_url.clone())
+            let code = await_callback(ln, state)?
+            codex_exchange_code_with(code, verifier, eps)?
+        },
+        .None => {
+            std.text.push(mut out, "Open this URL to sign in with ChatGPT Sub:\n  ${auth_url}\n")
+            opener(auth_url.clone())
+            let raw_opt = prompt_fn("paste the redirect URL (or code): ")
+            let .Some(raw) = raw_opt else {
+                fail MiniError.Cancelled
+            }
+            let code = parse_auth_callback(raw, state)?
+            codex_exchange_code_with(code, verifier, eps)?
+        },
+    }
+}
+
+pub fn codex_oauth_wait(mut out: str, move ln: std.os.Fd, verifier: str, state: str, auth_url: str, eps: OAuthEndpoints) -> OAuthToken needs { std.sys.Net, http.Client, std.sys.Clock, std.sys.Process } fails { MiniError } {
+    defer std.sys.Net.close_quiet(move ln)
+    std.text.push(mut out, "Opening browser for ChatGPT Sub sign-in...\nIf it does not open, visit:\n  ${auth_url}\n")
+    let opened: Result<(), MiniError> = try {
+        open_browser(auth_url)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e)
+    }
+    let _ = opened
+    let code = await_callback(ln, state)?
+    codex_exchange_code_with(code, verifier, eps)?
+}
+
+// ============================================================================
+// SuperGrok device flow
+// ============================================================================
+
+pub fn grok_device_login_with_opener(mut out: str, eps: OAuthEndpoints, opener: |str| -> ()) -> OAuthToken needs { http.Client, std.sys.Clock } fails { MiniError } {
+    let form = url_encode_form_pairs([
+        ("client_id", eps.grok_client_id.clone()),
+        ("scope", eps.grok_scope.clone()),
+    ])
+    let (status, body_str) = http_post_form(eps.grok_device_auth_url.clone(), form)?
+    if status != 200u16 {
+        fail err_msg("SuperGrok device auth failed (HTTP ${status}): ${clip_str(std.text.trim(body_str), 200)}")
+    }
+    let dc_opt: Option<GrokDeviceCodeResp> = try {
+        Option.Some(std.json.decode<GrokDeviceCodeResp>(body_str)?)
+    } catch {
+        _ => Option.None
+    }
+    let .Some(dc) = dc_opt else {
+        fail err_msg("SuperGrok device auth response was invalid JSON")
+    }
+    if dc.device_code.is_empty() || dc.user_code.is_empty() {
+        fail err_msg("SuperGrok device auth returned an incomplete response")
+    }
+    let open_url = if !dc.verification_uri_complete.is_empty() {
+        dc.verification_uri_complete.clone()
+    } else {
+        dc.verification_uri.clone()
+    }
+    std.text.push(mut out, "Sign in to SuperGrok:\n  open: ${dc.verification_uri}\n  code: ${dc.user_code}\n")
+    if !open_url.is_empty() {
+        opener(open_url.clone())
+    }
+    let initial_interval: u64 = if dc.interval > 0 {
+        dc.interval.to_u64() * 1000u64
+    } else {
+        eps.grok_default_interval_ms
+    }
+    let deadline: i64 = 0
+    if dc.expires_in > 0 {
+        deadline = std.sys.Clock.wall().ns + dc.expires_in * 1_000_000_000i64
+    }
+    let tok: OAuthToken = loop (interval_ms: u64 = initial_interval) {
+        if deadline != 0 && std.sys.Clock.wall().ns > deadline {
+            fail err_msg("SuperGrok sign-in timed out")
+        }
+        std.sys.Clock.sleep(std.time.millis(interval_ms.to_i64()))
+        let poll_form = url_encode_form_pairs([
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+            ("client_id", eps.grok_client_id.clone()),
+            ("device_code", dc.device_code.clone()),
+        ])
+        let (tr, status2) = oauth_post_token(eps.grok_token_url.clone(), poll_form)?
+        if status2 == 200u16 && !tr.access_token.is_empty() {
+            let tok = OAuthToken {
+                access_token: tr.access_token,
+                refresh_token: tr.refresh_token,
+                id_token: tr.id_token,
+                account_id: "",
+                expires_at: 0,
+            }
+            if tr.expires_in > 0 {
+                tok.expires_at = now_unix_secs() + tr.expires_in
+            } else {
+                tok.expires_at = jwt_expiry(tok.access_token.clone())
+            }
+            break tok
+        }
+        let next_interval = interval_ms
+        if tr.error == "authorization_pending" {
+            next_interval = interval_ms
+        } else if tr.error == "slow_down" {
+            next_interval = interval_ms + 5000u64
+        } else if tr.error == "expired_token" {
+            fail err_msg("SuperGrok sign-in code expired")
+        } else if tr.error == "access_denied" {
+            fail err_msg("SuperGrok sign-in was denied")
+        } else {
+            let msg = tr.error
+            if !tr.error_description.is_empty() {
+                msg = "${msg}: ${tr.error_description}"
+            }
+            fail err_msg("SuperGrok sign-in failed: ${msg}")
+        }
+        continue(next_interval)
+    }
+    tok
+}
+
+pub fn grok_device_login(mut out: str, eps: OAuthEndpoints) -> OAuthToken needs { http.Client, std.sys.Clock, std.sys.Process } fails { MiniError } {
+    grok_device_login_with_opener(mut out, eps, |u: str| { open_browser_quiet(u) })?
+}
+
+/// Opens raw_url in the user's default browser without blocking the caller.
+pub fn open_browser(raw_url: str) -> () needs { std.sys.Process } fails { MiniError } {
+    let args: Vec<str> = Vec.new<str>()
+    match std.os.target() {
+        .MacOs => {
+            args.push("open".clone())
+            args.push(raw_url.clone())
+        },
+        .Windows => {
+            args.push("cmd".clone())
+            args.push("/c".clone())
+            args.push("start".clone())
+            args.push("".clone())
+            args.push(raw_url.clone())
+        },
+        _ => {
+            args.push("xdg-open".clone())
+            args.push(raw_url.clone())
+        },
+    }
+    let cmd = std.sys.argv_command(args)
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    let started: Result<(), MiniError> = try {
+        let _ = std.sys.Process.run_status(cmd)?
+        Result.Ok(())
+    } catch {
+        _ => Result.Err(err_msg("open browser failed"))
+    }
+    match started {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}

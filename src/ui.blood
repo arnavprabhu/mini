@@ -1,0 +1,911 @@
+namespace mini
+
+// ============================================================================
+// ANSI styling helpers
+// ============================================================================
+
+pub fn ansi_dim(s: str) -> str {
+    "\x1b[2m${s}\x1b[0m"
+}
+
+pub fn ansi_red(s: str) -> str {
+    "\x1b[31m${s}\x1b[0m"
+}
+
+pub fn ansi_green(s: str) -> str {
+    "\x1b[32m${s}\x1b[0m"
+}
+
+pub fn ansi_bold(s: str) -> str {
+    "\x1b[1m${s}\x1b[0m"
+}
+
+pub fn ansi_cyan(s: str) -> str {
+    "\x1b[36m${s}\x1b[0m"
+}
+
+pub fn ansi_yellow(s: str) -> str {
+    "\x1b[33m${s}\x1b[0m"
+}
+
+// ============================================================================
+// Display width and text helpers
+// ============================================================================
+
+// Note: ed_width(r: u32) -> u64 is defined in src/editor.blood.
+
+/// Cut s to at most n display columns, including the ellipsis.
+pub fn cut_cols(s: str, n: u64) -> str {
+    if n == 0 {
+        return ""
+    }
+    let col: u64 = 0
+    for r in s.chars() {
+        col += ed_width(r)
+    }
+    if col <= n {
+        return s.clone()
+    }
+    let out = ""
+    let col2: u64 = 0
+    for r in s.chars() {
+        let w = ed_width(r)
+        if col2 + w > n - 1 {
+            break
+        }
+        std.text.push_scalar(mut out, r)
+        col2 += w
+    }
+    out.push("…")
+    out
+}
+
+/// Cut s to at most n Unicode scalars, including the ellipsis.
+pub fn cut_width(s: str, n: u64) -> str {
+    if n == 0 {
+        return ""
+    }
+    if std.text.char_count(s) <= n {
+        return s.clone()
+    }
+    let out = ""
+    let used: u64 = 0
+    for r in s.chars() {
+        if used >= n - 1 {
+            break
+        }
+        std.text.push_scalar(mut out, r)
+        used += 1
+    }
+    out.push("…")
+    out
+}
+
+fn trim_right_newlines(s: str) -> str {
+    let n = s.len()
+    let nl: u8 = '\n'
+    while n > 0 && s.byte(n - 1) == nl {
+        n -= 1
+    }
+    let v: view str = s[0..n]
+    v.to_owned()
+}
+
+/// Join the lines of s into one line with spaces.
+pub fn one_line(s: str) -> str {
+    let t = trim_right_newlines(s)
+    t.replace("\n", " ")
+}
+
+/// Split s into lines, ignoring a final newline; empty text has no lines.
+pub fn text_lines(s: str) -> Vec<str> {
+    if s.is_empty() {
+        return Vec.new<str>()
+    }
+    let t = trim_right_newlines(s)
+    t.split("\n")
+}
+
+/// Show an absolute path relative to cwd, or from home; otherwise unchanged.
+pub fn short_path(path: str, cwd: str, home: str) -> str {
+    if path.is_empty() || !std.path.is_abs(path) {
+        return path.clone()
+    }
+    let clean = std.path.normalize(path)
+    let parent = "../"
+    if !cwd.is_empty() {
+        let cwd_clean = std.path.normalize(cwd)
+        let rel = std.path.relative(cwd_clean, clean)
+        if rel != ".." && !rel.starts_with(parent) {
+            return rel
+        }
+    }
+    if !home.is_empty() {
+        let home_clean = std.path.normalize(home)
+        let rel = std.path.relative(home_clean, clean)
+        if rel != ".." && !rel.starts_with(parent) {
+            if rel == "." {
+                return "~"
+            }
+            return std.path.join("~", rel)
+        }
+    }
+    clean
+}
+
+/// Hide a leading "cd <working directory> && " from a script.
+pub fn strip_cd(script: str, cwd: str) -> str {
+    if cwd.is_empty() {
+        return script.clone()
+    }
+    let prefix = "cd ${cwd} && "
+    if script.starts_with(prefix) {
+        let v: view str = script[prefix.len()..script.len()]
+        return v.to_owned()
+    }
+    script.clone()
+}
+
+/// Format a count for the footer: 999, 12.3k, 1.2M.
+pub fn fmt_count(n: i64) -> str {
+    if n >= 1_000_000 {
+        let out = std.text.fmt_f64_fixed(n.to_f64() / 1_000_000.0, 1)
+        out.push("M")
+        return out
+    }
+    if n >= 1_000 {
+        let out = std.text.fmt_f64_fixed(n.to_f64() / 1_000.0, 1)
+        out.push("k")
+        return out
+    }
+    let out = ""
+    out.push_i64(n)
+    out
+}
+
+fn json_value_text(v: std.json.Value) -> str {
+    match v {
+        .Null => "<nil>"
+        .Bool { value } => if value { "true" } else { "false" }
+        .Number { value } => value.text.clone()
+        .Str { value } => value.clone()
+        .List { .. } => v.encode()
+        .Object { .. } => v.encode()
+    }
+}
+
+/// Format a JSON number argument.
+pub fn number_text(v: std.json.Value) -> str {
+    match v {
+        .Number { value } => {
+            let f = try { std.num.parse_f64(value.text)? } catch {
+                std.Malformed { .. } => return value.text.clone()
+            }
+            let out = ""
+            out.push_i64(f.to_i64())
+            out
+        }
+        _ => json_value_text(v)
+    }
+}
+
+/// Parse the JSON arguments of a call; None when they are not a JSON object.
+pub fn arg_map(c: Call) -> Option<std.json.Value> {
+    let parsed = try { std.json.Value.parse(c.args)? } catch {
+        std.json.Bad { .. } => return .None
+    }
+    if parsed.is_object() || parsed.is_null() {
+        .Some(parsed)
+    } else {
+        .None
+    }
+}
+
+// ============================================================================
+// Tool call headers
+// ============================================================================
+
+fn arg_str(args: std.json.Value, key: str) -> str {
+    j_get_str(args, key)
+}
+
+/// Header of a tool call: a cyan dot and the name, then a summary.
+pub fn call_header(c: Call, cwd: str, home: str, width: u64) -> str {
+    let summary = ""
+    let extra = ""
+    match arg_map(c) {
+        .None => {
+            summary = one_line(c.args)
+        }
+        .Some(args) => {
+            if c.name == "bash" || c.name == "code" {
+                let script = ""
+                if c.name == "bash" {
+                    if args.get_view("command") is .Some(cmd) {
+                        script = json_value_text(cmd)
+                    } else {
+                        script = arg_str(args, "cmd")
+                    }
+                } else {
+                    script = arg_str(args, "script")
+                }
+                script = strip_cd(script, cwd)
+                let lines = script.split("\n")
+                summary = lines[0].clone()
+                let n = lines.len() - 1
+                if n > 0 {
+                    extra = " (+${n} lines)"
+                }
+            } else if c.name == "read" {
+                summary = short_path(arg_str(args, "path"), cwd, home)
+                if args.get_view("offset") is .Some(v) {
+                    let off = number_text(v)
+                    summary.push(":")
+                    summary.push(off)
+                }
+            } else if c.name == "write" {
+                summary = short_path(arg_str(args, "path"), cwd, home)
+                let content = arg_str(args, "content")
+                let n = text_lines(content).len()
+                let word = if n == 1 { "line" } else { "lines" }
+                extra = " (${n} ${word})"
+            } else if c.name == "edit" {
+                summary = short_path(arg_str(args, "path"), cwd, home)
+            } else if c.name == "grep" {
+                summary = arg_str(args, "pattern")
+                let p = arg_str(args, "path")
+                if !p.is_empty() {
+                    extra = " (${short_path(p, cwd, home)})"
+                }
+            } else if c.name == "glob" {
+                summary = arg_str(args, "pattern")
+                let p = arg_str(args, "path")
+                if !p.is_empty() {
+                    extra = " (${short_path(p, cwd, home)})"
+                }
+            } else if c.name == "agent" {
+                summary = one_line(arg_str(args, "prompt"))
+                if j_get_bool(args, "read_only") {
+                    extra = " (read-only)"
+                }
+            } else if c.name == "search" {
+                summary = arg_str(args, "query")
+            } else if c.name == "fetch" {
+                summary = arg_str(args, "url")
+            } else {
+                summary = one_line(c.args)
+            }
+        }
+    }
+    let used = 3u64 + std.text.char_count(c.name) + std.text.char_count(extra)
+    let room = if width > used { width - used } else { 0u64 }
+    let head = ansi_cyan("● ${c.name}")
+    let line = "${head} ${cut_width(summary, room)}"
+    if !extra.is_empty() {
+        line.push(ansi_dim(extra))
+    }
+    line
+}
+
+// ============================================================================
+// Layout and diff previews
+// ============================================================================
+
+/// Show the last n non-empty lines, dim, preceded by the count above them.
+pub fn tail_preview(lines: [str], n: u64, width: u64) -> Vec<str> {
+    let idx: Vec<u64> = []
+    for i in 0..lines.len() {
+        if !lines[i].trim().is_empty() {
+            idx.push(i)
+        }
+    }
+    let out: Vec<str> = []
+    if idx.is_empty() {
+        return out
+    }
+    let from: u64 = if idx.len() > n { idx.len() - n } else { 0u64 }
+    if from > 0 {
+        let word = if from == 1 { "line" } else { "lines" }
+        out.push(ansi_dim("… ${from} ${word} above"))
+    }
+    for k in from..idx.len() {
+        let i = idx[k]
+        out.push(ansi_dim(cut_width(lines[i], width)))
+    }
+    out
+}
+
+/// One display line of an edit diff.
+@derive(Copy, Eq)
+pub enum DiffKind {
+    Same
+    Removed
+    Added
+    Ellipsis
+}
+
+pub fn DiffKind.symbol(k: DiffKind) -> str {
+    match k {
+        .Same => " "
+        .Removed => "-"
+        .Added => "+"
+        .Ellipsis => "…"
+    }
+}
+
+@derive(Eq)
+pub struct DiffLine {
+    pub kind: DiffKind
+    pub text: str
+}
+
+/// Caps each side of a diff; above it the simple method is used.
+pub const DIFF_MAX_LINES: u64 = 400
+
+/// Longest common subsequence lengths of the line slices a and b.
+pub fn lcs_table(a: [str], b: [str]) -> Vec<Vec<u64>> {
+    let dp: Vec<Vec<u64>> = []
+    for i in 0..=a.len() {
+        let row: Vec<u64> = []
+        for j in 0..=b.len() {
+            row.push(0u64)
+        }
+        dp.push(row)
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            if a[i - 1] == b[j - 1] {
+                dp[i][j] = dp[i - 1][j - 1] + 1
+            } else if dp[i - 1][j] >= dp[i][j - 1] {
+                dp[i][j] = dp[i - 1][j]
+            } else {
+                dp[i][j] = dp[i][j - 1]
+            }
+        }
+    }
+    dp
+}
+
+fn clone_diff_line(l: DiffLine) -> DiffLine {
+    DiffLine { kind: l.kind, text: l.text.clone() }
+}
+
+/// The old method: equal lines at the ends are left out, the rest replaced.
+pub fn simple_diff(a: [str], b: [str]) -> Vec<DiffLine> {
+    let p: u64 = 0
+    while p < a.len() && p < b.len() && a[p] == b[p] {
+        p += 1
+    }
+    let s: u64 = 0
+    while s < a.len() - p && s < b.len() - p && a[a.len() - 1 - s] == b[b.len() - 1 - s] {
+        s += 1
+    }
+    let out: Vec<DiffLine> = []
+    for i in p..(a.len() - s) {
+        out.push(DiffLine { kind: .Removed, text: a[i].clone() })
+    }
+    for i in p..(b.len() - s) {
+        out.push(DiffLine { kind: .Added, text: b[i].clone() })
+    }
+    out
+}
+
+/// Keep one unchanged line on each side of a change; a longer run becomes '…'.
+pub fn context_diff(ops: [DiffLine]) -> Vec<DiffLine> {
+    let out: Vec<DiffLine> = []
+    let i: u64 = 0
+    while i < ops.len() {
+        if ops[i].kind != .Same {
+            out.push(clone_diff_line(ops[i]))
+            i += 1
+            continue
+        }
+        let j = i
+        while j < ops.len() && ops[j].kind == .Same {
+            j += 1
+        }
+        let n = j - i
+        let before = i > 0
+        let after = j < ops.len()
+        if !before && !after {
+            // nothing but unchanged lines
+        } else if before && after {
+            if n <= 2 {
+                for k in i..j {
+                    out.push(clone_diff_line(ops[k]))
+                }
+            } else {
+                out.push(clone_diff_line(ops[i]))
+                out.push(DiffLine { kind: .Ellipsis, text: "" })
+                out.push(clone_diff_line(ops[j - 1]))
+            }
+        } else if after {
+            if n > 1 {
+                out.push(DiffLine { kind: .Ellipsis, text: "" })
+            }
+            out.push(clone_diff_line(ops[j - 1]))
+        } else if before {
+            out.push(clone_diff_line(ops[i]))
+            if n > 1 {
+                out.push(DiffLine { kind: .Ellipsis, text: "" })
+            }
+        }
+        i = j
+    }
+    out
+}
+
+/// Drop a leading or trailing '…' line.
+pub fn trim_context(ops: Vec<DiffLine>) -> Vec<DiffLine> {
+    let from: u64 = 0
+    let to = ops.len()
+    if to > 0 && ops[0].kind == .Ellipsis {
+        from = 1
+    }
+    if to > from && ops[to - 1].kind == .Ellipsis {
+        to -= 1
+    }
+    let out: Vec<DiffLine> = []
+    for i in from..to {
+        out.push(clone_diff_line(ops[i]))
+    }
+    out
+}
+
+/// Line diff by LCS with one unchanged line kept on each side of a change.
+pub fn line_diff(old: str, new: str) -> Vec<DiffLine> {
+    let a = text_lines(old)
+    let b = text_lines(new)
+    if a.len() > DIFF_MAX_LINES || b.len() > DIFF_MAX_LINES {
+        return simple_diff(a, b)
+    }
+    let dp = lcs_table(a, b)
+    let ops: Vec<DiffLine> = []
+    let i = a.len()
+    let j = b.len()
+    while i > 0 || j > 0 {
+        if i > 0 && j > 0 && a[i - 1] == b[j - 1] {
+            ops.push(DiffLine { kind: .Same, text: a[i - 1].clone() })
+            i -= 1
+            j -= 1
+        } else if j > 0 && (i == 0 || dp[i][j - 1] >= dp[i - 1][j]) {
+            ops.push(DiffLine { kind: .Added, text: b[j - 1].clone() })
+            j -= 1
+        } else {
+            ops.push(DiffLine { kind: .Removed, text: a[i - 1].clone() })
+            i -= 1
+        }
+    }
+    ops.reverse()
+    trim_context(context_diff(ops))
+}
+
+/// Show an edit as coloured display lines, cut to width.
+pub fn diff_preview(old: str, new: str, width: u64) -> Vec<str> {
+    let text_width = if width > 2 { width - 2 } else { 0u64 }
+    let out: Vec<str> = []
+    for l in line_diff(old, new) {
+        if l.kind == .Removed {
+            out.push(ansi_red("- ${cut_width(l.text, text_width)}"))
+        } else if l.kind == .Added {
+            out.push(ansi_green("+ ${cut_width(l.text, text_width)}"))
+        } else if l.kind == .Ellipsis {
+            out.push(ansi_dim("…"))
+        } else {
+            out.push(ansi_dim("  ${cut_width(l.text, text_width)}"))
+        }
+    }
+    if out.len() > 16 {
+        let n = out.len() - 16
+        out.truncate(16)
+        out.push(ansi_dim("… ${n} more lines"))
+    }
+    out
+}
+
+/// Preview of a tool result below its header; "" means nothing to show.
+pub fn result_preview(c: Call, res: str, width: u64) -> str {
+    let lines = text_lines(res)
+    let out: Vec<str> = []
+    if res.starts_with("error:") {
+        for i in 0..lines.len() {
+            if i == 3 {
+                break
+            }
+            out.push(ansi_red(cut_width(lines[i], width)))
+        }
+    } else if c.name == "edit" {
+        let old = ""
+        let new = ""
+        if arg_map(c) is .Some(args) {
+            old = j_get_str(args, "old")
+            new = j_get_str(args, "new")
+        }
+        let sub = diff_preview(old, new, width)
+        out.append_move(move sub)
+    } else if c.name == "write" {
+        if lines.len() > 0 {
+            out.push(ansi_dim(cut_width(lines[0], width)))
+        }
+    } else if c.name == "read" {
+        out.push(ansi_dim("${lines.len()} lines"))
+    } else if c.name == "grep" || c.name == "glob" {
+        let sub = tail_preview(lines, 5, width)
+        out.append_move(move sub)
+    } else if c.name == "agent" {
+        let sub = tail_preview(lines, 3, width)
+        out.append_move(move sub)
+    } else if c.name == "bash" || c.name == "code" {
+        let sub = tail_preview(lines, 5, width)
+        out.append_move(move sub)
+    } else if c.name == "search" {
+        for l in lines {
+            if out.len() == 3 {
+                break
+            }
+            if l.len() > 0 && l.byte(0) >= '0' && l.byte(0) <= '9' && l.contains(". ") {
+                out.push(ansi_dim(cut_width(l, width)))
+            }
+        }
+    } else if c.name == "fetch" {
+        for l in lines {
+            if !l.trim().is_empty() {
+                let n = std.text.char_count(res)
+                out.push(ansi_dim(cut_width("${l} (${n} chars)", width)))
+                break
+            }
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+// ============================================================================
+// Status line and spinner
+// ============================================================================
+
+pub const SPINNER_FRAMES: [str; 10] = [
+    "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏",
+]
+
+/// One whole status line: spinner frame, label, elapsed time, and the text
+/// typed for the next prompt, cut to width display columns.
+pub fn status_line_text(frame: str, label: str, elapsed_ms: u64, note: str, width: u64) -> str {
+    let secs = std.text.fmt_f64_fixed(elapsed_ms.to_f64() / 1000.0, 1)
+    let s = "${frame} ${label} ${secs}s"
+    if !note.is_empty() {
+        let note_one = note.replace("\n", "⏎")
+        s.push(" · next: ")
+        s.push(note_one)
+    }
+    cut_cols(s, width)
+}
+
+// ============================================================================
+// Footer
+// ============================================================================
+
+/// The dim summary printed after a run, cut to width.
+pub fn footer_line(
+    tot: Usage,
+    steps: u64,
+    elapsed_ms: u64,
+    context_limit: i64,
+    width: u64,
+) -> str {
+    let word = if steps == 1 { "step" } else { "steps" }
+    let b = "[${steps} ${word} · ${fmt_count(tot.input)} in"
+    if tot.cached > 0 {
+        b.push(" (${fmt_count(tot.cached)} cached)")
+    }
+    b.push(" · ${fmt_count(tot.output)} out")
+    if tot.last_input > 0 && context_limit > 0 {
+        let pct = (tot.last_input * 100) / context_limit
+        if pct >= 80 {
+            b.push(" · ctx ${pct}% (near compact)")
+        } else {
+            b.push(" · ctx ${pct}%")
+        }
+    }
+    let secs = std.text.fmt_f64_fixed(elapsed_ms.to_f64() / 1000.0, 1)
+    b.push(" · ${secs}s]")
+    ansi_dim(cut_width(b, width))
+}
+
+// ============================================================================
+// Status state helper (pure state machine for Wave 1)
+// ============================================================================
+
+pub struct UiStatus {
+    pub active: bool = false
+    pub label: str = ""
+    pub start_ms: u64 = 0
+    pub frame: u64 = 0
+    pub width: u64 = 0
+    pub drawn: bool = false
+    pub note: str = ""
+}
+
+/// Start, update, or stop the status line when label is "", like uiWait.
+pub fn ui_wait(mut status: UiStatus, label: str, now_ms: u64, width: u64, tty: bool) {
+    if !tty {
+        return
+    }
+    if label.is_empty() {
+        status.active = false
+        status.drawn = false
+        status.label = ""
+        return
+    }
+    if status.active {
+        status.label = label.clone()
+        return
+    }
+    status.active = true
+    status.label = label.clone()
+    status.start_ms = now_ms
+    status.frame = 0
+    status.width = width
+    status.drawn = false
+}
+
+/// Store the text typed for the next prompt.
+pub fn ui_note(mut status: UiStatus, text: str) {
+    status.note = text.clone()
+}
+
+/// Draw one status line frame and advance the spinner.
+pub fn status_draw(mut status: UiStatus, now_ms: u64) -> Option<str> {
+    if !status.active {
+        return .None
+    }
+    let elapsed = if now_ms > status.start_ms { now_ms - status.start_ms } else { 0u64 }
+    let idx = status.frame % 10
+    let frame = SPINNER_FRAMES[idx].clone()
+    let line = status_line_text(frame, status.label, elapsed, status.note, status.width)
+    status.frame += 1
+    status.drawn = true
+    .Some(line)
+}
+
+// ============================================================================
+// Terminal output writers (raw, decoupled from markdown rendering)
+// ============================================================================
+
+fn write_out_text(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(s)? } catch {
+        std.sys.IoError { .. } => ()
+    }
+}
+
+fn write_err_text(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_err_bytes(s)? } catch {
+        std.sys.IoError { .. } => ()
+    }
+}
+
+pub fn is_stdout_tty(ui: UiState) -> bool needs { std.sys.Stdio } {
+    if ui.is_tty_override is .Some(v) {
+        return v
+    }
+    std.sys.Stdio.is_tty(1)
+}
+
+pub fn is_stderr_tty(ui: UiState) -> bool needs { std.sys.Stdio } {
+    if ui.is_tty_override is .Some(v) {
+        return v
+    }
+    std.sys.Stdio.is_tty(2)
+}
+
+/// Width for display lines: terminal width when stderr is a terminal, else 100.
+pub fn ui_width(ui: UiState) -> u64 needs { std.sys.Stdio } {
+    if ui.width_override > 0 {
+        return ui.width_override
+    }
+    if is_stderr_tty(ui) {
+        80
+    } else {
+        100
+    }
+}
+
+fn need_nl_locked(mut ui: UiState) needs { std.sys.Stdio } {
+    if !ui.ended_nl {
+        write_err_text("\n")
+        ui.ended_nl = true
+    }
+}
+
+/// Print a chunk of answer text raw on stdout; stops reasoning styling.
+pub fn ui_text_raw(mut ui: UiState, s: str) needs { std.sys.Stdio } {
+    if ui.reasoning {
+        write_err_text("\x1b[0m")
+        ui.reasoning = false
+        ui.ended_nl = false
+        need_nl_locked(mut ui)
+    }
+    if !s.is_empty() {
+        ui.answer_seen = true
+    }
+    if !s.is_empty() {
+        write_out_text(s)
+        ui.ended_nl = s.ends_with("\n")
+        ui.answer_nl = ui.ended_nl
+    }
+}
+
+/// Print a chunk of reasoning raw, dim, on stderr, unless reasoning is hidden.
+pub fn ui_reason_raw(mut ui: UiState, s: str) needs { std.sys.Stdio } {
+    if !ui.show_reasoning {
+        return
+    }
+    if !ui.reasoning {
+        need_nl_locked(mut ui)
+        write_err_text("\x1b[2m")
+        ui.reasoning = true
+    }
+    if !s.is_empty() {
+        write_err_text(s)
+        ui.ended_nl = s.ends_with("\n")
+    }
+}
+
+/// End one streamed model response; final means it had no tool calls.
+pub fn ui_step_end(mut ui: UiState, final: bool) needs { std.sys.Stdio } {
+    if ui.reasoning {
+        write_err_text("\x1b[0m")
+        ui.reasoning = false
+        ui.ended_nl = false
+    }
+    if final && ui.answer_seen && !ui.answer_nl {
+        write_out_text("\n")
+        ui.ended_nl = true
+    }
+    ui.answer_seen = false
+    ui.answer_nl = true
+}
+
+/// Print the header line of a tool call.
+pub fn ui_call(mut ui: UiState, c: Call) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let cwd = current_dir()
+    let home = home_dir()
+    let width = ui_width(ui)
+    need_nl_locked(mut ui)
+    let line = call_header(c, cwd, home, width)
+    write_err_text(line)
+    write_err_text("\n")
+    ui.ended_nl = true
+}
+
+/// Print a preview of a tool result.
+pub fn ui_result(mut ui: UiState, c: Call, res: str) needs { std.sys.Stdio } {
+    let width = ui_width(ui)
+    let s = result_preview(c, res, width)
+    if s.is_empty() {
+        return
+    }
+    need_nl_locked(mut ui)
+    write_err_text(s)
+    write_err_text("\n")
+    ui.ended_nl = true
+}
+
+/// Print text the user asked to see, such as the output of a ! command.
+pub fn ui_out(mut ui: UiState, s: str) needs { std.sys.Stdio } {
+    if s.is_empty() {
+        return
+    }
+    need_nl_locked(mut ui)
+    write_out_text(s)
+    if !s.ends_with("\n") {
+        write_out_text("\n")
+    }
+    ui.ended_nl = true
+}
+
+/// Print the footer line of a run.
+pub fn ui_usage(
+    mut ui: UiState,
+    tot: Usage,
+    steps: u64,
+    elapsed_ms: u64,
+    context_limit: i64,
+) needs { std.sys.Stdio } {
+    let width = ui_width(ui)
+    need_nl_locked(mut ui)
+    let line = footer_line(tot, steps, elapsed_ms, context_limit, width)
+    write_err_text(line)
+    write_err_text("\n")
+    ui.ended_nl = true
+}
+
+/// Terminal width querying std.sys.Tty when stderr is a terminal.
+pub fn ui_width_tty(ui: UiState) -> u64 needs { std.sys.Stdio, std.sys.Tty } {
+    if ui.width_override > 0 {
+        return ui.width_override
+    }
+    if is_stderr_tty(ui) {
+        sys_term_width()
+    } else {
+        100
+    }
+}
+
+/// Streaming Markdown state for one assistant step (answer on stdout, reasoning on stderr).
+pub struct UiMdStream {
+    pub answer_md: MdRenderer,
+    pub reason_md: MdRenderer,
+}
+
+pub fn ui_md_stream_new(width: u64, stdout_tty: bool, stderr_tty: bool) -> UiMdStream {
+    UiMdStream {
+        answer_md: md_new(width, stdout_tty, false),
+        reason_md: md_new(width, stderr_tty, true),
+    }
+}
+
+/// Stream a chunk of answer text through the Markdown renderer to stdout.
+pub fn ui_text_md(mut ui: UiState, mut stream: UiMdStream, s: str) needs { std.sys.Stdio } {
+    if ui.reasoning {
+        let rem = stream.reason_md.flush()
+        if !rem.is_empty() {
+            write_err_text(rem)
+        }
+        write_err_text("\x1b[0m")
+        ui.reasoning = false
+        ui.ended_nl = false
+        need_nl_locked(mut ui)
+    }
+    if !s.is_empty() {
+        ui.answer_seen = true
+        let rendered = stream.answer_md.write(s)
+        if !rendered.is_empty() {
+            write_out_text(rendered)
+            ui.ended_nl = rendered.ends_with("\n")
+            ui.answer_nl = ui.ended_nl
+        }
+    }
+}
+
+/// Stream a chunk of reasoning text through the dim Markdown renderer to stderr.
+pub fn ui_reason_md(mut ui: UiState, mut stream: UiMdStream, s: str) needs { std.sys.Stdio } {
+    if !ui.show_reasoning {
+        return
+    }
+    if !ui.reasoning {
+        need_nl_locked(mut ui)
+        ui.reasoning = true
+    }
+    if !s.is_empty() {
+        let rendered = stream.reason_md.write(s)
+        if !rendered.is_empty() {
+            write_err_text(rendered)
+            ui.ended_nl = rendered.ends_with("\n")
+        }
+    }
+}
+
+/// Flush streaming Markdown buffers at the end of a model step.
+pub fn ui_step_end_md(mut ui: UiState, mut stream: UiMdStream, final: bool) needs { std.sys.Stdio } {
+    if ui.reasoning {
+        let rem = stream.reason_md.flush()
+        if !rem.is_empty() {
+            write_err_text(rem)
+        }
+        write_err_text("\x1b[0m")
+        ui.reasoning = false
+        ui.ended_nl = false
+    }
+    let ans_rem = stream.answer_md.flush()
+    if !ans_rem.is_empty() {
+        write_out_text(ans_rem)
+        ui.ended_nl = ans_rem.ends_with("\n")
+        ui.answer_nl = ui.ended_nl
+    }
+    if final && ui.answer_seen && !ui.answer_nl {
+        write_out_text("\n")
+        ui.ended_nl = true
+    }
+    ui.answer_seen = false
+    ui.answer_nl = true
+}

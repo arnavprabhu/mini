@@ -1,0 +1,419 @@
+namespace mini
+
+// Port of Go pick_test.go plus extra coverage for the pure state machine and
+// the new Blood-facing options.
+
+priv fn pick_test_items(n: u64) -> Vec<PickItem> {
+    let items: Vec<PickItem> = []
+    for i in 0..n {
+        let label = "item-${pick_test_pad2(i)}"
+        let note = "note ${i}"
+        items.push(PickItem { label, note })
+    }
+    items
+}
+
+priv fn pick_test_pad2(n: u64) -> str {
+    if n < 10 {
+        "0${n}"
+    } else {
+        "${n}"
+    }
+}
+
+/// Visible column width of a frame line, ignoring SGR escape sequences.
+priv fn pick_test_cols(s: str) -> i64 {
+    let col: i64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 0x1B {
+            let j = i + 1
+            if j < s.len() && s.byte(j) == '[' {
+                j += 1
+                while j < s.len() && !(s.byte(j) >= 0x40 && s.byte(j) <= 0x7E) {
+                    j += 1
+                }
+                if j < s.len() {
+                    j += 1
+                }
+            }
+            i = j
+            continue
+        }
+        let cp = std.text.scalar_at(s, i)
+        col += pick_ed_width(cp)
+        i += std.text.scalar_len(s.byte(i))
+    }
+    col
+}
+
+test "pick match filters and orders label matches before note matches" {
+    let items: Vec<PickItem> = [
+        PickItem { label: "gpt-4o", note: "OpenAI fast model" },
+        PickItem { label: "claude-opus", note: "Anthropic model" },
+        PickItem { label: "gemini-pro", note: "Google" },
+        PickItem { label: "local-llama", note: "on this machine" },
+    ]
+    assert pick_filter(items, "") == [0u64, 1, 2, 3]
+    assert pick_filter(items, "gpt") == [0u64]
+    assert pick_filter(items, "MODEL") == [0u64, 1]
+    assert pick_filter(items, "gpt openai") == [0u64]
+    assert pick_filter(items, "anthropic google").is_empty()
+    assert pick_filter(items, "zzz").is_empty()
+    assert pick_filter(items, "model") == [0u64, 1]
+
+    let picker_items: Vec<PickItem> = [
+        PickItem { label: "openai/", note: "switch provider" },
+        PickItem { label: "claude-pro", note: "model" },
+        PickItem { label: "ollama/", note: "switch provider" },
+        PickItem { label: "gemini-pro", note: "model" },
+    ]
+    assert pick_filter(picker_items, "pro") == [1u64, 3, 0, 2]
+    assert pick_match(picker_items, "pro") == [1u64, 3, 0, 2]
+}
+
+test "pick scroll keeps selection in the visible window" {
+    assert pick_scroll(0, 0, 20, 10) == 0
+    assert pick_scroll(0, 9, 20, 10) == 0
+    assert pick_scroll(0, 10, 20, 10) == 1
+    assert pick_scroll(0, 12, 20, 10) == 3
+    assert pick_scroll(3, 2, 20, 10) == 2
+    assert pick_scroll(5, 15, 20, 10) == 6
+    assert pick_scroll(0, 2, 5, 10) == 0
+    assert pick_scroll(4, 1, 5, 10) == 0
+    assert pick_scroll(0, 0, 0, 10) == 0
+    assert pick_scroll(-3, 0, 5, 2) == 0
+}
+
+test "pick row renders marker label and dim note within width" {
+    assert pick_row("model", "pick one", false, 40) == "  model ${pick_dim("pick one")}"
+    assert pick_row("model", "pick one", true, 40) == "› model ${pick_dim("pick one")}"
+    assert pick_row("model", "", true, 40) == "› model"
+    let got = pick_row("漢字漢字漢字", "note", true, 11)
+    assert pick_test_cols(got) <= 11
+    assert got.contains("…")
+    assert !got.contains("note")
+    let cut_note = pick_row("abc", "a very long note here", false, 12)
+    assert pick_test_cols(cut_note) <= 12
+}
+
+test "pick frame renders title prompt rows and footer" {
+    let items: Vec<PickItem> = [
+        PickItem { label: "alpha", note: "first" },
+        PickItem { label: "beta", note: "second" },
+        PickItem { label: "gamma", note: "third" },
+    ]
+    let st = PickerState {
+        filter: "a",
+        matches: [0u64, 1, 2],
+        sel: 1,
+        top: 0,
+    }
+    let lines = pick_frame("Pick one", items, st, 80)
+    assert lines.len() == 6
+    assert lines[0] == pick_dim("Pick one")
+    assert lines[1] == "› a"
+    assert lines[2] == "  alpha ${pick_dim("first")}"
+    assert lines[3] == "› beta ${pick_dim("second")}"
+    assert lines[4] == "  gamma ${pick_dim("third")}"
+    assert lines[5].contains("2/3") && lines[5].contains("↑↓ move")
+
+    let empty = pick_frame("Pick one", items, PickerState { filter: "zzz" }, 80)
+    assert empty.len() == 3
+    assert empty[2].contains("0/0")
+
+    let long = pick_test_items(15)
+    let matches = pick_match(long, "")
+    let window = pick_frame(
+        "Long",
+        long,
+        PickerState { matches: matches.clone(), sel: 12, top: 3 },
+        80,
+    )
+    assert window.len() == 13
+    assert window[2].contains("item-03") && window[11].contains("item-12")
+    let joined = std.text.join(window, "\n")
+    assert !joined.contains("item-02")
+    assert !joined.contains("item-13")
+    assert window[12].contains("13/15")
+
+    let wide: Vec<PickItem> = [
+        PickItem { label: "漢字漢字漢字", note: "a wide note" },
+        PickItem { label: "ab漢字漢字", note: "another note" },
+    ]
+    let widths: Vec<i64> = [6, 9, 12, 20]
+    for width in widths {
+        let st2 = PickerState {
+            filter: "漢",
+            matches: [0u64, 1],
+            sel: 0,
+        }
+        let frame = pick_frame("漢字題名", wide, st2, width)
+        for line in frame {
+            assert pick_test_cols(line) <= width
+        }
+    }
+
+    // Pure render is the frame body joined with CRLF.
+    assert pick_render("Pick one", items, st, 80) == std.text.join(lines, "\r\n")
+}
+
+test "pick one selects and filters from raw bytes" {
+    let items: Vec<PickItem> = [
+        PickItem { label: "alpha", note: "first" },
+        PickItem { label: "beta", note: "second" },
+        PickItem { label: "gamma", note: "third" },
+    ]
+    let cases: Vec<(str, str, i64, bool)> = [
+        ("two downs then enter", "\x1b[B\x1b[B\r", 2, true),
+        ("filter to one item then enter", "gam\r", 2, true),
+        ("filter with spaces matches terms", "am th\r", 2, true),
+        ("backspace removes a filter rune", "gammx\x7f\r", 2, true),
+        ("ctrl-u clears the filter", "zzz\x15\r", 0, true),
+        ("enter with no matches does nothing", "zzz\r\x7f\x7f\x7f\r", 0, true),
+        ("paste adds to the filter", "\x1b[200~gam\x1b[201~\r", 2, true),
+        ("down stops at the end", "\x1b[B\x1b[B\x1b[B\x1b[B\r", 2, true),
+        ("up stops at the start", "\x1b[A\r", 0, true),
+        ("ctrl-n moves down", "\x0e\x0e\r", 2, true),
+        ("ctrl-p moves up", "\x0e\x0e\x10\r", 1, true),
+        ("page down moves by ten", "\x1b[6~\r", 2, true),
+        ("esc cancels", "\x1b", 0, false),
+        ("ctrl-c cancels", "\x03", 0, false),
+        ("ctrl-d cancels", "\x04", 0, false),
+        ("enter with no matches then esc cancels", "zzz\r\x1b", 0, false),
+    ]
+    for c in cases {
+        let sim = pick_one_string(c.1, "Pick one", items, 0, 80)
+        assert sim.ok == c.3
+        if sim.ok {
+            assert sim.index == c.2
+        }
+        assert sim.output.contains("Pick one") && sim.output.contains("↑↓ move")
+        assert sim.output.ends_with("\x1b[1A\r")
+    }
+}
+
+test "pick one arrow is not escape" {
+    let sim = pick_one_string("\x1b[B\r", "Title", pick_test_items(3), 0, 80)
+    assert sim.ok && sim.index == 1
+    assert sim.output.contains("2/3")
+    let sim2 = pick_one_string("\x1b[A\r", "Title", pick_test_items(3), 2, 80)
+    assert sim2.ok && sim2.index == 1
+}
+
+test "pick one resets selection on filter change" {
+    let items: Vec<PickItem> = [
+        PickItem { label: "cat" },
+        PickItem { label: "bat" },
+        PickItem { label: "rat" },
+    ]
+    let sim = pick_one_string("a\r", "Title", items, 2, 80)
+    assert sim.ok && sim.index == 0
+}
+
+test "pick one long list scrolls windows and pages" {
+    let sim = pick_one_string("\r", "Title", pick_test_items(20), 12, 80)
+    assert sim.ok && sim.index == 12
+    assert sim.output.contains("› item-12")
+    assert sim.output.contains("13/20")
+    assert !sim.output.contains("item-02")
+
+    let down = "\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\r"
+    let sim2 = pick_one_string(down, "Title", pick_test_items(15), 0, 80)
+    assert sim2.ok && sim2.index == 12
+    assert sim2.output.contains("item-12") && sim2.output.contains("13/15")
+
+    let p1 = pick_one_string("\x1b[5~\r", "Title", pick_test_items(15), 14, 80)
+    assert p1.ok && p1.index == 4
+    let p2 = pick_one_string("\x1b[6~\r", "Title", pick_test_items(15), 0, 80)
+    assert p2.ok && p2.index == 10
+    let p3 = pick_one_string("\x1b[6~\x1b[6~\r", "Title", pick_test_items(15), 0, 80)
+    assert p3.ok && p3.index == 14
+}
+
+test "pick one wide label is cut with ellipsis" {
+    let items: Vec<PickItem> = [
+        PickItem { label: "漢字漢字漢字", note: "wide note" },
+        PickItem { label: "plain", note: "note" },
+    ]
+    let sim = pick_one_string("\r", "Pick", items, 0, 12)
+    assert sim.ok && sim.index == 0
+    assert sim.output.contains("…")
+}
+
+test "pick one closed input cancels and erases" {
+    let sim = pick_one_string("", "Title", pick_test_items(3), 0, 80)
+    assert !sim.ok
+    assert sim.output.ends_with("\x1b[1A\r")
+}
+
+test "read secret handles typing paste backspace and cancels" {
+    let cases: Vec<(str, str, str, str, bool)> = [
+        ("typed text", "abc\r", "abc", "abc", true),
+        ("paste with trailing newline", "\x1b[200~sk-123\r\n\x1b[201~", "sk-123", "sk-123", true),
+        ("paste without newline then enter", "\x1b[200~tok\x1b[201~\r", "tok", "tok", true),
+        ("newline inside paste ends input", "\x1b[200~first\nsecond\x1b[201~", "first", "first", true),
+        ("backspace removes one", "ab\x7fc\r", "ac", "ac", true),
+        ("backspace whole rune", "é\x7f\r", "é", "", true),
+        ("ctrl-u clears", "old\x15new\r", "new", "new", true),
+        ("esc cancels", "abc\x1b", "abc", "", false),
+        ("ctrl-c cancels", "abc\x03", "abc", "", false),
+        ("ctrl-d cancels", "abc\x04", "abc", "", false),
+        ("arrow is not esc", "\x1b[Da\r", "a", "a", true),
+        ("result is trimmed", "  hi  \r", "hi", "hi", true),
+        ("empty input", "\r", "", "", true),
+    ]
+    for c in cases {
+        let sim = read_secret_bytes(c.1, "API key: ")
+        assert sim.secret == c.3
+        assert sim.ok == c.4
+        assert sim.output.starts_with("API key: ")
+        assert sim.output.ends_with("\n")
+        if !c.2.is_empty() {
+            assert !sim.output.contains(c.2)
+        }
+    }
+}
+
+test "read secret shows bullets and erases on backspace" {
+    let sim = read_secret_bytes("abc\r", "Key: ")
+    assert sim.ok && sim.secret == "abc"
+    assert sim.output.contains("•••")
+
+    let sim2 = read_secret_bytes("ab\x7fc\r", "Key: ")
+    assert sim2.ok && sim2.secret == "ac"
+    assert sim2.output.contains("\x08 \x08")
+
+    let sim3 = read_secret_bytes("abc\x03", "Key: ")
+    assert !sim3.ok && sim3.secret == ""
+    assert sim3.output.ends_with("\n")
+}
+
+test "read secret long keys keep sixteen bullets" {
+    let secret = std.text.repeat("k", 200)
+    let input = "\x1b[200~${secret}\r\n\x1b[201~"
+    let sim = read_secret_bytes(input, "Key: ")
+    assert sim.ok && sim.secret == secret
+    assert std.text.count(sim.output, "•") == 16
+    assert !sim.output.contains(secret)
+
+    let long = "${std.text.repeat("abcdefghij", 2)}"
+    let sim2 = read_secret_bytes("${long}\r", "Key: ")
+    assert sim2.ok && sim2.secret == long
+    assert std.text.count(sim2.output, "•") == 16
+    assert !sim2.output.contains(long)
+
+    let bs = std.text.repeat("\x7f", 10)
+    let sim3 = read_secret_bytes("${long}${bs}\r", "Key: ")
+    let first10: view str = long[0..10]
+    assert sim3.ok && sim3.secret == first10.to_owned()
+    let visible = std.text.count(sim3.output, "•") - std.text.count(sim3.output, "\x08 \x08")
+    assert visible == 10
+    assert sim3.output.contains("\x08 \x08")
+    assert !sim3.output.contains(long) && !sim3.output.contains(first10)
+
+    let sim4 = read_secret_bytes("${secret}\x15ok\r", "Key: ")
+    assert sim4.ok && sim4.secret == "ok"
+    assert !sim4.output.contains(secret)
+}
+
+test "read secret closed input cancels with newline" {
+    let sim = read_secret_bytes("", "Key: ")
+    assert !sim.ok && sim.secret == ""
+    assert sim.output.ends_with("\n")
+}
+
+test "picker extensions support ctrl-w custom input filters and max rows" {
+    // Ctrl-W deletes the last word of the filter.
+    let items: Vec<PickItem> = [
+        PickItem { label: "alpha one", note: "first" },
+        PickItem { label: "beta two", note: "second" },
+    ]
+    let sim = pick_one_string("alpha nope\x17one\r", "Pick", items, 0, 80)
+    assert sim.ok && sim.index == 0 && sim.filter == "alpha one"
+
+    // Initial filter, max rows, custom value and detail/meta fallback.
+    let many: Vec<PickItem> = [
+        PickItem { label: "one", detail: "first detail" },
+        PickItem { label: "two", meta: "second meta" },
+        PickItem { label: "three", value: "v3", note: "third note" },
+    ]
+    let opts = PickOpts {
+        title: "Pick",
+        initial_filter: "t",
+        max_rows: 2,
+        width: 80,
+        allow_custom: true,
+    }
+    let st = pick_initial(many, opts.clone())
+    assert st.matches == [1u64, 2, 0]
+    assert st.rows == 2
+    assert pick_frame("Pick", many, st, 80).contains(
+        "› two ${pick_dim("second meta")}",
+    )
+    let custom = pick_one_bytes(
+        "zzz\r",
+        many,
+        PickOpts { title: "Pick", allow_custom: true },
+    )
+    assert custom.ok && custom.custom && custom.filter == "zzz" && custom.index == -1
+    let chosen = pick_one_bytes("\r", many, PickOpts { title: "Pick", initial_filter: "three" })
+    assert chosen.ok && chosen.index == 2
+}
+
+test "slash menu and argument helpers" {
+    let menu: Vec<PickItem> = [
+        PickItem { label: "/model", note: "Select a model" },
+        PickItem { label: "/skills", note: "List skills" },
+        PickItem { label: "/mcp", note: "MCP" },
+    ]
+    assert pick_ed_slash_word([47u32, 109, 111, 100, 101, 108])
+    assert !pick_ed_slash_word([47u32, 109, 32, 120])
+    assert pick_ed_has_command(menu, "/model")
+    assert !pick_ed_has_command(menu, "/missing")
+    let filtered = pick_ed_menu_filter(menu, "/m")
+    assert filtered.len() == 2
+    assert filtered[0].label == "/model" && filtered[1].label == "/mcp"
+
+    let buf: Vec<u32> = [
+        47u32, 109, 111, 100, 101, 108, 32, 112, 114,
+    ]
+    let arg = pick_ed_slash_arg(buf, buf.len())
+    if arg is .Some(a) {
+        assert a.cmd == "/model" && a.start == 7 && a.end == 9
+    } else {
+        assert false
+    }
+    assert pick_ed_slash_arg([109u32, 111], 2).is_none()
+
+    let cands = pick_ed_arg_cands(["/one", "/two", "/only"], "o")
+    assert cands.len() == 3
+    let sub = pick_ed_arg_cands(["/one", "/two", "/only"], "n")
+    assert sub.len() == 2 && sub[0] == "/one" && sub[1] == "/only"
+    let none = pick_ed_arg_cands(["/a", "/b"], "z")
+    assert none.is_empty()
+    assert pick_ed_arg_lcp(["/Model", "/moon"]) == "/Mo"
+    assert pick_ed_arg_lcp([]) == ""
+}
+
+test "live picker and secret use stdio capture" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("\x1b[B\r")
+        let res = pick_run(
+            pick_test_items(3),
+            PickOpts { title: "Live", width: 80, current: 0 },
+        )?
+        assert res.ok && res.index == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("Live") && out.contains("2/3")
+        assert out.ends_with("\x1b[1A\r")
+    }
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("hi\r")
+        let res = read_secret("Key: ")?
+        assert res.ok && res.secret == "hi"
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.starts_with("Key: ") && out.ends_with("\n")
+        assert !out.contains("hi")
+    }
+}

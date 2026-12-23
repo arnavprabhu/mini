@@ -1,0 +1,1414 @@
+namespace mini
+
+// ============================================================================
+// Small shared helpers
+// ============================================================================
+
+priv fn parse_i64_opt(s: str) -> Option<i64> {
+    let r: Option<i64> = try {
+        Option.Some(std.num.parse_i64(s)?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+    r
+}
+
+priv fn arg_num(args: std.json.Value, key: str, def: i64) -> i64 {
+    if args.get_view(key) is .Some(v) {
+        if v.is_number() {
+            if v.as_f64() is .Some(f) {
+                return f.to_i64()
+            }
+        }
+        if v.is_str() {
+            if v.as_str() is .Some(s) {
+                if parse_i64_opt(s) is .Some(n) {
+                    return n
+                }
+            }
+        }
+    }
+    def
+}
+
+priv fn json_integer_ok(v: std.json.Value) -> bool {
+    if v.is_number() {
+        if v.as_f64() is .Some(f) {
+            let t = f.to_i64()
+            return f == t.to_f64()
+        }
+        return false
+    }
+    if v.is_str() {
+        if v.as_str() is .Some(s) {
+            return parse_i64_opt(s).is_some()
+        }
+    }
+    false
+}
+
+priv fn clamp_min_u64(n: i64) -> u64 {
+    if n < 1i64 { 1u64 } else { n.to_u64() }
+}
+
+// clip keeps the head and tail of s when it is longer than max bytes.
+pub fn clip(s: str, max: i64) -> str {
+    let limit = if max < 0i64 { 0u64 } else { max.to_u64() }
+    if s.len() <= limit {
+        return s.clone()
+    }
+    let half = limit / 2u64
+    let head: view str = s[0..half]
+    let tail: view str = s[s.len() - half..s.len()]
+    "${head}\n…[${s.len() - limit} bytes clipped]…\n${tail}"
+}
+
+// short returns the first n runes of s followed by "…" when s has more.
+pub fn short(s: str, n: i64) -> str {
+    let limit = if n < 0i64 { 0u64 } else { n.to_u64() }
+    let count = std.text.char_count(s)
+    if count <= limit {
+        return s.clone()
+    }
+    let out = ""
+    let seen = 0u64
+    for c in s.chars() {
+        if seen >= limit {
+            break
+        }
+        std.text.push_scalar(mut out, c)
+        seen += 1u64
+    }
+    out.push("…")
+    out
+}
+
+// ============================================================================
+// Built-in tool definitions
+// ============================================================================
+
+priv fn param(name: str, typ: str, desc: str, req: bool) -> ParamDef {
+    ParamDef {
+        name: name.clone(),
+        typ: typ.clone(),
+        desc: desc.clone(),
+        req: req,
+    }
+}
+
+pub fn builtin_tools() -> Vec<ToolDef> {
+    let out: Vec<ToolDef> = []
+    out.push(ToolDef {
+        name: "bash",
+        desc: "Run a bash command and return its output",
+        params: [
+            param("command", "string", "bash script to run", true),
+            param("timeout", "integer", "timeout in seconds (default 120)", false),
+        ],
+        read_only: false,
+    })
+    out.push(ToolDef {
+        name: "read",
+        desc: "Read lines of a file",
+        params: [
+            param("path", "string", "file to read", true),
+            param("offset", "integer", "first line, 1-based (default 1)", false),
+            param("limit", "integer", "max lines (default 2000)", false),
+        ],
+        read_only: true,
+    })
+    out.push(ToolDef {
+        name: "write",
+        desc: "Write content to a file, creating parent directories",
+        params: [
+            param("path", "string", "file to write", true),
+            param("content", "string", "file content", true),
+        ],
+        read_only: false,
+    })
+    out.push(ToolDef {
+        name: "edit",
+        desc: "Exact string replacement in a file",
+        params: [
+            param("path", "string", "file to edit", true),
+            param("old", "string", "text to find", true),
+            param("new", "string", "replacement text", true),
+            param("all", "boolean", "replace every occurrence", false),
+        ],
+        read_only: false,
+    })
+    out.push(ToolDef {
+        name: "grep",
+        desc: "Search file contents with regex (uses bgrep when installed)",
+        params: [
+            param("pattern", "string", "regex pattern to search for", true),
+            param("path", "string", "file or directory to search (default .)", false),
+            param("glob", "string", "optional file glob filter, e.g. *.go", false),
+            param("ignore_case", "boolean", "case-insensitive search", false),
+        ],
+        read_only: true,
+    })
+    out.push(ToolDef {
+        name: "glob",
+        desc: "Find files matching a glob pattern (uses bgrep when installed)",
+        params: [
+            param("pattern", "string", "glob pattern, e.g. **/*.go", true),
+            param("path", "string", "directory to search (default .)", false),
+        ],
+        read_only: true,
+    })
+    out.push(ToolDef {
+        name: "search",
+        desc: "Search the web",
+        params: [
+            param("query", "string", "search query", true),
+        ],
+        read_only: true,
+    })
+    out.push(ToolDef {
+        name: "fetch",
+        desc: "Fetch a URL as readable text",
+        params: [
+            param("url", "string", "url to fetch", true),
+        ],
+        read_only: true,
+    })
+    out.push(ToolDef {
+        name: "agent",
+        desc: "Run an isolated single-turn subagent with its own context and return its final answer",
+        params: [
+            param("prompt", "string", "self-contained task for the subagent", true),
+            param("read_only", "boolean", "restrict subagent to read-only tools (default false)", false),
+        ],
+        read_only: false,
+    })
+    out.push(ToolDef {
+        name: "code",
+        desc: "Run a bash script; every mini tool is available as a command",
+        params: [
+            param("script", "string", "bash script to run", true),
+            param("timeout", "integer", "timeout in seconds (default 120)", false),
+        ],
+        read_only: false,
+    })
+    out
+}
+
+priv fn mcp_tool_def(m: McpToolMeta) -> ToolDef {
+    ToolDef {
+        name: m.full_name.clone(),
+        desc: m.desc.clone(),
+        params: Vec.new(),
+        read_only: false,
+        raw_schema: .Some(m.input_schema.clone()),
+    }
+}
+
+pub fn offered_tools(code_mode: bool, mcp_tools: Vec<McpToolMeta>) -> Vec<ToolDef> {
+    let out: Vec<ToolDef> = []
+    for t in move builtin_tools() {
+        if (t.name == "code") == code_mode {
+            out.push(t)
+        }
+    }
+    if !code_mode {
+        for m in mcp_tools {
+            out.push(mcp_tool_def(m))
+        }
+    }
+    out
+}
+
+pub fn find_tool_def(name: str, mcp_tools: Vec<McpToolMeta>) -> Option<ToolDef> {
+    for t in move builtin_tools() {
+        if t.name == name {
+            return .Some(t)
+        }
+    }
+    for m in mcp_tools {
+        if m.full_name == name {
+            return .Some(mcp_tool_def(m))
+        }
+    }
+    .None
+}
+
+pub fn param_list(t: ToolDef) -> str {
+    let parts: Vec<str> = []
+    for p in t.params {
+        if p.req {
+            parts.push(p.name.clone())
+        }
+    }
+    for p in t.params {
+        if !p.req {
+            parts.push("[${p.name}]")
+        }
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn find_param_index(t: ToolDef, name: str) -> Option<u64> {
+    for i in 0..t.params.len() {
+        if t.params[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn missing_param_msg(t: ToolDef, p: ParamDef) -> str {
+    "missing required parameter ${std.text.fmt_quoted(p.name)} for ${t.name}; parameters are: ${param_list(t)}"
+}
+
+pub fn check_args(t: ToolDef, args: std.json.Value) -> str {
+    if t.raw_schema is .Some(_) {
+        return ""
+    }
+    if args.is_object() {
+        match args {
+            .Object { keys, .. } => {
+                for i in 0..keys.len() {
+                    let key: view str = keys[i]
+                    let owned = key.to_owned()
+                    if find_param_index(t, owned) is .None {
+                        return "unknown parameter ${std.text.fmt_quoted(owned)} for ${t.name}; parameters are: ${param_list(t)}"
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for p in t.params {
+        let found = args.get_view(p.name)
+        if found is .None {
+            if p.req {
+                return missing_param_msg(t, p)
+            }
+            continue
+        }
+        let val: view std.json.Value = match found {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if p.typ == "string" {
+            if !val.is_str() {
+                return "parameter ${std.text.fmt_quoted(p.name)} of ${t.name} must be a string"
+            }
+            let s = val.as_str() ?? ""
+            let may_be_empty = (t.name == "write" && p.name == "content") || (t.name == "edit" && p.name == "new")
+            if p.req && s.is_empty() && !may_be_empty {
+                return missing_param_msg(t, p)
+            }
+        } else if p.typ == "integer" {
+            if !json_integer_ok(val) {
+                return "parameter ${std.text.fmt_quoted(p.name)} of ${t.name} must be an integer"
+            }
+        } else if p.typ == "boolean" {
+            if !val.is_bool() {
+                return "parameter ${std.text.fmt_quoted(p.name)} of ${t.name} must be a boolean"
+            }
+        }
+    }
+    ""
+}
+
+// ============================================================================
+// Line formatting and editing helpers
+// ============================================================================
+
+priv fn tool_trim_right_newlines(s: str) -> str {
+    let end = loop (i: u64 = s.len()) {
+        if i == 0u64 {
+            break 0u64
+        }
+        if s.byte(i - 1u64) == 10u8 {
+            continue(i - 1u64)
+        }
+        break i
+    }
+    let v: view str = s[0..end]
+    v.to_owned()
+}
+
+priv fn tool_text_lines(s: str) -> Vec<str> {
+    if s.is_empty() {
+        return []
+    }
+    std.text.split(tool_trim_right_newlines(s), "\n")
+}
+
+// split_lines splits s on newlines; the empty element after a final newline is
+// dropped, matching tools.go.
+pub fn split_lines(s: str) -> Vec<str> {
+    let lines = std.text.split(s, "\n")
+    if lines.len() > 1u64 && lines[lines.len() - 1u64].is_empty() {
+        lines.truncate(lines.len() - 1u64)
+    }
+    lines
+}
+
+pub fn trim_line_end(s: str) -> str {
+    let end = loop (i: u64 = s.len()) {
+        if i == 0u64 {
+            break 0u64
+        }
+        let b = s.byte(i - 1u64)
+        if b == 32u8 || b == 9u8 || b == 13u8 {
+            continue(i - 1u64)
+        }
+        break i
+    }
+    let v: view str = s[0..end]
+    v.to_owned()
+}
+
+pub fn match_lines(lines: Vec<str>, old_lines: Vec<str>) -> Vec<u64> {
+    let hits: Vec<u64> = []
+    if old_lines.len() > lines.len() {
+        return hits
+    }
+    let stop = lines.len() - old_lines.len() + 1u64
+    for i in 0..stop {
+        let ok = true
+        for j in 0..old_lines.len() {
+            if trim_line_end(lines[i + j]) != trim_line_end(old_lines[j]) {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            hits.push(i)
+        }
+    }
+    hits
+}
+
+pub fn line_of(s: str, i: u64) -> u64 {
+    let prefix: view str = s[0..i]
+    std.text.count(prefix, "\n") + 1u64
+}
+
+pub fn line_numbers(s: str, sub: str) -> str {
+    let nums: Vec<str> = []
+    loop (off: u64 = 0u64) {
+        if off > s.len() {
+            break
+        }
+        let found: Option<u64> = try {
+            Option.Some(std.text.find_from(s, sub, off)?)
+        } catch {
+            NotFound { .. } => Option.None,
+        }
+        if found is .Some(idx) {
+            nums.push("${line_of(s, idx)}")
+            continue(idx + sub.len())
+        }
+        break
+    }
+    std.text.join(nums, ", ")
+}
+
+pub fn edited_msg(path: str, line: u64, new_text: str) -> str {
+    let mut_n = std.text.count(new_text, "\n") + 1u64
+    if mut_n > 1u64 && new_text.ends_with("\n") {
+        mut_n -= 1u64
+    }
+    if mut_n <= 1u64 {
+        return "edited ${path}: line ${line}"
+    }
+    "edited ${path}: lines ${line}-${line + mut_n - 1u64}"
+}
+
+pub fn closest_line(lines: Vec<str>, old_lines: Vec<str>) -> Option<u64> {
+    let target = ""
+    for l in old_lines {
+        let t = l.trim()
+        if !t.is_empty() {
+            target = t
+            break
+        }
+    }
+    if target.is_empty() {
+        return .None
+    }
+    for i in 0..lines.len() {
+        if lines[i].trim() == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn crlf_lines(lines: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in lines {
+        if l.ends_with("\r") {
+            out.push(l.clone())
+        } else {
+            out.push("${l}\r")
+        }
+    }
+    out
+}
+
+priv fn pad_u64_start(n: u64, width: u64) -> str {
+    let raw = ""
+    std.text.push_u64(mut raw, n)
+    let out = ""
+    if raw.len() < width {
+        for _ in 0..(width - raw.len()) {
+            out.push(" ")
+        }
+    }
+    out.push(raw)
+    out
+}
+
+pub fn numbered_context(lines: Vec<str>, i: u64) -> str {
+    let out = ""
+    let start = if i > 2u64 { i - 2u64 } else { 0u64 }
+    let stop = if lines.len() == 0u64 {
+        0u64
+    } else {
+        let last = lines.len() - 1u64
+        let want = i + 4u64
+        if want < last { want } else { last }
+    }
+    if lines.len() > 0u64 {
+        for k in start..=stop {
+            out.push("${pad_u64_start(k + 1u64, 6u64)}\t${lines[k]}\n")
+        }
+    }
+    out
+}
+
+pub fn format_numbered_lines(lines: Vec<str>, start: u64, limit: u64) -> str {
+    let start_line = if start < 1u64 { 1u64 } else { start }
+    let lim = if limit < 1u64 { 1u64 } else { limit }
+    let start_idx = start_line - 1u64
+    if start_idx >= lines.len() {
+        return ""
+    }
+    let probe = start_idx + lim
+    let end_idx = if probe < lines.len() { probe } else { lines.len() }
+    let out = ""
+    for i in start_idx..end_idx {
+        let raw_line = lines[i].clone()
+        let line = if raw_line.len() > 2000u64 {
+            let cut = std.text.floor_char_boundary(raw_line, 2000u64)
+            let head: view str = raw_line[0..cut]
+            "${head}…[line cut]"
+        } else {
+            raw_line
+        }
+        out.push("${pad_u64_start(i + 1u64, 6u64)}\t${line}\n")
+    }
+    if end_idx < lines.len() {
+        out.push("[${lines.len() - end_idx} more lines]")
+    }
+    out
+}
+
+priv fn replace_first(s: str, old_text: str, new_text: str) -> str {
+    let idx = try { std.text.find(s, old_text)? } catch {
+        NotFound { .. } => return s.clone()
+    }
+    let left: view str = s[0..idx]
+    let right: view str = s[idx + old_text.len()..s.len()]
+    "${left}${new_text}${right}"
+}
+
+pub fn edit_replace_content(
+    content: str,
+    old_text: str,
+    new_text: str,
+    all: bool,
+    path: str = "",
+) -> str fails { MiniError } {
+    let res = edit_apply(path, content, old_text, new_text, all)?
+    res.0
+}
+
+priv fn edit_apply(
+    path: str,
+    content: str,
+    old_text: str,
+    new_text: str,
+    all: bool,
+) -> (str, str) fails { MiniError } {
+    if old_text.is_empty() {
+        fail err_msg("old text is empty")
+    }
+    let count = std.text.count(content, old_text)
+    if count > 0u64 {
+        if count > 1u64 && !all {
+            fail err_msg("old text matches ${count} times in ${path} (lines ${line_numbers(content, old_text)}); add more context or set all")
+        }
+        let out = if all {
+            std.text.replace(content, old_text, new_text)
+        } else {
+            replace_first(content, old_text, new_text)
+        }
+        if all {
+            return (out, "edited ${path}: ${count} replacements")
+        }
+        let first = try { std.text.find(content, old_text)? } catch {
+            NotFound { .. } => 0u64
+        }
+        return (out, edited_msg(path, line_of(content, first), new_text))
+    }
+    let lines = std.text.split(content, "\n")
+    let old_lines = split_lines(old_text)
+    let hits = match_lines(lines, old_lines)
+    if hits.len() == 1u64 || (hits.len() > 1u64 && all) {
+        let new_lines = split_lines(new_text)
+        let out_lines: Vec<str> = []
+        let prev = 0u64
+        for hi in 0..hits.len() {
+            let i = hits[hi]
+            for k in prev..i {
+                out_lines.push(lines[k].clone())
+            }
+            if lines[i].ends_with("\r") {
+                let added = crlf_lines(new_lines)
+                for k in 0..added.len() {
+                    out_lines.push(added[k].clone())
+                }
+            } else {
+                for k in 0..new_lines.len() {
+                    out_lines.push(new_lines[k].clone())
+                }
+            }
+            prev = i + old_lines.len()
+        }
+        for k in prev..lines.len() {
+            out_lines.push(lines[k].clone())
+        }
+        let out = std.text.join(out_lines, "\n")
+        if all {
+            return (out, "edited ${path}: ${hits.len()} replacements")
+        }
+        return (out, edited_msg(path, hits[0] + 1u64, new_text))
+    }
+    if hits.len() > 1u64 {
+        let nums: Vec<str> = []
+        for hi in 0..hits.len() {
+            nums.push("${hits[hi] + 1u64}")
+        }
+        fail err_msg("old text matches ${hits.len()} times in ${path} (lines ${std.text.join(nums, ", ")}); add more context or set all")
+    }
+    if closest_line(lines, old_lines) is .Some(i) {
+        fail err_msg("old text not found in ${path}. Closest match at line ${i + 1u64}:\n${numbered_context(split_lines(content), i)}")
+    }
+    fail err_msg("old text not found in ${path}. Read the file again: it may have changed.")
+}
+
+// ============================================================================
+// Glob matching and pure fallbacks
+// ============================================================================
+
+priv fn to_slash(s: str) -> str {
+    std.text.replace(s, "\\", "/")
+}
+
+priv fn trim_dot_slash(s: str) -> str {
+    if s.starts_with("./") {
+        let v: view str = s[2..s.len()]
+        v.to_owned()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn find_brace_end(s: str, open: u64) -> Option<u64> {
+    let depth = 0u64
+    for i in open..s.len() {
+        let b = s.byte(i)
+        if b == 123u8 {
+            depth += 1u64
+        } else if b == 125u8 {
+            depth -= 1u64
+            if depth == 0u64 {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+priv fn split_brace_alts(inner: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let depth = 0u64
+    let start = 0u64
+    for i in 0..inner.len() {
+        let b = inner.byte(i)
+        if b == 123u8 {
+            depth += 1u64
+        } else if b == 125u8 {
+            if depth > 0u64 {
+                depth -= 1u64
+            }
+        } else if b == 44u8 && depth == 0u64 {
+            let v: view str = inner[start..i]
+            parts.push(v.to_owned())
+            start = i + 1u64
+        }
+    }
+    let last: view str = inner[start..inner.len()]
+    parts.push(last.to_owned())
+    parts
+}
+
+priv fn expand_braces(pattern: str) -> Vec<str> {
+    for i in 0..pattern.len() {
+        if pattern.byte(i) == 123u8 {
+            let close_opt = find_brace_end(pattern, i)
+            if close_opt is .Some(close) {
+                let prefix: view str = pattern[0..i]
+                let inner: view str = pattern[i + 1u64..close]
+                let suffix: view str = pattern[close + 1u64..pattern.len()]
+                let alts = split_brace_alts(inner)
+                let out: Vec<str> = []
+                for alt in alts {
+                    let combined = "${prefix}${alt}${suffix}"
+                    let expanded = expand_braces(combined)
+                    for e in expanded {
+                        out.push(e.clone())
+                    }
+                }
+                return out
+            }
+        }
+    }
+    [pattern.clone()]
+}
+
+priv fn segment_plain_match(pat: str, pi: u64, text: str, ti: u64) -> bool {
+    if pi >= pat.len() {
+        return ti >= text.len()
+    }
+    let c = pat.byte(pi)
+    if c == 42u8 {
+        let next = loop (k: u64 = pi + 1u64) {
+            if k >= pat.len() {
+                break k
+            }
+            if pat.byte(k) == 42u8 {
+                continue(k + 1u64)
+            }
+            break k
+        }
+        if segment_plain_match(pat, next, text, ti) {
+            return true
+        }
+        if ti < text.len() {
+            return segment_plain_match(pat, pi, text, ti + 1u64)
+        }
+        return false
+    }
+    if c == 63u8 {
+        if ti >= text.len() {
+            return false
+        }
+        return segment_plain_match(pat, pi + 1u64, text, ti + 1u64)
+    }
+    if c == 92u8 && pi + 1u64 < pat.len() {
+        if ti >= text.len() {
+            return false
+        }
+        if text.byte(ti) != pat.byte(pi + 1u64) {
+            return false
+        }
+        return segment_plain_match(pat, pi + 2u64, text, ti + 1u64)
+    }
+    if c == 91u8 {
+        // Find the closing bracket for a character class.
+        let close = loop (k: u64 = pi + 1u64) {
+            if k >= pat.len() {
+                break pat.len()
+            }
+            if pat.byte(k) == 93u8 {
+                break k
+            }
+            continue(k + 1u64)
+        }
+        if close < pat.len() && ti < text.len() {
+            let tc = text.byte(ti)
+            let negate = if pi + 1u64 < close && (pat.byte(pi + 1u64) == 33u8 || pat.byte(pi + 1u64) == 94u8) { true } else { false }
+            let scan = pi + 1u64
+            if negate {
+                scan += 1u64
+            }
+            let matched = false
+            while scan < close {
+                let a = pat.byte(scan)
+                if scan + 2u64 < close && pat.byte(scan + 1u64) == 45u8 {
+                    let b = pat.byte(scan + 2u64)
+                    if tc >= a && tc <= b {
+                        matched = true
+                    }
+                    scan += 3u64
+                } else {
+                    if tc == a {
+                        matched = true
+                    }
+                    scan += 1u64
+                }
+            }
+            let ok = if negate { !matched } else { matched }
+            if ok {
+                return segment_plain_match(pat, close + 1u64, text, ti + 1u64)
+            }
+            return false
+        }
+    }
+    if ti >= text.len() {
+        return false
+    }
+    if text.byte(ti) != c {
+        return false
+    }
+    segment_plain_match(pat, pi + 1u64, text, ti + 1u64)
+}
+
+priv fn segment_match(pat: str, text: str) -> bool {
+    let variants = expand_braces(pat)
+    for v in variants {
+        if segment_plain_match(v, 0u64, text, 0u64) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn glob_parts_match(p: Vec<str>, pi: u64, r: Vec<str>, ri: u64) -> bool {
+    if pi >= p.len() {
+        return ri >= r.len()
+    }
+    if p[pi] == "**" {
+        let q = pi + 1u64
+        while q < p.len() && p[q] == "**" {
+            q += 1u64
+        }
+        if q >= p.len() {
+            return true
+        }
+        for i in ri..=r.len() {
+            if glob_parts_match(p, q, r, i) {
+                return true
+            }
+        }
+        return false
+    }
+    if ri >= r.len() {
+        return false
+    }
+    if !segment_match(p[pi], r[ri]) {
+        return false
+    }
+    glob_parts_match(p, pi + 1u64, r, ri + 1u64)
+}
+
+pub fn glob_match(pattern: str, rel: str) -> bool {
+    let p = trim_dot_slash(to_slash(pattern))
+    let r = trim_dot_slash(to_slash(rel))
+    let variants = expand_braces(p)
+    for variant in variants {
+        if !variant.contains("/") {
+            let base = path_base(r)
+            if segment_match(variant, base) {
+                return true
+            }
+            continue
+        }
+        let p_parts = std.text.split(variant, "/")
+        let r_parts = std.text.split(r, "/")
+        if glob_parts_match(p_parts, 0u64, r_parts, 0u64) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn skip_search_dir(name: str) -> bool {
+    name == ".git" || name == "node_modules" || name == ".hg" || name == ".svn"
+}
+
+priv fn join_path(base: str, child: str) -> str {
+    if base.is_empty() {
+        return child.clone()
+    }
+    if base.ends_with("/") {
+        return "${base}${child}"
+    }
+    "${base}/${child}"
+}
+
+priv fn is_file_path(path: str) -> bool needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    if st_opt is .Some(st) {
+        return st.kind is std.sys.FileKind.File
+    }
+    false
+}
+
+pub fn find_search_bin() -> (str, str) needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.which("bgrep", std.sys.WhichMode.BinaryOnly) is .Some(p) {
+        return ("bgrep", p)
+    }
+    let home = home_dir()
+    let candidates = [
+        std.path.join(home, ".local/bin/bgrep"),
+        std.path.join(home, ".cargo/bin/bgrep"),
+    ]
+    for cand in candidates {
+        if is_file_path(cand) {
+            return ("bgrep", cand.clone())
+        }
+    }
+    if std.sys.which("rg", std.sys.WhichMode.BinaryOnly) is .Some(p) {
+        return ("rg", p)
+    }
+    ("", "")
+}
+
+priv fn cap_lines(s: str, max_lines: u64, unit: str) -> str {
+    let lines = tool_text_lines(s)
+    if lines.len() <= max_lines {
+        return std.text.join(lines, "\n")
+    }
+    let head = lines.slice(0u64, max_lines)
+    "${std.text.join(head, "\n")}\n…[${lines.len() - max_lines} more ${unit} truncated]"
+}
+
+priv fn collect_files(root: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    let stack: Vec<(str, str)> = [(root.clone(), "".clone())]
+    loop {
+        if stack.is_empty() {
+            break
+        }
+        let item = stack.pop() ?? (root.clone(), "".clone())
+        let dir = item.0
+        let prefix = item.1
+        let listed: Option<Vec<std.sys.DirEntry>> = try {
+            Option.Some(std.sys.Fs.list(dir)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        if listed is .Some(entries) {
+            entries.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering {
+                std.text.cmp(a.name, b.name)
+            })
+            for ei in 0..entries.len() {
+                let e = entries[ei]
+                let rel = if prefix.is_empty() { e.name.clone() } else { "${prefix}/${e.name}" }
+                let full = join_path(dir, e.name)
+                if e.kind is std.sys.FileKind.Dir {
+                    if !skip_search_dir(e.name) {
+                        stack.push((full, rel))
+                    }
+                } else {
+                    out.push((full, rel))
+                }
+            }
+        }
+    }
+    out.sort_by(|a: (str, str), b: (str, str)| -> std.Ordering {
+        std.text.cmp(a.1, b.1)
+    })
+    out
+}
+
+priv fn is_binary_bytes(data: [u8]) -> bool {
+    let n = if data.len() > 512u64 { 512u64 } else { data.len() }
+    for i in 0..n {
+        if data[i] == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn scan_lines(s: str) -> Vec<str> {
+    if s.is_empty() {
+        return []
+    }
+    let end = if s.ends_with("\n") { s.len() - 1u64 } else { s.len() }
+    let cleaned: view str = s[0..end]
+    let parts = std.text.split(cleaned.to_owned(), "\n")
+    let out: Vec<str> = []
+    for p in parts {
+        if p.ends_with("\r") {
+            let v: view str = p[0..p.len() - 1u64]
+            out.push(v.to_owned())
+        } else {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+pub fn grep_fallback(
+    pattern: str,
+    root: str = ".",
+    glob: str = "",
+    ignore_case: bool = false,
+) -> str needs { std.sys.Fs } fails { MiniError } {
+    let expr = if ignore_case { "(?i)${pattern}" } else { pattern.clone() }
+    let re = try {
+        regex.Matcher.compile(expr, regex.CompileOptions {})?
+    } catch {
+        regex.Refused { .. } => fail err_msg("invalid regex: ${pattern}")
+    }
+    let root_stat = try {
+        std.sys.Fs.stat(root)?
+    } catch {
+        std.sys.IoError { .. } => fail err_msg("grep path not found: ${root}")
+    }
+    let matches: Vec<str> = []
+    let truncated = false
+    if !(root_stat.kind is std.sys.FileKind.Dir) {
+        let data = try { std.sys.Fs.read(root)? } catch {
+            std.sys.IoError { .. } => fail err_msg("cannot read: ${root}")
+        }
+        if !is_binary_bytes(data.view_of()) {
+            let lines = scan_lines(std.text.from_utf8_lossy(data))
+            for i in 0..lines.len() {
+                if regex.find(re, lines[i]) is .Some(_) {
+                    if matches.len() >= 200u64 {
+                        truncated = true
+                        break
+                    }
+                    matches.push("${root}:${i + 1u64}:${lines[i]}")
+                }
+            }
+        }
+    } else {
+        let files = collect_files(root)
+        for fi in 0..files.len() {
+            if truncated {
+                break
+            }
+            let full = files[fi].0
+            let rel = files[fi].1
+            if !glob.is_empty() && !glob_match(glob, rel) {
+                continue
+            }
+            let display = if root == "." { rel.clone() } else { to_slash(full) }
+            let data_opt: Option<Vec<u8>> = try {
+                Option.Some(std.sys.Fs.read(full)?)
+            } catch {
+                std.sys.IoError { .. } => Option.None,
+            }
+            if data_opt is .Some(data) {
+                if is_binary_bytes(data.view_of()) {
+                    continue
+                }
+                let lines = scan_lines(std.text.from_utf8_lossy(data))
+                for i in 0..lines.len() {
+                    if regex.find(re, lines[i]) is .Some(_) {
+                        if matches.len() >= 200u64 {
+                            truncated = true
+                            break
+                        }
+                        matches.push("${display}:${i + 1u64}:${lines[i]}")
+                    }
+                }
+            }
+            if truncated {
+                break
+            }
+        }
+    }
+    if matches.is_empty() {
+        return "(no matches)"
+    }
+    let out = std.text.join(matches, "\n")
+    if truncated {
+        return "${out}\n…[truncated at 200 matches]"
+    }
+    out
+}
+
+pub fn glob_fallback(pattern: str, root: str = ".") -> str needs { std.sys.Fs } fails { MiniError } {
+    let st = try {
+        std.sys.Fs.stat(root)?
+    } catch {
+        std.sys.IoError { .. } => fail err_msg("glob path not found: ${root}")
+    }
+    let paths: Vec<str> = []
+    if st.kind is std.sys.FileKind.Dir {
+        let files = collect_files(root)
+        for fi in 0..files.len() {
+            let full = files[fi].0
+            let rel = files[fi].1
+            if glob_match(pattern, rel) {
+                let display = if root == "." { rel.clone() } else { to_slash(full) }
+                paths.push(display)
+            }
+        }
+    } else {
+        if glob_match(pattern, ".") {
+            let display = if root == "." { ".".clone() } else { to_slash(root) }
+            paths.push(display)
+        }
+    }
+    if paths.is_empty() {
+        return "(no files)"
+    }
+    paths.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
+    cap_lines(std.text.join(paths, "\n"), 500u64, "files")
+}
+
+// ============================================================================
+// External search binaries
+// ============================================================================
+
+priv fn try_external_grep(
+    kind: str,
+    bin: str,
+    pattern: str,
+    root: str,
+    glob: str,
+    ignore_case: bool,
+) -> Option<str> needs { std.sys.Process } fails { MiniError } {
+    let cmd = std.sys.command(bin)
+    std.sys.arg(mut cmd, "-n")
+    std.sys.arg(mut cmd, "--no-heading")
+    std.sys.arg(mut cmd, "--color")
+    std.sys.arg(mut cmd, "never")
+    if ignore_case {
+        std.sys.arg(mut cmd, "-i")
+    }
+    if !glob.is_empty() {
+        std.sys.arg(mut cmd, "-g")
+        std.sys.arg(mut cmd, glob)
+    }
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, pattern)
+    std.sys.arg(mut cmd, root)
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    cmd.timeout_ns = 30_000_000_000u64
+    let out_opt: Option<std.sys.Output> = try {
+        Option.Some(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    if out_opt is .None {
+        return .None
+    }
+    let out = out_opt ?? std.sys.Output { status: std.sys.Exit.Unknown, stdout: "", stderr: "" }
+    match out.status {
+        .Code { code } => {
+            if code == 0u8 {
+                let res = out.stdout.trim()
+                if res.is_empty() {
+                    return .Some("(no matches)")
+                }
+                return .Some(cap_lines(res, 200u64, "matches"))
+            }
+            if code == 1u8 && out.stderr.trim().is_empty() {
+                return .Some("(no matches)")
+            }
+            if kind == "bgrep" && code == 2u8 {
+                let err_text = out.stderr.trim()
+                if !glob.is_empty() || err_text.contains("unexpected") || err_text.contains("unrecognized") {
+                    return .None
+                }
+            }
+            fail err_msg("${kind}: ${out.stderr.trim()}")
+        }
+        _ => {
+            fail err_msg("${kind}: failed")
+        }
+    }
+}
+
+priv fn try_external_glob(
+    bin: str,
+    pattern: str,
+    root: str,
+) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(bin)
+    std.sys.arg(mut cmd, "--files")
+    if !pattern.is_empty() {
+        std.sys.arg(mut cmd, "-g")
+        std.sys.arg(mut cmd, pattern)
+    }
+    std.sys.arg(mut cmd, root)
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    cmd.timeout_ns = 20_000_000_000u64
+    let out_opt: Option<std.sys.Output> = try {
+        Option.Some(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    if out_opt is .None {
+        return .None
+    }
+    let out = out_opt ?? std.sys.Output { status: std.sys.Exit.Unknown, stdout: "", stderr: "" }
+    match out.status {
+        .Code { code } => {
+            if code == 1u8 && out.stderr.trim().is_empty() {
+                return .Some("(no files)")
+            }
+            if code != 0u8 {
+                return .None
+            }
+            let lines = tool_text_lines(out.stdout)
+            if lines.is_empty() {
+                return .Some("(no files)")
+            }
+            let sorted = lines.clone()
+            sorted.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
+            return .Some(cap_lines(std.text.join(sorted, "\n"), 500u64, "files"))
+        }
+        _ => .None,
+    }
+}
+
+// ============================================================================
+// Tool implementations
+// ============================================================================
+
+pub fn tool_bash(
+    args: std.json.Value,
+    timeout_override_secs: i64 = 0,
+) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { MiniError } {
+    let command = j_get_str(args, "command")
+    let secs = if timeout_override_secs > 0i64 {
+        timeout_override_secs
+    } else {
+        arg_num(args, "timeout", 120i64)
+    }
+    shell(command, secs)?
+}
+
+pub fn tool_code(args: std.json.Value) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { MiniError } {
+    let script = j_get_str(args, "script")
+    let secs = arg_num(args, "timeout", 120i64)
+    shell(script, secs)?
+}
+
+priv fn read_error(path: str, kind: std.sys.IoKind, err_path: str) -> MiniError needs { std.sys.Fs } {
+    let base_err = std.text.show(std.sys.IoError { kind: kind, path: err_path.clone() })
+    if !(kind is std.sys.IoKind.NotFound) {
+        return err_msg(base_err)
+    }
+    let parent = path_dir(path)
+    let listed: Option<Vec<std.sys.DirEntry>> = try {
+        Option.Some(std.sys.Fs.list(parent)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    if listed is .Some(entries) {
+        let base = path_base(path)
+        let prefix = if base.len() > 3u64 {
+            let v: view str = base[0..3u64]
+            v.to_owned()
+        } else {
+            base
+        }
+        let names: Vec<str> = []
+        for e in entries {
+            if e.name.starts_with(prefix) {
+                names.push(e.name.clone())
+            }
+        }
+        if !names.is_empty() {
+            names.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
+            return err_msg("${base_err} (similar: ${std.text.join(names, ", ")})")
+        }
+    }
+    err_msg(base_err)
+}
+
+pub fn tool_read(args: std.json.Value) -> str needs { std.sys.Fs } fails { MiniError } {
+    let path = j_get_str(args, "path")
+    let fi = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { kind, path: epath } => fail read_error(path, kind, epath),
+    }
+    if fi.kind is std.sys.FileKind.Dir {
+        let entries = try { std.sys.Fs.list(path)? } catch {
+            std.sys.IoError { kind, path: epath } => fail read_error(path, kind, epath),
+        }
+        entries.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering {
+            std.text.cmp(a.name, b.name)
+        })
+        let out = ""
+        for e in entries {
+            if e.kind is std.sys.FileKind.Dir {
+                out.push("${e.name}/\n")
+            } else {
+                out.push("${e.name}\n")
+            }
+        }
+        return out
+    }
+    let data = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind, path: epath } => fail read_error(path, kind, epath),
+    }
+    let probe_end = if data.len() > 8000u64 { 8000u64 } else { data.len() }
+    let head: view [u8] = data[0..probe_end]
+    if is_binary_bytes(head) {
+        return "binary file, ${data.len()} bytes"
+    }
+    let text = std.text.from_utf8_lossy(data.view_of())
+    let lines = std.text.split(text, "\n")
+    if !lines.is_empty() && lines[lines.len() - 1u64].is_empty() {
+        lines.truncate(lines.len() - 1u64)
+    }
+    let start = clamp_min_u64(arg_num(args, "offset", 1i64))
+    let limit = clamp_min_u64(arg_num(args, "limit", 2000i64))
+    format_numbered_lines(lines, start, limit)
+}
+
+priv fn fs_io_msg(e: std.sys.IoError) -> MiniError {
+    err_msg(std.text.show(e))
+}
+
+pub fn tool_write(args: std.json.Value) -> str needs { std.sys.Fs } fails { MiniError } {
+    let undo = _dummy_undo()
+    tool_write_impl(args, mut undo, false)?
+}
+
+pub fn tool_write_undo(args: std.json.Value, mut undo: UndoState) -> str needs { std.sys.Fs } fails { MiniError } {
+    tool_write_impl(args, mut undo, true)?
+}
+
+priv fn _dummy_undo() -> UndoState {
+    UndoState {}
+}
+
+priv fn record_undo_file(mut undo: UndoState, path: str) needs { std.sys.Fs } {
+    if !undo.active {
+        return
+    }
+    for snap in undo.current.snaps {
+        if snap.path == path {
+            return
+        }
+    }
+    let existed = false
+    let data: Vec<u8> = []
+    let st_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    if st_opt is .Some(st) {
+        if st.kind is std.sys.FileKind.File {
+            let read_opt: Option<Vec<u8>> = try {
+                Option.Some(std.sys.Fs.read(path)?)
+            } catch {
+                std.sys.IoError { .. } => Option.None,
+            }
+            if read_opt is .Some(bytes) {
+                existed = true
+                data = bytes
+            }
+        }
+    }
+    undo.current.snaps.push(UndoSnap {
+        path: path.clone(),
+        existed: existed,
+        data: data,
+    })
+}
+
+priv fn tool_write_impl(
+    args: std.json.Value,
+    mut undo: UndoState,
+    use_undo: bool,
+) -> str needs { std.sys.Fs } fails { MiniError } {
+    let path = j_get_str(args, "path")
+    let content = j_get_str(args, "content")
+    if use_undo {
+        record_undo_file(mut undo, path)
+    }
+    let parent = path_dir(path)
+    try { std.sys.Fs.make_dir_all(parent)? } catch {
+        std.sys.IoError { kind, path: epath } => fail fs_io_msg(std.sys.IoError { kind: kind, path: epath }),
+    }
+    try { std.sys.Fs.write(path, std.bytes.of_str(content))? } catch {
+        std.sys.IoError { kind, path: epath } => fail fs_io_msg(std.sys.IoError { kind: kind, path: epath }),
+    }
+    "wrote ${content.len()} bytes to ${path}"
+}
+
+pub fn tool_edit(args: std.json.Value) -> str needs { std.sys.Fs } fails { MiniError } {
+    let undo = _dummy_undo()
+    tool_edit_impl(args, mut undo, false)?
+}
+
+pub fn tool_edit_undo(args: std.json.Value, mut undo: UndoState) -> str needs { std.sys.Fs } fails { MiniError } {
+    tool_edit_impl(args, mut undo, true)?
+}
+
+priv fn tool_edit_impl(
+    args: std.json.Value,
+    mut undo: UndoState,
+    use_undo: bool,
+) -> str needs { std.sys.Fs } fails { MiniError } {
+    let path = j_get_str(args, "path")
+    let old_text = j_get_str(args, "old")
+    let new_text = j_get_str(args, "new")
+    let all = j_get_bool(args, "all")
+    if old_text.is_empty() {
+        fail err_msg("old text is empty")
+    }
+    let data = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, path: epath } => fail read_error(path, kind, epath),
+    }
+    let content = std.text.from_utf8_lossy(data.view_of())
+    let res = edit_apply(path, content, old_text, new_text, all)?
+    if use_undo {
+        record_undo_file(mut undo, path)
+    }
+    try { std.sys.Fs.write(path, std.bytes.of_str(res.0))? } catch {
+        std.sys.IoError { kind, path: epath } => fail fs_io_msg(std.sys.IoError { kind: kind, path: epath }),
+    }
+    res.1
+}
+
+pub fn tool_grep(args: std.json.Value) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { MiniError } {
+    let pattern = j_get_str(args, "pattern")
+    let root_arg = j_get_str(args, "path")
+    let root = if root_arg.is_empty() { ".".clone() } else { root_arg }
+    let glob = j_get_str(args, "glob")
+    let ignore_case = j_get_bool(args, "ignore_case")
+    let (kind, bin) = find_search_bin()
+    if !bin.is_empty() {
+        let ext = try_external_grep(kind, bin, pattern, root, glob, ignore_case)?
+        if ext is .Some(out) {
+            return out
+        }
+    }
+    grep_fallback(pattern, root, glob, ignore_case)?
+}
+
+pub fn tool_glob(args: std.json.Value) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { MiniError } {
+    let pattern = j_get_str(args, "pattern")
+    let root_arg = j_get_str(args, "path")
+    let root = if root_arg.is_empty() { ".".clone() } else { root_arg }
+    let (_, bin) = find_search_bin()
+    if !bin.is_empty() {
+        if try_external_glob(bin, pattern, root) is .Some(out) {
+            return out
+        }
+    }
+    glob_fallback(pattern, root)?
+}

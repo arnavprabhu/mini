@@ -1,0 +1,364 @@
+namespace mini
+
+// ============================================================================
+// MCP unit and end-to-end tests
+// ============================================================================
+
+test "mcp sanitize replaces disallowed characters per rune" {
+    assert mcp_sanitize("") == "x"
+    assert mcp_sanitize("demo") == "demo"
+    assert mcp_sanitize("my.server/x y") == "my_server_x_y"
+    assert mcp_sanitize("--ok_1") == "--ok_1"
+    assert mcp_sanitize("café") == "caf_"
+    assert mcp_sanitize("a😀b") == "a_b"
+}
+
+test "mcp config paths and merging global plus trusted project" {
+    let env = std.sys.EnvMap.from([("HOME", "/home/u")]) ?? std.sys.EnvMap.empty()
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/home/u/.config/mini")?
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.Fs.make_dir_all("/proj/.mini")?
+        std.sys.Fs.make_dir_all("/proj/sub")?
+        std.sys.Fs.make_dir_all("/proj/sub/.mini")?
+        std.sys.write_text("/proj/.git", "gitdir: /proj")?
+        std.sys.write_text(
+            "/home/u/.config/mini/mcp.json",
+            r#"{"mcpServers":{"global_only":{"command":"g","args":["--x","1"],"env":{"A":"B","C":"D"}},"shared":{"command":"from-global","args":[],"env":{}},"emptycmd":{"command":"   "},"missingcmd":{"args":["x"]}}}"#,
+        )?
+        std.sys.write_text(
+            "/proj/.mini/mcp.json",
+            r#"{"mcpServers":{"shared":{"command":"from-root"},"root":{"command":"r","args":["--r"]}}}"#,
+        )?
+        std.sys.write_text(
+            "/proj/sub/.mini/mcp.json",
+            r#"{"mcpServers":{"shared":{"command":"from-cwd"},"cwd":{"command":"c","env":{"K":"V"}}}}"#,
+        )?
+
+        let paths_untrusted = mcp_config_paths("/proj/sub", false)
+        assert paths_untrusted.len() == 1
+        assert paths_untrusted[0] == "/home/u/.config/mini/mcp.json"
+
+        let paths_trusted = mcp_config_paths("/proj/sub", true)
+        assert paths_trusted.len() == 3
+        assert paths_trusted[0] == "/home/u/.config/mini/mcp.json"
+        assert paths_trusted[1] == "/proj/.mini/mcp.json"
+        assert paths_trusted[2] == "/proj/sub/.mini/mcp.json"
+
+        // cwd == git root must deduplicate the project config path.
+        let paths_dedup = mcp_config_paths("/proj", true)
+        assert paths_dedup.len() == 2
+        assert paths_dedup[1] == "/proj/.mini/mcp.json"
+
+        let untrusted = mcp_load_configs("/proj/sub", false)
+        assert untrusted.len() == 2
+        assert untrusted.contains("global_only")
+        assert untrusted.contains("shared")
+        assert !untrusted.contains("root")
+        assert !untrusted.contains("cwd")
+        assert !untrusted.contains("emptycmd")
+        assert !untrusted.contains("missingcmd")
+        let shared_u = untrusted.get("shared") ?? McpServerConfig {}
+        assert shared_u.command == "from-global"
+        let go = untrusted.get("global_only") ?? McpServerConfig {}
+        assert go.command == "g"
+        assert go.args.len() == 2
+        assert go.args[0] == "--x"
+        assert go.args[1] == "1"
+        assert go.env.len() == 2
+        assert (go.env.get("A") ?? "") == "B"
+        assert (go.env.get("C") ?? "") == "D"
+
+        let trusted = mcp_load_configs("/proj/sub", true)
+        assert trusted.len() == 4
+        assert trusted.contains("global_only")
+        assert trusted.contains("shared")
+        assert trusted.contains("root")
+        assert trusted.contains("cwd")
+        let shared_t = trusted.get("shared") ?? McpServerConfig {}
+        assert shared_t.command == "from-cwd"
+        let root = trusted.get("root") ?? McpServerConfig {}
+        assert root.command == "r"
+        assert root.args.len() == 1
+        assert root.args[0] == "--r"
+        let cwd = trusted.get("cwd") ?? McpServerConfig {}
+        assert cwd.command == "c"
+        assert cwd.env.len() == 1
+        assert (cwd.env.get("K") ?? "") == "V"
+    }
+}
+
+test "mcp invalid config warns and later configs still load" {
+    let env = std.sys.EnvMap.from([("HOME", "/home/u")]) ?? std.sys.EnvMap.empty()
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/home/u/.config/mini")?
+        std.sys.Fs.make_dir_all("/proj/.mini")?
+        std.sys.write_text("/home/u/.config/mini/mcp.json", "{not valid json")?
+        std.sys.write_text(
+            "/proj/.mini/mcp.json",
+            r#"{"mcpServers":{"good":{"command":"ok"}}}"#,
+        )?
+        let cfgs = mcp_load_configs("/proj", true)
+        assert cfgs.len() == 1
+        assert cfgs.contains("good")
+        assert (cfgs.get("good") ?? McpServerConfig {}).command == "ok"
+        let err_text = std.sys.Stdio.Capture.stderr_text()?
+        assert err_text.contains("warning: invalid mcp config")
+    }
+}
+
+test "mcp json-rpc response extraction filters ids and errors" {
+    let ok_resp = j_parse(r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true,"n":7}}"#)?
+    match mcp_extract_response(ok_resp, 1) {
+        .Some(.Ok(v)) => {
+            assert j_get_bool(v, "ok")
+            assert j_get_i64(v, "n") == 7
+        }
+        _ => assert false,
+    }
+
+    let notif = j_parse(r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}}"#)?
+    assert mcp_extract_response(notif, 1).is_none()
+
+    let null_id = j_parse(r#"{"jsonrpc":"2.0","id":null,"result":{}}"#)?
+    assert mcp_extract_response(null_id, 1).is_none()
+
+    let wrong_id = j_parse(r#"{"jsonrpc":"2.0","id":2,"result":{}}"#)?
+    assert mcp_extract_response(wrong_id, 1).is_none()
+
+    let string_id = j_parse(r#"{"jsonrpc":"2.0","id":"1","result":{}}"#)?
+    assert mcp_extract_response(string_id, 1).is_none()
+
+    let err_resp = j_parse(r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"no such method"}}"#)?
+    match mcp_extract_response(err_resp, 1) {
+        .Some(.Err(e)) => assert e.text() == "mcp error -32601: no such method",
+        _ => assert false,
+    }
+
+    let no_result = j_parse(r#"{"jsonrpc":"2.0","id":1}"#)?
+    match mcp_extract_response(no_result, 1) {
+        .Some(.Ok(v)) => assert v.is_null(),
+        _ => assert false,
+    }
+}
+
+test "mcp content formatting handles blocks and errors" {
+    let two = j_parse(r#"{"content":[{"type":"text","text":"hello"},{"type":"text","text":"world"}]}"#)?
+    let out_two = try { mcp_format_call_result(two)? } catch { _ => "FAIL" }
+    assert out_two == "hello\nworld"
+
+    let skipped = j_parse(r#"{"content":[{"type":"text","text":"a"},{"type":"text","text":""},{"type":"image","data":"xx"},{"type":"text","text":"b"}]}"#)?
+    let out_skip = try { mcp_format_call_result(skipped)? } catch { _ => "FAIL" }
+    assert out_skip == "a\nb"
+
+    let empty = j_parse(r#"{"content":[]}"#)?
+    let out_empty = try { mcp_format_call_result(empty)? } catch { _ => "FAIL" }
+    assert out_empty == ""
+
+    let missing = j_parse(r#"{"other":1}"#)?
+    let out_missing = try { mcp_format_call_result(missing)? } catch { _ => "FAIL" }
+    assert out_missing == ""
+
+    let null_content = j_parse(r#"{"content":null}"#)?
+    let out_null = try { mcp_format_call_result(null_content)? } catch { _ => "FAIL" }
+    assert out_null == ""
+
+    let is_err = j_parse(r#"{"content":[{"type":"text","text":"boom"}],"isError":true}"#)?
+    let err_msg = try {
+        let _ = mcp_format_call_result(is_err)?
+        "NO_ERROR"
+    } catch { MiniError.Message { msg } => msg, _ => "WRONG" }
+    assert err_msg == "boom"
+
+    let err_empty = j_parse(r#"{"content":[],"isError":true}"#)?
+    let err_empty_msg = try {
+        let _ = mcp_format_call_result(err_empty)?
+        "NO_ERROR"
+    } catch { MiniError.Message { msg } => msg, _ => "WRONG" }
+    assert err_empty_msg == "mcp tool error"
+
+    // Non-object results are returned raw, like the Go json.Unmarshal fallback.
+    let raw = j_parse(r#""hello""#)?
+    let out_raw = try { mcp_format_call_result(raw)? } catch { _ => "FAIL" }
+    assert out_raw == j_encode(raw)
+
+    let bad_content = j_parse(r#"{"content":"nope"}"#)?
+    let out_bad = try { mcp_format_call_result(bad_content)? } catch { _ => "FAIL" }
+    assert out_bad == j_encode(bad_content)
+
+    let bad_text = j_parse(r#"{"content":[{"type":"text","text":42}]}"#)?
+    let out_bad_text = try { mcp_format_call_result(bad_text)? } catch { _ => "FAIL" }
+    assert out_bad_text == j_encode(bad_text)
+}
+
+priv fn mock_mcp_script() -> str {
+    let lines: Vec<str> = [
+        "import sys, json, os",
+        "def send(o):",
+        "    print(json.dumps(o), flush=True)",
+        "for line in sys.stdin:",
+        "    line = line.strip()",
+        "    if not line:",
+        "        continue",
+        "    try:",
+        "        req = json.loads(line)",
+        "    except Exception:",
+        "        continue",
+        "    mid = req.get('id')",
+        "    method = req.get('method')",
+        "    if method == 'initialize':",
+        "        send({'jsonrpc':'2.0','method':'notifications/message','params':{'level':'info','msg':'booting'}})",
+        "        send({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':'2024-11-05','capabilities':{},'serverInfo':{'name':'mock','version':'1'}}})",
+        "    elif method == 'notifications/initialized':",
+        "        p = os.environ.get('MOCK_MARKER')",
+        "        if p:",
+        "            open(p, 'w').write('ok')",
+        "    elif method == 'tools/list':",
+        "        send({'jsonrpc':'2.0','id':999,'result':{}})",
+        "        send({'jsonrpc':'2.0','method':'notifications/progress','params':{'progress':1}})",
+        "        tools = [",
+        "            {'name':'echo','description':'Echo text','inputSchema':{'type':'object','properties':{'msg':{'type':'string'}}}},",
+        "            {'name':'multi','description':'Multi','inputSchema':{'type':'object'}},",
+        "            {'name':'fail','description':'Fail','inputSchema':{'type':'object'}},",
+        "            {'name':'fail_empty','description':'Fail empty'},",
+        "            {'name':'rpcerr','description':'RPC error'},",
+        "            {'name':'weird.tool/x','description':'','inputSchema':{'properties':{'x':{'type':'string'}}}},",
+        "            {'name':'bare','description':''},",
+        "            {'name':'','description':'skip me'}",
+        "        ]",
+        "        send({'jsonrpc':'2.0','id':mid,'result':{'tools':tools}})",
+        "    elif method == 'tools/call':",
+        "        params = req.get('params') or {}",
+        "        name = params.get('name')",
+        "        args = params.get('arguments') or {}",
+        "        if name == 'echo':",
+        "            send({'jsonrpc':'2.0','id':mid,'result':{'content':[{'type':'text','text':'echo:' + str(args.get('msg',''))}]}})",
+        "        elif name == 'multi':",
+        "            send({'jsonrpc':'2.0','id':mid,'result':{'content':[{'type':'text','text':'a'},{'type':'text','text':''},{'type':'text','text':'b'}]}})",
+        "        elif name == 'fail':",
+        "            send({'jsonrpc':'2.0','id':mid,'result':{'content':[{'type':'text','text':'boom'}],'isError':True}})",
+        "        elif name == 'fail_empty':",
+        "            send({'jsonrpc':'2.0','id':mid,'result':{'content':[],'isError':True}})",
+        "        elif name == 'rpcerr':",
+        "            send({'jsonrpc':'2.0','id':mid,'error':{'code':-32000,'message':'rpc boom'}})",
+        "        elif name == 'weird.tool/x':",
+        "            send({'jsonrpc':'2.0','id':mid,'result':{'content':[{'type':'text','text':'weird'}]}})",
+        "        else:",
+        "            send({'jsonrpc':'2.0','id':mid,'result':{'content':[{'type':'text','text':'bare'}]}})",
+    ]
+    std.text.join(lines, "\n")
+}
+
+priv fn test_mcp_call(mut mgr: McpManager, full_name: str, args: std.json.Value) -> std.Result<str, MiniError> needs { std.sys.Clock } {
+    try {
+        .Ok(mcp_call_tool(mut mgr, full_name, args)?)
+    } catch {
+        e => .Err(e)
+    }
+}
+
+priv fn test_result_text(r: std.Result<str, MiniError>) -> str {
+    match r {
+        .Ok(_) => "NO_ERROR"
+        .Err(e) => e.text()
+    }
+}
+
+priv fn test_result_value(r: std.Result<str, MiniError>) -> str {
+    match r {
+        .Ok(s) => s.clone(),
+        .Err(e) => "ERROR: ${e.text()}"
+    }
+}
+
+test "mcp stdio client end to end" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.with_prefix("mini-mcp-home-")?
+        let home_path = home.path()
+        defer std.r#test.TempDir.close_quiet(move home)
+        let proj = std.r#test.TempDir.with_prefix("mini-mcp-proj-")?
+        let proj_path = proj.path()
+        defer std.r#test.TempDir.close_quiet(move proj)
+
+        let mini_dir = path_join(proj_path, ".mini")
+        std.sys.Fs.make_dir_all(mini_dir)?
+        let marker_path = path_join(proj_path, "marker.txt")
+        let script = mock_mcp_script()
+        let cfg = j_obj([
+            ("mcpServers", j_obj([
+                ("demo", j_obj([
+                    ("command", j_str("python3")),
+                    ("args", j_list([j_str("-u"), j_str("-c"), j_str(script)])),
+                    ("env", j_obj([("MOCK_MARKER", j_str(marker_path))])),
+                ])),
+            ])),
+        ])
+        std.sys.write_text(path_join(mini_dir, "mcp.json"), j_encode(cfg))?
+
+        let patch0 = std.sys.EnvPatch.new()
+        let patch = try { patch0.set("HOME", home_path)? } catch { std.Malformed { .. } => std.sys.EnvPatch.new() }
+        provide { std.sys.Env.Overlay(patch) } {
+            let untrusted = mcp_init(proj_path, false)
+            assert mcp_list_tools(untrusted).len() == 0
+            mcp_close_all(move untrusted)
+            assert !(std.sys.Fs.exists(marker_path) ?? true)
+
+            let mgr = mcp_init(proj_path, true)
+            let marker_text = try { std.sys.Fs.read_text(marker_path)? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+            assert marker_text == "ok"
+            let tools = mcp_list_tools(mgr)
+            assert tools.len() == 7
+
+            let saw_echo = false
+            let saw_weird = false
+            let saw_bare = false
+            for t in tools {
+                if t.full_name == "mcp_demo_echo" {
+                    saw_echo = true
+                    assert t.server == "demo"
+                    assert t.orig_name == "echo"
+                    assert t.desc == "Echo text"
+                } else if t.full_name == "mcp_demo_weird_tool_x" {
+                    saw_weird = true
+                    assert t.server == "demo"
+                    assert t.orig_name == "weird.tool/x"
+                    assert t.desc == "MCP tool weird.tool/x from demo"
+                } else if t.full_name == "mcp_demo_bare" {
+                    saw_bare = true
+                    assert t.desc == "MCP tool bare from demo"
+                }
+            }
+            assert saw_echo
+            assert saw_weird
+            assert saw_bare
+
+            let schema_echo = mcp_tool_schema(mgr, "mcp_demo_echo") ?? j_null()
+            assert j_get_str(schema_echo, "type") == "object"
+            assert j_has(schema_echo, "properties")
+
+            let schema_weird = mcp_tool_schema(mgr, "mcp_demo_weird_tool_x") ?? j_null()
+            assert j_get_str(schema_weird, "type") == "object"
+            assert j_has(schema_weird, "properties")
+
+            let schema_bare = mcp_tool_schema(mgr, "mcp_demo_bare") ?? j_null()
+            assert j_get_str(schema_bare, "type") == "object"
+            assert j_has(schema_bare, "properties")
+
+            assert mcp_tool_schema(mgr, "mcp_missing").is_none()
+
+            let echo_args = j_obj([("msg", j_str("hi"))])
+            assert test_result_value(test_mcp_call(mut mgr, "mcp_demo_echo", echo_args)) == "echo:hi"
+            assert test_result_value(test_mcp_call(mut mgr, "mcp_demo_multi", j_empty_obj())) == "a\nb"
+            assert test_result_value(test_mcp_call(mut mgr, "mcp_demo_weird_tool_x", j_empty_obj())) == "weird"
+            assert test_result_value(test_mcp_call(mut mgr, "mcp_demo_bare", j_empty_obj())) == "bare"
+
+            assert test_result_text(test_mcp_call(mut mgr, "mcp_demo_fail", j_empty_obj())) == "boom"
+            assert test_result_text(test_mcp_call(mut mgr, "mcp_demo_fail_empty", j_empty_obj())) == "mcp tool error"
+            assert test_result_text(test_mcp_call(mut mgr, "mcp_demo_rpcerr", j_empty_obj())) == "mcp error -32000: rpc boom"
+            let unknown_msg = test_result_text(test_mcp_call(mut mgr, "mcp_missing", j_empty_obj()))
+            assert unknown_msg.contains("unknown mcp tool")
+
+            mcp_close_all(move mgr)
+        }
+    }
+}

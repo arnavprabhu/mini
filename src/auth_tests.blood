@@ -1,0 +1,760 @@
+namespace mini
+
+// ============================================================================
+// Test helpers
+// ============================================================================
+
+priv fn make_test_jwt(claims_json: str) -> str {
+    let hb = std.bytes.of_str("{\"alg\":\"RS256\",\"typ\":\"JWT\"}")
+    let pb = std.bytes.of_str(claims_json)
+    let header = std.enc.base64_str(hb.view_of(), std.enc.Base64.UrlNoPad)
+    let payload = std.enc.base64_str(pb.view_of(), std.enc.Base64.UrlNoPad)
+    std.text.concat(std.text.concat(header, "."), std.text.concat(payload, ".sig"))
+}
+
+priv fn auth_env(home: str) -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from([("HOME", home.clone())])?
+}
+
+priv fn write_auth_file(path: str, content: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = path_dir(path)
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write(path, std.bytes.of_str(content))?
+}
+
+priv fn stub_ok(body: str) -> http.ClientStubConfig {
+    http.ClientStubConfig {
+        default_reply: Option.Some(http.StubReply.Ok {
+            status: 200u16,
+            headers: http.ClientHeaders.new(),
+            body: std.bytes.of_str(body),
+        }),
+    }
+}
+
+priv fn stub_status(status: u16, body: str) -> http.ClientStubConfig {
+    http.ClientStubConfig {
+        default_reply: Option.Some(http.StubReply.Ok {
+            status,
+            headers: http.ClientHeaders.new(),
+            body: std.bytes.of_str(body),
+        }),
+    }
+}
+
+priv layer AuthTestClock(wall_ns: i64): std.sys.Clock {
+    fn now() -> u64 { 0u64 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: wall_ns } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0i64 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+// ============================================================================
+// Scripted mock client (for device-flow pending/slow-down and other multi-call tests)
+// ============================================================================
+
+priv fn auth_clone_reply(r: http.StubReply) -> http.StubReply {
+    match r {
+        http.StubReply.Ok { status, headers, body } => http.StubReply.Ok {
+            status,
+            headers: headers.clone(),
+            body: body.clone(),
+        },
+        http.StubReply.Err { kind } => http.StubReply.Err { kind: kind.clone() },
+        http.StubReply.BodyErr { status, headers, prefix, kind } => http.StubReply.BodyErr {
+            status,
+            headers: headers.clone(),
+            prefix: prefix.clone(),
+            kind: kind.clone(),
+        },
+    }
+}
+
+priv struct AuthSeqState {
+    replies: Vec<http.StubReply>,
+    cursor: u64,
+}
+
+priv shareable service AuthSeqCtl {
+    fn push(reply: http.StubReply);
+    fn next() -> Option<http.StubReply>;
+    fn remaining() -> u64;
+}
+
+priv layer AuthSeqCtlMem: AuthSeqCtl {
+    let state: std.sync.Shared<std.sync.Mutex<AuthSeqState>> =
+        std.sync.Shared.new_mutex<AuthSeqState>(AuthSeqState { replies: [], cursor: 0u64 })
+
+    fn push(reply: http.StubReply) {
+        std.sync.Shared.with_mutex<AuthSeqState, ()>(state, |mut st: AuthSeqState| {
+            st.replies.push(auth_clone_reply(reply))
+        })
+    }
+
+    fn next() -> Option<http.StubReply> {
+        let out: Option<http.StubReply> = Option.None
+        std.sync.Shared.with_mutex<AuthSeqState, ()>(state, |mut st: AuthSeqState| {
+            if st.cursor < st.replies.len() {
+                let idx = st.cursor
+                st.cursor += 1u64
+                out = Option.Some(auth_clone_reply(st.replies[idx]))
+            }
+        })
+        out
+    }
+
+    fn remaining() -> u64 {
+        std.sync.Shared.with_mutex<AuthSeqState, u64>(state, |mut st: AuthSeqState| -> u64 {
+            st.replies.len() - st.cursor
+        })
+    }
+}
+
+priv layer AuthSeqClient: http.Client needs { http.Client, http.ClientStubCtrl, AuthSeqCtl } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        if AuthSeqCtl.next() is .Some(reply) {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.set_default_reply(Option.Some(reply))
+        }
+        http.Client.open(req)?
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        http.Client.close_body(move handle)?
+    }
+
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let _ = max_in_flight
+        let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+        for req in reqs {
+            if AuthSeqCtl.next() is .Some(reply) {
+                http.ClientStubCtrl.clear_routes()
+                http.ClientStubCtrl.set_default_reply(Option.Some(reply))
+            }
+            let res: Result<http.ClientResponse, http.ClientError> = try {
+                Result.Ok(http.Client.execute(req)?)
+            } catch {
+                err => Result.Err(err)
+            }
+            out.push(move res)
+        }
+        out
+    }
+}
+
+// ============================================================================
+// JWT / PKCE / parser unit tests
+// ============================================================================
+
+test "JWT extraction and PKCE generation" {
+    let tok = make_test_jwt("{\"exp\":1900000000,\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct_abc123\"}}")
+    assert jwt_account_id(tok.clone()) == "acct_abc123"
+    assert jwt_expiry(tok) == 1900000000i64
+
+    let top = make_test_jwt("{\"exp\":1700000000,\"account_id\":\"acct_top\"}")
+    assert jwt_account_id(top.clone()) == "acct_top"
+    assert jwt_expiry(top) == 1700000000i64
+
+    assert jwt_account_id("not-a-jwt".clone()) == ""
+    assert jwt_expiry("not-a-jwt".clone()) == 0i64
+
+    provide { std.sys.Random.Fixed } {
+        let (verifier, challenge, state) = pkce_pair()?
+        assert verifier.len() == 43u64
+        assert challenge.len() == 43u64
+        assert state.len() == 32u64
+        let digest = std.crypto.sha256(verifier.clone())
+        let want_challenge = std.enc.base64_str(digest[0..32], std.enc.Base64.UrlNoPad)
+        assert challenge == want_challenge
+        assert !verifier.contains("=")
+        assert !challenge.contains("=")
+    }
+}
+
+test "auth callback parser and Codex authorization URL" {
+    let code = parse_auth_callback("http://localhost:1455/auth/callback?code=manual123&state=s1", "s1")?
+    assert code == "manual123"
+    assert parse_auth_callback("manual-code", "s1")? == "manual-code"
+
+    let mismatch_failed: bool = try {
+        let _ = parse_auth_callback("http://localhost:1455/auth/callback?code=x&state=wrong", "s1")?
+        false
+    } catch {
+        e => e is MiniError.Message { msg: "OAuth state mismatch" }
+    }
+    assert mismatch_failed
+
+    let err_failed: bool = try {
+        let _ = parse_auth_callback("http://localhost/cb?error=access_denied&error_description=nope", "s1")?
+        false
+    } catch {
+        e => e is MiniError.Message { msg: "access_denied: nope" }
+    }
+    assert err_failed
+
+    let eps = OAuthEndpoints.default()
+    let auth_url = codex_build_auth_url_with("chal", "st1", eps.clone())
+    assert auth_url.starts_with("https://auth.openai.com/oauth/authorize?")
+    let u = std.url.parse(auth_url)?
+    let q = u.query ?? ""
+    assert (std.url.query_param(q, "client_id") ?? "") == eps.codex_client_id
+    assert (std.url.query_param(q, "code_challenge") ?? "") == "chal"
+    assert (std.url.query_param(q, "code_challenge_method") ?? "") == "S256"
+    assert (std.url.query_param(q, "redirect_uri") ?? "") == eps.codex_redirect_uri
+    assert (std.url.query_param(q, "response_type") ?? "") == "code"
+    assert (std.url.query_param(q, "scope") ?? "") == "openid profile email offline_access"
+    assert (std.url.query_param(q, "state") ?? "") == "st1"
+    assert (std.url.query_param(q, "originator") ?? "") == eps.codex_originator
+    assert (std.url.query_param(q, "id_token_add_organizations") ?? "") == "true"
+    assert (std.url.query_param(q, "codex_cli_simplified_flow") ?? "") == "true"
+}
+
+// ============================================================================
+// Token storage and external discovery
+// ============================================================================
+
+test "OAuth storage and external discovery" {
+    let env = auth_env("/home/test")?
+    let jwt_tok = make_test_jwt("{\"exp\":1900000000,\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct_from_jwt\"}}")
+    let codex_auth = "{\"auth_mode\":\"chatgpt\",\"tokens\":{\"access_token\":\"${jwt_tok}\",\"refresh_token\":\"ref-c\",\"id_token\":\"${jwt_tok}\"}}"
+    let exp_time = "2030-01-02T03:04:05Z"
+    let grok_auth = "{\"access_token\":\"grok-ext\",\"refresh_token\":\"ref-g\",\"expires_at\":\"${exp_time}\"}"
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env),
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+    } {
+        write_auth_file("/home/test/.codex/auth.json", codex_auth)?
+        write_auth_file("/home/test/.grok/auth.json", grok_auth)?
+
+        let .Some(tok) = oauth_get_token("codex") else { assert false; return }
+        assert tok.access_token == jwt_tok
+        assert tok.refresh_token == "ref-c"
+        assert tok.account_id == "acct_from_jwt"
+
+        let .Some(gtok) = oauth_get_token("supergrok") else { assert false; return }
+        assert gtok.access_token == "grok-ext"
+        assert gtok.refresh_token == "ref-g"
+        assert gtok.expires_at == 1893553445i64
+
+        assert oauth_external_path("codex") == "/home/test/.codex/auth.json"
+        assert oauth_external_path("supergrok") == "/home/test/.grok/auth.json"
+        assert oauth_external_path("clinepass") == "/home/test/.cline/data/settings/providers.json"
+
+        let saved = OAuthToken {
+            access_token: "mini-saved",
+            refresh_token: "mini-ref",
+            id_token: "",
+            account_id: "acct-saved",
+            expires_at: 0i64,
+        }
+        oauth_save_token("codex", saved)?
+        assert oauth_has_saved_token("codex")
+        let .Some(got) = oauth_get_token("codex") else { assert false; return }
+        assert got.access_token == "mini-saved" && got.account_id == "acct-saved"
+
+        assert oauth_delete_token("codex")?
+        assert !oauth_has_saved_token("codex")
+        assert !oauth_delete_token("codex")?
+        let .Some(fallback) = oauth_get_token("codex") else { assert false; return }
+        assert fallback.access_token == jwt_tok
+    }
+}
+
+test "auth.json is written atomically with mode 0600" {
+    if std.os.target() is .Windows {
+        return
+    }
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Random.Live,
+        std.sys.Clock.Fixed,
+    } {
+        let td: std.test.TempDir = std.test.TempDir.with_prefix("mini-auth")?
+        defer std.test.TempDir.close_quiet(move td)
+        let home = std.test.TempDir.path(td)
+        let env = auth_env(home)?
+        provide { std.sys.Env.Fixed(move env) } {
+            oauth_save_token("codex", OAuthToken { access_token: "secret", ..OAuthToken {} })?
+            let st = std.sys.Fs.stat(auth_path())?
+            assert (st.mode & 0o777u16) == 0o600u16
+        }
+    }
+}
+
+// ============================================================================
+// Token refresh
+// ============================================================================
+
+test "OAuth auto refresh and force refresh" {
+    let env = auth_env("/home/test")?
+    let token_body = "{\"access_token\":\"fresh-tok\",\"refresh_token\":\"fresh-ref\",\"expires_in\":3600}"
+    // Clock at 200 seconds: old token expires_at=100 is expired, 10000 is not.
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env),
+        AuthTestClock(200_000_000_000i64),
+        std.sys.Random.Fixed,
+        http.Client.Stub(stub_ok(token_body)),
+    } {
+        oauth_save_token("supergrok", OAuthToken {
+            access_token: "old-tok",
+            refresh_token: "old-ref",
+            expires_at: 100i64,
+            ..OAuthToken {}
+        })?
+        let p = Provider { name: "supergrok", oauth: true }
+        let cfg = Config { provider: "supergrok", key: "old-tok" }
+        let eps = OAuthEndpoints.default()
+        let (access, _) = oauth_ensure_token_with(p.clone(), cfg.clone(), false, eps.clone())?
+        assert access == "fresh-tok"
+        assert http.ClientStubCtrl.request_count() == 1u64
+        let reqs = http.ClientStubCtrl.requests()
+        let req = reqs[0]
+        let body_text: str = match req.body {
+            http.ClientBody.Text { data } => data.clone(),
+            http.ClientBody.Json { data } => data.clone(),
+            http.ClientBody.Bytes { data } => std.text.from_utf8_lossy(data.view_of()),
+            http.ClientBody.Empty => "",
+        }
+        assert body_text.contains("grant_type=refresh_token")
+        assert body_text.contains("refresh_token=old-ref")
+        assert body_text.contains("client_id=b1a00492-073a-47ea-816f-4c329264a828")
+
+        let .Some(saved) = oauth_get_token("supergrok") else { assert false; return }
+        assert saved.access_token == "fresh-tok"
+        assert saved.refresh_token == "fresh-ref"
+
+        // Force-refresh path with locally unexpired token.
+        oauth_save_token("supergrok", OAuthToken {
+            access_token: "revoked-tok",
+            refresh_token: "ref-2",
+            expires_at: 10_000i64,
+            ..OAuthToken {}
+        })?
+        let (access2, _) = oauth_ensure_token_with(p.clone(), Config { provider: "supergrok", key: "revoked-tok" }, true, eps.clone())?
+        assert access2 == "fresh-tok"
+        assert http.ClientStubCtrl.request_count() == 2u64
+
+        // oauth_ensure_fresh returns the refreshed token.
+        oauth_save_token("supergrok", OAuthToken {
+            access_token: "old3",
+            refresh_token: "ref-3",
+            expires_at: 100i64,
+            ..OAuthToken {}
+        })?
+        let .Some(fresh) = oauth_ensure_fresh_with("supergrok", eps.clone()) else { assert false; return }
+        assert fresh.access_token == "fresh-tok"
+
+        // Codex refresh includes codex client id.
+        oauth_refresh_token_with("codex", OAuthToken {
+            access_token: "cx-old",
+            refresh_token: "cx-ref",
+            ..OAuthToken {}
+        }, eps)?
+        let reqs2 = http.ClientStubCtrl.requests()
+        let last = reqs2[reqs2.len() - 1u64]
+        let last_body: str = match last.body {
+            http.ClientBody.Text { data } => data.clone(),
+            _ => "",
+        }
+        assert last_body.contains("client_id=app_EMoamEEZ73f0CkXaXp7hrann")
+    }
+}
+
+// ============================================================================
+// Codex PKCE browser flow
+// ============================================================================
+
+test "Codex OAuth PKCE flow over localhost callback" {
+    let env = auth_env("/home/test")?
+    let jwt_tok = make_test_jwt("{\"exp\":1900000000,\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct_pkce\"}}")
+    let token_body = "{\"access_token\":\"${jwt_tok}\",\"refresh_token\":\"ref-pkce\",\"expires_in\":3600}"
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env),
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.sys.Net.Live,
+        http.Client.Stub(stub_ok(token_body)),
+    } {
+        // Pick a free loopback port.
+        let probe = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        let port_res: Result<u16, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.local_port(probe)?)
+        } catch {
+            e => Result.Err(e)
+        }
+        std.sys.Net.close_quiet(move probe)
+        let port = match port_res { .Ok(p) => p, .Err(e) => { fail e } }
+        let addr = "127.0.0.1:${port}"
+        let eps = OAuthEndpoints.default()
+        eps.codex_redirect_addr = addr.clone()
+        eps.codex_redirect_uri = "http://localhost:${port}/auth/callback"
+
+        let out = ""
+        let tok = codex_oauth_login_with_opener(mut out, eps.clone(), |auth_url: str| {
+            let u_opt: Option<std.url.Url> = try {
+                Option.Some(std.url.parse(auth_url)?)
+            } catch {
+                _ => Option.None
+            }
+            let u = match u_opt {
+                .Some(v) => v,
+                .None => return,
+            }
+            let q = match u.query {
+                .Some(v) => v,
+                .None => "",
+            }
+            let state = std.url.query_param(q, "state") ?? ""
+            let sock_addr_opt: Option<std.sys.SocketAddr> = try {
+                Option.Some(std.sys.SocketAddr.parse(addr.clone())?)
+            } catch {
+                _ => Option.None
+            }
+            let sock_addr = match sock_addr_opt {
+                .Some(v) => v,
+                .None => return,
+            }
+            let fd_opt: Option<std.os.Fd> = try {
+                Option.Some(std.sys.Net.connect(sock_addr, Option.None)?)
+            } catch {
+                _ => Option.None
+            }
+            let fd = match fd_opt {
+                .Some(v) => v,
+                .None => return,
+            }
+            let req = "GET /auth/callback?code=auth-code-99&state=${state} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            let bytes = std.bytes.of_str(req)
+            let _: Result<(), std.sys.IoError> = try {
+                std.sys.Net.send(fd, bytes.view_of())?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e)
+            }
+            std.sys.Net.close_quiet(move fd)
+        })?
+        assert tok.access_token == jwt_tok
+        assert tok.refresh_token == "ref-pkce"
+        assert tok.account_id == "acct_pkce"
+        assert out.contains("Opening browser for ChatGPT Sub sign-in")
+        assert http.ClientStubCtrl.request_count() == 1u64
+        let reqs = http.ClientStubCtrl.requests()
+        let body_text: str = match reqs[0].body {
+            http.ClientBody.Text { data } => data.clone(),
+            _ => "",
+        }
+        assert body_text.contains("code=auth-code-99")
+        assert body_text.contains("code_verifier=")
+        assert body_text.contains("grant_type=authorization_code")
+        assert body_text.contains("redirect_uri=http%3A%2F%2Flocalhost%3A${port}%2Fauth%2Fcallback")
+    }
+}
+
+test "Codex OAuth manual paste fallback when port is occupied" {
+    let env = auth_env("/home/test")?
+    let token_body = "{\"access_token\":\"manual-tok\",\"refresh_token\":\"manual-ref\",\"expires_in\":3600}"
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env),
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.sys.Net.Live,
+        http.Client.Stub(stub_ok(token_body)),
+    } {
+        let blocker = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move blocker)
+        let port = std.sys.Net.local_port(blocker)?
+        let addr = "127.0.0.1:${port}"
+        let eps = OAuthEndpoints.default()
+        eps.codex_redirect_addr = addr.clone()
+        eps.codex_redirect_uri = "http://localhost:${port}/auth/callback"
+
+        let out = ""
+        let tok = codex_oauth_login_with_fallback(
+            mut out,
+            eps,
+            |_u: str| (),
+            |_label: str| -> Option<str> { Option.Some("paste-code") },
+        )?
+        assert tok.access_token == "manual-tok"
+        assert tok.refresh_token == "manual-ref"
+        assert out.contains("Open this URL to sign in with ChatGPT Sub")
+        assert http.ClientStubCtrl.request_count() == 1u64
+        let reqs = http.ClientStubCtrl.requests()
+        let body_text: str = match reqs[0].body {
+            http.ClientBody.Text { data } => data.clone(),
+            _ => "",
+        }
+        assert body_text.contains("code=paste-code")
+    }
+}
+
+// ============================================================================
+// SuperGrok device flow
+// ============================================================================
+
+test "SuperGrok device login flow polls pending then succeeds" {
+    let env = auth_env("/home/test")?
+    let device_body = "{\"device_code\":\"dev-1\",\"user_code\":\"ABCD-1234\",\"verification_uri\":\"https://accounts.x.ai/oauth2/device\",\"verification_uri_complete\":\"https://accounts.x.ai/oauth2/device?user_code=ABCD-1234\",\"expires_in\":60,\"interval\":0}"
+    let pending_body = "{\"error\":\"authorization_pending\"}"
+    let success_body = "{\"access_token\":\"grok-live-tok\",\"refresh_token\":\"grok-live-ref\",\"expires_in\":7200}"
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env),
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        AuthSeqCtlMem,
+        AuthSeqClient,
+    } {
+        AuthSeqCtl.push(http.StubReply.Ok { status: 200u16, headers: http.ClientHeaders.new(), body: std.bytes.of_str(device_body) })
+        AuthSeqCtl.push(http.StubReply.Ok { status: 400u16, headers: http.ClientHeaders.new(), body: std.bytes.of_str(pending_body) })
+        AuthSeqCtl.push(http.StubReply.Ok { status: 200u16, headers: http.ClientHeaders.new(), body: std.bytes.of_str(success_body) })
+
+        let eps = OAuthEndpoints.default()
+        eps.grok_device_auth_url = "https://auth.test/device/code"
+        eps.grok_token_url = "https://auth.test/token"
+        eps.grok_default_interval_ms = 0u64
+
+        let opened = ""
+        let out = ""
+        let tok = grok_device_login_with_opener(mut out, eps, |u: str| { opened = u.clone() })?
+        assert tok.access_token == "grok-live-tok"
+        assert tok.refresh_token == "grok-live-ref"
+        assert out.contains("ABCD-1234")
+        assert opened == "https://accounts.x.ai/oauth2/device?user_code=ABCD-1234"
+        assert AuthSeqCtl.remaining() == 0u64
+        assert http.ClientStubCtrl.request_count() == 3u64
+    }
+}
+
+// ============================================================================
+// ClinePass providers.json, WorkOS prefix, refresh
+// ============================================================================
+
+test "ClinePass external providers auth prefers latest entry and WorkOS prefix" {
+    let env = auth_env("/home/test")?
+    let providers_one = "{\"providers\":{\"cline-pass\":{\"settings\":{\"auth\":{\"accessToken\":\"workos:pass-old\",\"refreshToken\":\"pass-ref\",\"expiresAt\":1800000000000}}},\"cline\":{\"settings\":{\"auth\":{\"accessToken\":\"workos:cline-new\",\"refreshToken\":\"cline-ref\",\"expiresAt\":1900000000000}}}}}"
+    let providers_two = "{\"providers\":{\"cline-pass\":{\"settings\":{\"auth\":{\"accessToken\":\"workos:pass-new\",\"refreshToken\":\"pass-ref-2\",\"expiresAt\":2000000000000}}},\"cline\":{\"settings\":{\"auth\":{\"refreshToken\":\"no-access\",\"expiresAt\":9999999999000}}}}}"
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env),
+        std.sys.Random.Fixed,
+    } {
+        write_auth_file("/home/test/.cline/data/settings/providers.json", providers_one)?
+        let .Some(tok) = oauth_get_token("clinepass") else { assert false; return }
+        assert tok.access_token == "workos:cline-new"
+        assert tok.refresh_token == "cline-ref"
+        assert tok.expires_at == 1900000000i64
+
+        write_auth_file("/home/test/.cline/data/settings/providers.json", providers_two)?
+        let .Some(tok2) = oauth_get_token("clinepass") else { assert false; return }
+        assert tok2.access_token == "workos:pass-new"
+        assert tok2.refresh_token == "pass-ref-2"
+        assert tok2.expires_at == 2000000000i64
+
+        // Malformed / incomplete entries are ignored.
+        assert parse_cline_providers_token(std.bytes.of_str("{\"providers\":{\"cline-pass\":{\"settings\":{\"auth\":{\"expiresAt\":123}}}}}").view_of()) is .None
+        assert parse_cline_providers_token(std.bytes.of_str("not json").view_of()) is .None
+        assert parse_cline_providers_token(std.bytes.of_str("{\"providers\":{\"other\":{\"settings\":{\"auth\":{\"accessToken\":\"x\"}}}}}").view_of()) is .None
+
+        // WorkOS prefix helpers and provider key rules.
+        assert with_cline_workos_prefix("") == ""
+        assert with_cline_workos_prefix("workos:abc") == "workos:abc"
+        assert with_cline_workos_prefix("raw-token") == "workos:raw-token"
+        assert cline_oauth_key("workos:abc")
+        assert !cline_oauth_key("plain")
+        let p = Provider { name: "clinepass", oauth: false }
+        assert provider_uses_oauth_key(p.clone(), Config { provider: "clinepass", key: "" })
+        assert provider_uses_oauth_key(p.clone(), Config { provider: "clinepass", key: "workos:abc" })
+        assert !provider_uses_oauth_key(p.clone(), Config { provider: "clinepass", key: "plain" })
+        let po = Provider { name: "codex", oauth: true }
+        assert provider_uses_oauth_key(po, Config { provider: "codex", key: "" })
+    }
+}
+
+test "ClinePass WorkOS refresh and plain API keys" {
+    let env = auth_env("/home/test")?
+    let refresh_body = "{\"success\":true,\"data\":{\"accessToken\":\"new-access\",\"refreshToken\":\"new-refresh\",\"expiresAt\":1900000000000}}"
+    let prefix_body = "{\"success\":true,\"data\":{\"accessToken\":\"workos:already-prefixed\",\"refreshToken\":\"r2\",\"expiresAt\":1900000000000}}"
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env),
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        http.Client.Stub(stub_ok(refresh_body)),
+    } {
+        let eps = OAuthEndpoints.default()
+        // Expired saved token: oauth_ensure_fresh triggers Cline refresh with workos prefix added.
+        oauth_save_token("clinepass", OAuthToken {
+            access_token: "workos:old-access",
+            refresh_token: "old-refresh",
+            expires_at: 1i64,
+            ..OAuthToken {}
+        })?
+        let .Some(saved) = oauth_ensure_fresh_with("clinepass", eps.clone()) else { assert false; return }
+        assert saved.access_token == "workos:new-access"
+        assert saved.refresh_token == "new-refresh"
+        assert saved.expires_at == 1900000000i64
+        assert http.ClientStubCtrl.request_count() == 1u64
+        let reqs = http.ClientStubCtrl.requests()
+        let req = reqs[0]
+        assert req.method is http.Method.Post
+        let ct = req.headers.get("Content-Type") ?? ""
+        assert ct == "application/json"
+        let body_text: str = match req.body {
+            http.ClientBody.Json { data } => data.clone(),
+            _ => "",
+        }
+        assert body_text.contains("refreshToken")
+        assert body_text.contains("old-refresh")
+        assert body_text.contains("refresh_token")
+
+        let .Some(stored) = oauth_get_token("clinepass") else { assert false; return }
+        assert stored.access_token == "workos:new-access"
+
+        // Plain API keys are sent unchanged and never refreshed.
+        let p = Provider { name: "clinepass", oauth: false }
+        let cfg = Config { provider: "clinepass", key: "plain-api-key" }
+        let (key, _) = oauth_ensure_token_with(p, cfg, true, eps.clone())?
+        assert key == "plain-api-key"
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+
+    let env2 = auth_env("/home/test")?
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env2),
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        http.Client.Stub(stub_ok(prefix_body)),
+    } {
+        let tok = oauth_refresh_token_with("clinepass", OAuthToken {
+            access_token: "workos:old",
+            refresh_token: "ref",
+            ..OAuthToken {}
+        }, OAuthEndpoints.default())?
+        assert tok.access_token == "workos:already-prefixed"
+        assert tok.refresh_token == "r2"
+        assert tok.expires_at == 1900000000i64
+    }
+}
+
+test "ClinePass fresher external token overrides stale saved token and delete falls back" {
+    let env = auth_env("/home/test")?
+    let providers = "{\"providers\":{\"cline\":{\"settings\":{\"auth\":{\"accessToken\":\"workos:fresh-ext\",\"refreshToken\":\"ext-ref\",\"expiresAt\":1900000000000}}}}}"
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env),
+        std.sys.Random.Fixed,
+    } {
+        oauth_save_token("clinepass", OAuthToken {
+            access_token: "workos:stale-saved",
+            refresh_token: "stale-ref",
+            expires_at: 1700000000i64,
+            ..OAuthToken {}
+        })?
+        write_auth_file("/home/test/.cline/data/settings/providers.json", providers)?
+        assert oauth_has_saved_token("clinepass")
+        let .Some(tok) = oauth_get_token("clinepass") else { assert false; return }
+        assert tok.access_token == "workos:fresh-ext"
+        assert tok.expires_at == 1900000000i64
+
+        assert oauth_delete_token("clinepass")?
+        assert !oauth_has_saved_token("clinepass")
+        let .Some(after) = oauth_get_token("clinepass") else { assert false; return }
+        assert after.access_token == "workos:fresh-ext"
+    }
+}
+
+test "Grok external map auth and RFC3339 expiry" {
+    let env = auth_env("/home/test")?
+    let auth_json = "{\"https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828\":{\"key\":\"grok-map-tok\",\"refresh_token\":\"grok-map-ref\",\"expires_at\":\"2030-01-02T03:04:05Z\"}}"
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env),
+        std.sys.Random.Fixed,
+    } {
+        write_auth_file("/home/test/.grok/auth.json", auth_json)?
+        let .Some(tok) = oauth_get_token("supergrok") else { assert false; return }
+        assert tok.access_token == "grok-map-tok"
+        assert tok.refresh_token == "grok-map-ref"
+        assert tok.expires_at == 1893553445i64
+    }
+}
+
+test "expiry parsing handles unix seconds, milliseconds, and RFC3339" {
+    let secs = std.json.Value.parse("1800000000")?
+    let millis = std.json.Value.parse("1800000000000")?
+    let rfc = std.json.Value.parse("\"2030-01-02T03:04:05Z\"")?
+    let bad = std.json.Value.parse("\"not-a-date\"")?
+    assert parse_unix_expiry(secs) == 1800000000i64
+    assert parse_unix_expiry(millis) == 1800000000i64
+    assert parse_unix_expiry(rfc) == 1893553445i64
+    assert parse_unix_expiry(bad) == 0i64
+}
+
+test "CODEX_HOME override, missing key errors, can_refresh, and Cline refresh failure" {
+    let env = std.sys.EnvMap.from([("HOME", "/home/test"), ("CODEX_HOME", "/tmp/codex-home")])?
+    let jwt_tok = make_test_jwt("{\"exp\":1900000000,\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct_c\"}}")
+    let codex_auth = "{\"tokens\":{\"access_token\":\"${jwt_tok}\",\"refresh_token\":\"cx-ref\"}}"
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env),
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        assert oauth_external_path("codex") == "/tmp/codex-home/auth.json"
+        write_auth_file("/tmp/codex-home/auth.json", codex_auth)?
+        assert oauth_can_refresh("codex")
+        let .Some(tok) = oauth_get_token("codex") else { assert false; return }
+        assert tok.access_token == jwt_tok
+        assert tok.refresh_token == "cx-ref"
+        assert tok.account_id == "acct_c"
+
+        let missing_ok: bool = try {
+            let _ = oauth_ensure_token(Provider { name: "supergrok", oauth: true }, Config { provider: "supergrok", key: "" }, false)?
+            false
+        } catch {
+            MiniError.NoKey { .. } => true,
+            _ => false,
+        }
+        assert missing_ok
+
+        let plain_provider = Provider { name: "opencode", oauth: false }
+        let (plain_key, acct) = oauth_ensure_token(plain_provider, Config { provider: "opencode", key: "k-oc" }, true)?
+        assert plain_key == "k-oc" && acct == ""
+    }
+
+    let env2 = auth_env("/home/test")?
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Fixed(move env2),
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        http.Client.Stub(stub_status(400u16, "{\"message\":\"bad refresh\"}")),
+    } {
+        let failed_ok: bool = try {
+            let _ = oauth_refresh_token_with("clinepass", OAuthToken {
+                access_token: "workos:old",
+                refresh_token: "bad",
+                ..OAuthToken {}
+            }, OAuthEndpoints.default())?
+            false
+        } catch {
+            MiniError.Message { msg } => msg == "ClinePass token refresh failed: bad refresh",
+            _ => false,
+        }
+        assert failed_ok
+    }
+}

@@ -1,0 +1,547 @@
+namespace mini
+
+// ============================================================================
+// Test helpers
+// ============================================================================
+
+priv fn pop_nothing_fails(mut st: UndoState) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = undo_pop(mut st)?
+        false
+    } catch {
+        MiniError.Message { msg } => msg == "nothing to undo",
+        _ => false,
+    }
+}
+
+priv fn pad3(n: u64) -> str {
+    if n < 10u64 {
+        "00${n}"
+    } else if n < 100u64 {
+        "0${n}"
+    } else {
+        "${n}"
+    }
+}
+
+// ============================================================================
+// Undo tests (in-memory filesystem)
+// ============================================================================
+
+test "undo reverts a modified file and removes a created file" {
+    provide { std.sys.MemFs } {
+        let st = UndoState {}
+        std.sys.Fs.write("/existing.txt", std.bytes.of_str("original\n"))?
+
+        undo_begin_turn(mut st)
+        assert st.active
+        undo_record(mut st, "/existing.txt")
+        std.sys.Fs.write("/existing.txt", std.bytes.of_str("changed\n"))?
+        undo_record(mut st, "/new.txt")
+        std.sys.Fs.write("/new.txt", std.bytes.of_str("fresh\n"))?
+        // A second record of the same path in one turn must be ignored.
+        undo_record(mut st, "/existing.txt")
+        assert st.current.snaps.len() == 2
+        assert st.current.snaps[0].existed
+        assert st.current.snaps[0].data.len() == 9
+        assert !st.current.snaps[1].existed
+        undo_commit_turn(mut st)
+        assert !st.active
+        assert st.current.snaps.is_empty()
+        assert st.turns.len() == 1
+
+        let (restored, removed) = undo_pop(mut st)?
+        assert restored.len() == 1 && restored[0] == "/existing.txt"
+        assert removed.len() == 1 && removed[0] == "/new.txt"
+        assert std.sys.Fs.read_text("/existing.txt")? == "original\n"
+        assert !std.sys.Fs.exists("/new.txt")?
+        assert st.turns.is_empty()
+        assert pop_nothing_fails(mut st)
+    }
+}
+
+test "undo reverts multiple paths in reverse order" {
+    provide { std.sys.MemFs } {
+        let st = UndoState {}
+        std.sys.Fs.write("/a.txt", std.bytes.of_str("a0"))?
+        std.sys.Fs.write("/b.txt", std.bytes.of_str("b0"))?
+        undo_begin_turn(mut st)
+        undo_record(mut st, "/a.txt")
+        undo_record(mut st, "/b.txt")
+        std.sys.Fs.write("/a.txt", std.bytes.of_str("a1"))?
+        std.sys.Fs.write("/b.txt", std.bytes.of_str("b1"))?
+        undo_commit_turn(mut st)
+
+        let (restored, removed) = undo_pop(mut st)?
+        assert restored.len() == 2
+        assert restored[0] == "/b.txt"
+        assert restored[1] == "/a.txt"
+        assert removed.is_empty()
+        assert std.sys.Fs.read_text("/a.txt")? == "a0"
+        assert std.sys.Fs.read_text("/b.txt")? == "b0"
+
+        undo_begin_turn(mut st)
+        undo_record(mut st, "/new1.txt")
+        undo_record(mut st, "/new2.txt")
+        std.sys.Fs.write("/new1.txt", std.bytes.of_str("n1"))?
+        std.sys.Fs.write("/new2.txt", std.bytes.of_str("n2"))?
+        undo_commit_turn(mut st)
+        let (restored2, removed2) = undo_pop(mut st)?
+        assert restored2.is_empty()
+        assert removed2.len() == 2
+        assert removed2[0] == "/new2.txt"
+        assert removed2[1] == "/new1.txt"
+        assert !std.sys.Fs.exists("/new1.txt")?
+        assert !std.sys.Fs.exists("/new2.txt")?
+    }
+}
+
+test "undo keeps first snapshot for repeated edits in one turn" {
+    provide { std.sys.MemFs } {
+        let st = UndoState {}
+        std.sys.Fs.write("/dup.txt", std.bytes.of_str("v0"))?
+        undo_begin_turn(mut st)
+        undo_record(mut st, "/dup.txt")
+        std.sys.Fs.write("/dup.txt", std.bytes.of_str("v1"))?
+        undo_record(mut st, "/dup.txt")
+        std.sys.Fs.write("/dup.txt", std.bytes.of_str("v2"))?
+        assert st.current.snaps.len() == 1
+        undo_commit_turn(mut st)
+        assert st.turns.len() == 1
+        assert st.turns[0].snaps.len() == 1
+        let (restored, removed) = undo_pop(mut st)?
+        assert restored.len() == 1 && restored[0] == "/dup.txt"
+        assert removed.is_empty()
+        assert std.sys.Fs.read_text("/dup.txt")? == "v0"
+    }
+}
+
+test "undo records a never-existing path as removed" {
+    provide { std.sys.MemFs } {
+        let st = UndoState {}
+        undo_begin_turn(mut st)
+        undo_record(mut st, "/never.txt")
+        assert st.current.snaps.len() == 1
+        assert !st.current.snaps[0].existed
+        assert st.current.snaps[0].data.is_empty()
+        undo_commit_turn(mut st)
+        let (restored, removed) = undo_pop(mut st)?
+        assert restored.is_empty()
+        assert removed.len() == 1 && removed[0] == "/never.txt"
+        assert !std.sys.Fs.exists("/never.txt")?
+    }
+}
+
+test "undo recreates missing parent directories when restoring" {
+    provide { std.sys.MemFs } {
+        let st = UndoState {}
+        std.sys.Fs.make_dir_all("/deep/sub")?
+        std.sys.Fs.write("/deep/sub/x.txt", std.bytes.of_str("keep me"))?
+        undo_begin_turn(mut st)
+        undo_record(mut st, "/deep/sub/x.txt")
+        std.sys.Fs.remove_tree("/deep")?
+        assert !std.sys.Fs.exists("/deep/sub/x.txt")?
+        undo_commit_turn(mut st)
+        let (restored, removed) = undo_pop(mut st)?
+        assert restored.len() == 1 && restored[0] == "/deep/sub/x.txt"
+        assert removed.is_empty()
+        assert std.sys.Fs.read_text("/deep/sub/x.txt")? == "keep me"
+    }
+}
+
+test "undo ignores records without an active turn and empty turns" {
+    provide { std.sys.MemFs } {
+        let st = UndoState {}
+        undo_record(mut st, "/ignored.txt")
+        assert st.current.snaps.is_empty()
+        undo_commit_turn(mut st)
+        assert st.turns.is_empty()
+        assert pop_nothing_fails(mut st)
+
+        undo_begin_turn(mut st)
+        assert st.active
+        undo_commit_turn(mut st)
+        assert !st.active
+        assert st.turns.is_empty()
+        assert pop_nothing_fails(mut st)
+
+        // Commit with no active turn at all is also a no-op.
+        undo_begin_turn(mut st)
+        undo_record(mut st, "/one.txt")
+        undo_commit_turn(mut st)
+        assert st.turns.len() == 1
+        undo_commit_turn(mut st)
+        assert st.turns.len() == 1
+    }
+}
+
+test "undo caps history at 50 turns" {
+    provide { std.sys.MemFs } {
+        let st = UndoState {}
+        for i in 0..55u64 {
+            std.sys.Fs.write("/loop.txt", std.bytes.of_str("pre-${i}"))?
+            undo_begin_turn(mut st)
+            undo_record(mut st, "/loop.txt")
+            std.sys.Fs.write("/loop.txt", std.bytes.of_str("post-${i}"))?
+            undo_commit_turn(mut st)
+        }
+        assert UNDO_MAX_TURNS == 50u64
+        assert st.turns.len() == 50
+
+        let (r0, d0) = undo_pop(mut st)?
+        assert r0.len() == 1 && d0.is_empty()
+        assert std.sys.Fs.read_text("/loop.txt")? == "pre-54"
+        for _i in 0..49u64 {
+            let (restored, removed) = undo_pop(mut st)?
+            assert restored.len() == 1 && removed.is_empty()
+        }
+        assert st.turns.is_empty()
+        assert std.sys.Fs.read_text("/loop.txt")? == "pre-5"
+        assert pop_nothing_fails(mut st)
+    }
+}
+
+test "undo_clear discards turns and active state" {
+    provide { std.sys.MemFs } {
+        let st = UndoState {}
+        std.sys.Fs.write("/c.txt", std.bytes.of_str("c0"))?
+        undo_begin_turn(mut st)
+        undo_record(mut st, "/c.txt")
+        undo_clear(mut st)
+        assert !st.active
+        assert st.current.snaps.is_empty()
+        assert st.turns.is_empty()
+        // Recording after clear is ignored because no turn is active.
+        undo_record(mut st, "/c.txt")
+        assert st.current.snaps.is_empty()
+        undo_commit_turn(mut st)
+        assert st.turns.is_empty()
+        assert pop_nothing_fails(mut st)
+
+        undo_begin_turn(mut st)
+        undo_record(mut st, "/c.txt")
+        std.sys.Fs.write("/c.txt", std.bytes.of_str("c1"))?
+        undo_commit_turn(mut st)
+        assert st.turns.len() == 1
+        undo_clear(mut st)
+        assert st.turns.is_empty()
+        assert pop_nothing_fails(mut st)
+        assert std.sys.Fs.read_text("/c.txt")? == "c1"
+    }
+}
+
+// ============================================================================
+// Attachment parsing / MIME / tilde tests
+// ============================================================================
+
+test "parse_at_mentions extracts paths with exact quoting and trimming rules" {
+    assert parse_at_mentions("plain text with no mentions").is_empty()
+    assert parse_at_mentions("@").is_empty()
+
+    let one = parse_at_mentions("@hello.txt")
+    assert one.len() == 1 && one[0] == "hello.txt"
+
+    let two = parse_at_mentions("explain @hello.txt and @pkg")
+    assert two.len() == 2 && two[0] == "hello.txt" && two[1] == "pkg"
+
+    let emails = parse_at_mentions("mail a@b.com and @real, plus @real again")
+    assert emails.len() == 1 && emails[0] == "real"
+
+    let quoted = parse_at_mentions("@\"my file.txt\" and @'single path' and @plain")
+    assert quoted.len() == 3
+    assert quoted[0] == "my file.txt"
+    assert quoted[1] == "single path"
+    assert quoted[2] == "plain"
+
+    let inactive_quote = parse_at_mentions("@\"unterminated path")
+    assert inactive_quote.len() == 1 && inactive_quote[0] == "unterminated path"
+    let empty_quote = parse_at_mentions("@\"\" and @''")
+    assert empty_quote.is_empty()
+
+    let seps = parse_at_mentions("a\t@next\nmiddle@email @after\n@last")
+    assert seps.len() == 3
+    assert seps[0] == "next"
+    assert seps[1] == "after"
+    assert seps[2] == "last"
+
+    let trimmed = parse_at_mentions("@file.txt, @dir/ @x); @y. @z!? @a.b,c")
+    assert trimmed.len() == 6
+    assert trimmed[0] == "file.txt"
+    assert trimmed[1] == "dir/"
+    assert trimmed[2] == "x"
+    assert trimmed[3] == "y"
+    assert trimmed[4] == "z"
+    assert trimmed[5] == "a.b,c"
+
+    let unicode = parse_at_mentions("read @café.txt now")
+    assert unicode.len() == 1 && unicode[0] == "café.txt"
+}
+
+test "image_mime matches supported extensions case-insensitively" {
+    assert image_mime("photo.png") == "image/png"
+    assert image_mime("PHOTO.PNG") == "image/png"
+    assert image_mime("a/b/pic.JPG") == "image/jpeg"
+    assert image_mime("pic.jpeg") == "image/jpeg"
+    assert image_mime("a/b/animation.gif") == "image/gif"
+    assert image_mime("file.WebP") == "image/webp"
+    assert image_mime(".png") == "image/png"
+    assert image_mime("file.txt") == ""
+    assert image_mime("file") == ""
+    assert image_mime("dir.png/file") == ""
+    assert image_mime("x.tar.gz") == ""
+}
+
+test "expand_tilde expands only leading tilde forms" {
+    assert expand_tilde("~", "/home/u") == "/home/u"
+    assert expand_tilde("~/a/b", "/home/u") == "/home/u/a/b"
+    assert expand_tilde("~/", "/home/u") == "/home/u"
+    assert expand_tilde("~other/a", "/home/u") == "~other/a"
+    assert expand_tilde("/root/x", "/home/u") == "/root/x"
+    assert expand_tilde("a/~/b", "/home/u") == "a/~/b"
+}
+
+// ============================================================================
+// build_user_message tests (disk temp dir + test env/process layers)
+// ============================================================================
+
+test "user message without mentions stays plain text" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        let (msg, attached) = build_user_message("hello world")
+        assert attached.is_empty()
+        assert j_get_str(msg, "role") == "user"
+        assert j_get_str(msg, "content") == "hello world"
+        let content = msg.get("content")?
+        assert !content.is_array()
+    }
+}
+
+test "user message expands text file and directory attachments" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "mini-attach-text-")?
+        defer td.close_quiet()
+        let hello = td.join("hello.txt")?
+        std.sys.Fs.write(hello.clone(), std.bytes.of_str("line1\nline2\n"))?
+        let pkg = td.join("pkg")?
+        let sub = td.join("pkg/sub")?
+        std.sys.Fs.make_dir_all(sub.clone())?
+        std.sys.Fs.write(td.join("pkg/x.go")?, std.bytes.of_str("package pkg\n"))?
+        std.sys.Fs.write(td.join("pkg/sub/y.txt")?, std.bytes.of_str("sub file\n"))?
+
+        let prompt = "explain @${hello} and @${pkg}"
+        let (msg, attached) = build_user_message(prompt)
+        assert attached.len() == 2
+        assert attached[0] == hello
+        assert attached[1] == pkg
+        let want = "${prompt}\n\n<file path=\"${hello}\">\nline1\nline2\n\n</file>\n\n<dir path=\"${pkg}\">\nsub/\nx.go\n</dir>"
+        assert j_get_str(msg, "content") == want
+        assert msg.get("content")?.is_array() == false
+    }
+}
+
+test "user message handles quoted paths, punctuation, missing and binary files" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "mini-attach-misc-")?
+        defer td.close_quiet()
+        let spaced = td.join("my file.txt")?
+        std.sys.Fs.write(spaced.clone(), std.bytes.of_str("quoted content"))?
+        let missing = td.join("missing.txt")?
+        let binary = td.join("blob.bin")?
+        let binary_bytes: Vec<u8> = [0x00u8, 0x01u8, 0x02u8, 0x03u8]
+        std.sys.Fs.write(binary.clone(), binary_bytes)?
+
+        let prompt = "mail a@b.com, read @\"${spaced}\", @${missing} and @${binary}"
+        let (msg, attached) = build_user_message(prompt)
+        assert attached.len() == 1 && attached[0] == spaced
+        let content = j_get_str(msg, "content")
+        assert content.contains("<file path=\"${spaced}\">")
+        assert content.contains("quoted content")
+        assert !content.contains("<file path=\"${missing}\">")
+        assert !content.contains("<file path=\"${binary}\">")
+
+        // Only the first 512 bytes are probed for NUL bytes.
+        let probe = td.join("probe.txt")?
+        let bytes = std.bytes.Bytes.with_capacity(514)
+        for _i in 0..512u64 {
+            bytes.push_byte(97u8)
+        }
+        bytes.push_byte(0u8)
+        bytes.push_byte(122u8)
+        std.sys.Fs.write(probe.clone(), std.bytes.Bytes.into_vec(move bytes))?
+        let (pmsg, pattached) = build_user_message("check @${probe}")
+        assert pattached.len() == 1 && pattached[0] == probe
+        assert j_get_str(pmsg, "content").contains("<file path=\"${probe}\">")
+    }
+}
+
+test "user message attaches images as multimodal content" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "mini-attach-img-")?
+        defer td.close_quiet()
+        let png_bytes: Vec<u8> = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 13u8, 10u8, 26u8, 10u8, 0u8, 0u8, 0u8, 0u8]
+        let jpg_bytes: Vec<u8> = [0xffu8, 0xd8u8, 0xffu8, 0xe0u8, 1u8, 2u8, 3u8]
+        let gif_bytes: Vec<u8> = [0x47u8, 0x49u8, 0x46u8, 0x38u8, 0x39u8, 0x61u8]
+        let webp_bytes: Vec<u8> = [0x52u8, 0x49u8, 0x46u8, 0x46u8, 4u8, 0u8, 0u8, 0u8]
+        let png_path = td.join("shot.png")?
+        let jpg_path = td.join("photo.JPG")?
+        let gif_path = td.join("anim.gif")?
+        let webp_path = td.join("pic.webp")?
+        std.sys.Fs.write(png_path.clone(), png_bytes.clone())?
+        std.sys.Fs.write(jpg_path.clone(), jpg_bytes.clone())?
+        std.sys.Fs.write(gif_path.clone(), gif_bytes.clone())?
+        std.sys.Fs.write(webp_path.clone(), webp_bytes.clone())?
+
+        let prompt = "check @${png_path} @${jpg_path} @${gif_path} @${webp_path}"
+        let (msg, attached) = build_user_message(prompt)
+        assert attached.len() == 4
+        assert attached[0] == png_path
+        assert attached[1] == jpg_path
+        assert attached[2] == gif_path
+        assert attached[3] == webp_path
+        let content = msg.get("content")?
+        assert content.is_array()
+        assert content.len() == 5u64
+        let text_part = content.at(0)?
+        assert j_get_str(text_part, "type") == "text"
+        assert j_get_str(text_part, "text") == prompt
+
+        let png_url = "data:image/png;base64,${std.enc.base64_str(png_bytes.view_of(), std.enc.Base64.Standard)}"
+        let jpg_url = "data:image/jpeg;base64,${std.enc.base64_str(jpg_bytes.view_of(), std.enc.Base64.Standard)}"
+        let gif_url = "data:image/gif;base64,${std.enc.base64_str(gif_bytes.view_of(), std.enc.Base64.Standard)}"
+        let webp_url = "data:image/webp;base64,${std.enc.base64_str(webp_bytes.view_of(), std.enc.Base64.Standard)}"
+        let urls: Vec<str> = [png_url, jpg_url, gif_url, webp_url]
+        for i in 0..4u64 {
+            let part = content.at(i + 1u64)?
+            assert j_get_str(part, "type") == "image_url"
+            let img = part.get("image_url")?
+            assert j_get_str(img, "url") == urls[i]
+        }
+
+        // Single-image prompt has one text part and one image part.
+        let (single, single_attached) = build_user_message("look @${png_path}")
+        assert single_attached.len() == 1 && single_attached[0] == png_path
+        let single_content = single.get("content")?
+        assert single_content.len() == 2u64
+        assert j_get_str(single_content.at(0)?, "text") == "look @${png_path}"
+
+        // Empty image files are skipped like unreadable attachments.
+        let empty = td.join("empty.png")?
+        std.sys.Fs.write(empty.clone(), Vec.new<u8>())?
+        let (emsg, eattached) = build_user_message("see @${empty}")
+        assert eattached.is_empty()
+        assert !emsg.get("content")?.is_array()
+    }
+}
+
+test "user message expands tilde mentions using HOME" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "mini-attach-tilde-")?
+        defer td.close_quiet()
+        let home = td.path()
+        std.sys.Env.Test.set("HOME", home.clone())
+        std.sys.Fs.write(td.join("note.txt")?, std.bytes.of_str("tilde hello"))?
+
+        let (msg, attached) = build_user_message("read @~/note.txt")
+        assert attached.len() == 1 && attached[0] == "~/note.txt"
+        let content = j_get_str(msg, "content")
+        assert content.contains("<file path=\"~/note.txt\">")
+        assert content.contains("tilde hello")
+
+        let (dmsg, dattached) = build_user_message("list @~")
+        assert dattached.len() == 1 && dattached[0] == "~"
+        let dcontent = j_get_str(dmsg, "content")
+        assert dcontent.contains("<dir path=\"~\">")
+        assert dcontent.contains("note.txt")
+    }
+}
+
+test "user message clips large text attachments in the middle" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "mini-attach-clip-")?
+        defer td.close_quiet()
+        let big = td.join("big.txt")?
+        let bytes = std.bytes.Bytes.with_capacity(30100)
+        for _i in 0..30100u64 {
+            bytes.push_byte(97u8)
+        }
+        std.sys.Fs.write(big.clone(), std.bytes.Bytes.into_vec(move bytes))?
+        let (msg, attached) = build_user_message("read @${big}")
+        assert attached.len() == 1 && attached[0] == big
+        let content = j_get_str(msg, "content")
+        assert content.contains("<file path=\"${big}\">")
+        assert content.contains("…[100 bytes clipped]…")
+    }
+}
+
+test "user message truncates directory listings after 200 entries" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "mini-attach-dir-")?
+        defer td.close_quiet()
+        let entries = td.join("many")?
+        std.sys.Fs.make_dir_all(entries.clone())?
+        for i in 0..201u64 {
+            let name = "f${pad3(i)}.txt"
+            std.sys.Fs.write(std.path.join(entries.clone(), name), std.bytes.of_str("x"))?
+        }
+        let (msg, attached) = build_user_message("list @${entries}")
+        assert attached.len() == 1 && attached[0] == entries
+        let content = j_get_str(msg, "content")
+        assert content.contains("f000.txt")
+        assert content.contains("f199.txt")
+        assert content.contains("… (1 more)")
+        assert !content.contains("f200.txt")
+    }
+}
+
+test "user message skips clipboard mention when no clipboard tool exists" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "mini-attach-noclip-")?
+        defer td.close_quiet()
+        let empty_bin = td.join("bin")?
+        std.sys.Fs.make_dir_all(empty_bin.clone())?
+        std.sys.Env.Test.set("PATH", empty_bin)
+        let (msg, attached) = build_user_message("see @clipboard")
+        assert attached.is_empty()
+        assert j_get_str(msg, "content") == "see @clipboard"
+        assert !msg.get("content")?.is_array()
+    }
+}
+
+test "user message captures clipboard image from fake wl-paste" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess } {
+        if std.os.target() is .Linux {
+            let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "mini-attach-clipcmd-")?
+            defer td.close_quiet()
+            let bin_dir = td.join("bin")?
+            std.sys.Fs.make_dir_all(bin_dir.clone())?
+            let png_bytes: Vec<u8> = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 13u8, 10u8, 26u8, 10u8, 0u8, 0xffu8, 0xfeu8, 0u8]
+            let payload = td.join("payload.png")?
+            std.sys.Fs.write(payload.clone(), png_bytes.clone())?
+            let script_path = std.path.join(bin_dir.clone(), "wl-paste")
+            let script = "#!/bin/sh\n/bin/cat '${payload}'\n"
+            std.sys.Fs.write(script_path.clone(), std.bytes.of_str(script))?
+            let fd = std.sys.Fs.open(script_path.clone(), std.sys.OpenHow.ReadWrite)?
+            let mode_ok = try {
+                std.sys.set_file_mode(fd, 0o755)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            std.sys.Fs.close_quiet(fd)
+            assert mode_ok
+            std.sys.Env.Test.set("PATH", bin_dir)
+
+            let (msg, attached) = build_user_message("see @clipboard")
+            assert attached.len() == 1 && attached[0] == "clipboard (image/png)"
+            let content = msg.get("content")?
+            assert content.is_array()
+            assert content.len() == 2u64
+            let text_part = content.at(0)?
+            assert j_get_str(text_part, "text") == "see @clipboard"
+            let img_part = content.at(1)?
+            assert j_get_str(img_part, "type") == "image_url"
+            let img_url = img_part.get("image_url")?
+            let want_url = "data:image/png;base64,${std.enc.base64_str(png_bytes.view_of(), std.enc.Base64.Standard)}"
+            assert j_get_str(img_url, "url") == want_url
+        }
+    }
+}

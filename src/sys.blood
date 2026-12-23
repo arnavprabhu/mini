@@ -1,0 +1,283 @@
+namespace mini
+
+// ============================================================================
+// Shell selection
+// ============================================================================
+
+// sys_pick_shell chooses the first Git Bash candidate, then PowerShell.
+pub fn sys_pick_shell(bash: Vec<str>, pwsh: bool) -> (str, str) {
+    if !bash.is_empty() {
+        return (bash[0].clone(), "bash")
+    }
+    if pwsh {
+        return ("pwsh.exe", "powershell")
+    }
+    ("powershell.exe", "powershell")
+}
+
+// sys_shell is the program and arguments that run a script.
+pub fn sys_shell(script: str) -> (str, Vec<str>) {
+    ("bash", ["-c", script.clone()])
+}
+
+pub fn sys_shell_kind() -> str {
+    "bash"
+}
+
+// ============================================================================
+// Terminal setup and output setup
+// ============================================================================
+
+// sys_terminal_setup switches the terminal attached to stdin to raw mode and
+// returns the previous mode, or None when stdin is not a terminal.
+pub fn sys_terminal_setup() -> Option<std.sys.TtyMode> needs { std.sys.Tty } {
+    let fd = std.os.from_raw(0)
+    let mode: Option<std.sys.TtyMode> = try { Option.Some(std.sys.Tty.raw_mode(fd)?) } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let _ = std.os.into_raw(move fd)
+    mode
+}
+
+// sys_restore puts the terminal back in the mode returned by
+// sys_terminal_setup. Restore failures are ignored, like the Go helper.
+pub fn sys_restore(mode: Option<std.sys.TtyMode> = Option.None) needs { std.sys.Tty } {
+    if mode is .Some(saved) {
+        let fd = std.os.from_raw(0)
+        let _ = try { std.sys.Tty.restore(fd, saved)? } catch {
+            std.sys.IoError { .. } => ()
+        }
+        let _ = std.os.into_raw(move fd)
+    }
+}
+
+// sys_term_width is the terminal width in columns, 80 when unknown or tiny.
+pub fn sys_term_width() -> u64 needs { std.sys.Tty } {
+    for raw in [0i32, 1i32, 2i32] {
+        let fd = std.os.from_raw(raw)
+        let size: Option<std.sys.Winsize> = try { Option.Some(std.sys.Tty.winsize(fd)?) } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        let _ = std.os.into_raw(move fd)
+        if size is .Some(ws) {
+            if ws.cols > 4u16 {
+                return ws.cols.to_u64()
+            }
+        }
+    }
+    80u64
+}
+
+// Output setup is a no-op on Unix; Windows turns on virtual terminal output.
+pub fn sys_output_setup() {}
+
+pub fn sys_output_restore() {}
+
+// ============================================================================
+// Running shell scripts
+// ============================================================================
+
+priv enum ShellIoOutcome {
+    Bytes { n: u64 },
+    Timeout,
+    Failed { msg: str },
+}
+
+priv enum ShellWaitOutcome {
+    Exited { exit: std.sys.Exit },
+    Running,
+    Failed { msg: str },
+}
+
+priv fn shell_read(
+    mut child: std.sys.IoChild,
+    mut out: std.bytes.Bytes,
+    timeout_ns: u64,
+) -> ShellIoOutcome {
+    let result: std.Result<u64, std.sys.IoError> = try {
+        std.Result.Ok(child.read_stdout_within(mut out, timeout_ns)?)
+    } catch {
+        std.sys.IoError { kind, path } => std.Result.Err(std.sys.IoError { kind, path }),
+    }
+    match result {
+        .Ok(n) => .Bytes { n: n },
+        .Err(e) => {
+            if e.kind is std.sys.IoKind.TimedOut {
+                .Timeout
+            } else {
+                .Failed { msg: std.text.show(e) }
+            }
+        }
+    }
+}
+
+priv fn shell_wait(mut child: std.sys.IoChild, timeout_ns: u64) -> ShellWaitOutcome {
+    let result: std.Result<std.Option<std.sys.Exit>, std.sys.IoError> = try {
+        std.Result.Ok(child.wait_within(timeout_ns)?)
+    } catch {
+        std.sys.IoError { kind, path } => std.Result.Err(std.sys.IoError { kind, path }),
+    }
+    match result {
+        .Ok(.Some(exit)) => .Exited { exit: exit },
+        .Ok(.None) => .Running,
+        .Err(e) => {
+            if e.kind is std.sys.IoKind.TimedOut {
+                .Running
+            } else {
+                .Failed { msg: std.text.show(e) }
+            }
+        }
+    }
+}
+
+// build_shell_env copies the environment with the directory of this
+// executable prepended to PATH, so codemode scripts find the mini binary.
+priv fn build_shell_env() -> Option<Vec<str>> needs { std.sys.Env, std.sys.Process } {
+    let exe = try { std.sys.Process.self_path()? } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let dir = path_dir(exe)
+    let old_path = std.sys.Env.var("PATH") ?? ""
+    let new_path = if old_path.is_empty() { dir } else { "$dir:$old_path" }
+    let env: Vec<str> = []
+    let saw_path = false
+    let pairs = std.sys.Env.vars()
+    for p in pairs {
+        if p.0 == "PATH" {
+            env.push("PATH=$new_path")
+            saw_path = true
+        } else {
+            env.push("${p.0}=${p.1}")
+        }
+    }
+    if !saw_path {
+        env.push("PATH=$new_path")
+    }
+    .Some(env)
+}
+
+priv fn shell_bytes_to_str(move bytes: std.bytes.Bytes) -> str {
+    let vec = std.bytes.Bytes.into_vec(move bytes)
+    std.sys.decode_utf8_lossy(vec)
+}
+
+priv fn shell_impl(
+    script: str,
+    timeout_ns: u64,
+    timeout_secs: u64,
+) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { MiniError } {
+    let (program, args) = sys_shell(script)
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.MergeStdout
+    cmd.timeout_ns = timeout_ns
+    match build_shell_env() {
+        .Some(env) => {
+            cmd.env = .Some(env)
+        }
+        .None => {}
+    }
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.MergeStdout,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child = try { std.sys.spawn_io(cmd, options)? } catch {
+        std.sys.IoError { .. } => {
+            fail err_msg("failed to start shell: ${program}")
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(1024)
+    let deadline = std.sys.Clock.now() + timeout_ns
+    let timed_out = false
+    let exit_status = std.sys.Exit.Unknown
+    let fatal: Option<MiniError> = .None
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            timed_out = true
+            break
+        }
+        let remaining = deadline - now
+        match shell_read(mut child, mut out, remaining) {
+            .Bytes { n } => {
+                if n == 0u64 {
+                    let now2 = std.sys.Clock.now()
+                    if now2 >= deadline {
+                        timed_out = true
+                        break
+                    }
+                    let wait_remaining = deadline - now2
+                    match shell_wait(mut child, wait_remaining) {
+                        .Exited { exit } => {
+                            exit_status = exit
+                            break
+                        }
+                        .Running => {
+                            timed_out = true
+                            break
+                        }
+                        .Failed { msg } => {
+                            fatal = .Some(err_msg(msg))
+                            break
+                        }
+                    }
+                }
+            }
+            .Timeout => {
+                timed_out = true
+                break
+            }
+            .Failed { msg } => {
+                fatal = .Some(err_msg(msg))
+                break
+            }
+        }
+    }
+    child.abort()
+    if fatal is .Some(e) {
+        fail e
+    }
+    let text = shell_bytes_to_str(move out)
+    if timed_out {
+        return "${text}\n[timed out after ${timeout_secs}s]"
+    }
+    match exit_status {
+        .Code { code } => {
+            if code != 0u8 {
+                return "${text}\n[exit ${code}]"
+            }
+            text
+        }
+        .Signal { .. } => "${text}\n[exit -1]",
+        .Unknown => text,
+    }
+}
+
+// shell runs a script through the system shell with a timeout in seconds and
+// returns merged stdout/stderr. A timeout or nonzero exit appends a marker.
+pub fn shell(script: str, seconds: i64 = 120) -> str needs {
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Clock,
+} fails { MiniError } {
+    let secs = if seconds <= 0i64 { 120i64 } else { seconds }
+    let ns = secs.to_u64() * 1_000_000_000u64
+    shell_impl(script, ns, secs.to_u64())?
+}
+
+pub fn shell_ns(script: str, timeout_ns: u64) -> str needs {
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Clock,
+} fails { MiniError } {
+    let ns = if timeout_ns == 0u64 { 120_000_000_000u64 } else { timeout_ns }
+    let secs = if ns >= 1_000_000_000u64 { ns / 1_000_000_000u64 } else { 1u64 }
+    shell_impl(script, ns, secs)?
+}

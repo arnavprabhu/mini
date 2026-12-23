@@ -1,0 +1,595 @@
+namespace mini
+
+// ============================================================================
+// Directory trust store (~/.config/mini/trusted.json)
+// ============================================================================
+
+// Path of the trusted directories store.
+pub fn trusted_dirs_path() -> str needs { std.sys.Env } {
+    let home = home_dir()
+    let p1 = path_join(home, ".config")
+    let p2 = path_join(p1, "mini")
+    path_join(p2, "trusted.json")
+}
+
+// Resolve symlinks (when possible) and clean dir, matching Go's canonicalDir.
+pub fn canonical_dir(dir: str) -> str needs { std.sys.Fs } {
+    if dir.is_empty() {
+        return ""
+    }
+    let flavor = std.path.host_flavor()
+    let absolute = if std.path.is_abs_in(flavor, dir) {
+        dir.clone()
+    } else {
+        let cwd = current_dir()
+        std.path.join(cwd, dir)
+    }
+    let cleaned = std.path.normalize_in(flavor, absolute)
+    let resolved = try { std.path.resolve(cleaned)? } catch {
+        std.sys.IoError { .. } => cleaned.clone()
+    }
+    std.path.normalize_in(flavor, resolved)
+}
+
+// Closest directory at or above dir that has a .git entry, or "".
+pub fn git_root(dir: str) -> str needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let start = std.path.normalize_in(flavor, dir)
+    loop (cur: str = start) {
+        let git_path = std.path.join(cur, ".git")
+        let found = try { std.sys.Fs.exists(git_path)? } catch {
+            std.sys.IoError { .. } => false
+        }
+        if found {
+            break cur
+        }
+        let parent = try { std.path.parent(cur)? } catch {
+            NotFound { .. } => ""
+        }
+        if parent.is_empty() || parent == cur {
+            break ""
+        }
+        continue(parent)
+    }
+}
+
+// Project root to trust for cwd: its git root, or cwd itself.
+pub fn trust_root(cwd: str) -> str needs { std.sys.Fs } {
+    let canon = canonical_dir(cwd)
+    if canon.is_empty() {
+        return ""
+    }
+    let root = git_root(canon)
+    if !root.is_empty() {
+        return canonical_dir(root)
+    }
+    canon
+}
+
+// Read trusted directory paths from ~/.config/mini/trusted.json.
+pub fn load_trusted_dirs() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = trusted_dirs_path()
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return [],
+        std.Malformed { .. } => return [],
+    }
+    let dirs: Vec<str> = try { std.json.decode<Vec<str>>(raw)? } catch {
+        std.json.Bad { .. } => return [],
+    }
+    dirs
+}
+
+// Write trusted directory paths atomically with mode 0600.
+pub fn save_trusted_dirs(dirs: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { MiniError } {
+    let sorted = dirs.clone()
+    sorted.sort()
+    let encoded = std.json.encode(sorted)
+    let text = try { std.json.format_pretty(encoded)? } catch {
+        std.json.Bad { .. } => fail err_msg("encode trusted dirs failed")
+    }
+    std.text.push(mut text, "\n")
+    let bytes = std.bytes.of_str(text)
+    write_file_atomic_mode(trusted_dirs_path(), bytes.view_of(), 384u32)?
+}
+
+// Whether target is equal to or inside base.
+pub fn is_subpath(base: str, target: str) -> bool needs { std.sys.Fs } {
+    let b = canonical_dir(base)
+    let t = canonical_dir(target)
+    if b.is_empty() || t.is_empty() {
+        return false
+    }
+    let rel = std.path.relative_in(std.path.host_flavor(), b, t)
+    rel == "." || (rel != ".." && !rel.starts_with("../") && !rel.starts_with("..\\"))
+}
+
+// Whether cwd (or its git root / an ancestor) is trusted.
+pub fn is_dir_trusted(cwd: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("MINI_TRUST") is .Some(v) {
+        if v == "1" {
+            return true
+        }
+    }
+    let root = trust_root(cwd)
+    if root.is_empty() {
+        return false
+    }
+    let dirs = load_trusted_dirs()
+    for d in dirs {
+        if is_subpath(d, root) {
+            return true
+        }
+    }
+    false
+}
+
+// Whether project-level skills and instructions should be loaded for cwd.
+pub fn is_project_trusted(cwd: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    is_dir_trusted(cwd)
+}
+
+// Session-override variant of is_project_trusted: cached trust decision wins.
+pub fn is_project_trusted_session(cwd: str, checked: bool, trusted: bool) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if checked {
+        return trusted
+    }
+    is_dir_trusted(cwd)
+}
+
+// Record cwd's trust root in ~/.config/mini/trusted.json.
+pub fn trust_project(cwd: str) needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { MiniError } {
+    let root = trust_root(cwd)
+    if root.is_empty() {
+        return
+    }
+    let dirs = load_trusted_dirs()
+    for d in dirs {
+        if canonical_dir(d) == root {
+            return
+        }
+    }
+    let next = dirs.clone()
+    next.push(root)
+    save_trusted_dirs(next)?
+}
+
+// Remove cwd's trust root from ~/.config/mini/trusted.json.
+pub fn untrust_project(cwd: str) needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { MiniError } {
+    let root = trust_root(cwd)
+    if root.is_empty() {
+        return
+    }
+    let dirs = load_trusted_dirs()
+    let kept: Vec<str> = []
+    let changed = false
+    for d in move dirs {
+        if canonical_dir(d) == root {
+            changed = true
+        } else {
+            kept.push(d)
+        }
+    }
+    if changed {
+        save_trusted_dirs(kept)?
+    }
+}
+
+// ============================================================================
+// Skill frontmatter and directories
+// ============================================================================
+
+priv fn trim_left_newlines(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) == 10u8 {
+        i += 1
+    }
+    let v: view str = s[i..s.len()]
+    v.to_owned()
+}
+
+// cutWidth returns s cut to at most n runes, the ellipsis included.
+priv fn skill_cut_width(s: str, n: u64) -> str {
+    if n == 0 {
+        return ""
+    }
+    if std.text.char_count(s) <= n {
+        return s.clone()
+    }
+    let out = ""
+    let taken: u64 = 0
+    for c in s.chars() {
+        if taken >= n - 1 {
+            break
+        }
+        std.text.push_scalar(mut out, c)
+        taken += 1
+    }
+    std.text.push_scalar(mut out, 8230u32)
+    out
+}
+
+// clip cuts s to max bytes, keeping the head and tail with a clipped marker.
+priv fn skill_clip_text(s: str, max: u64) -> str {
+    if s.len() <= max {
+        return s.clone()
+    }
+    let half = max / 2
+    let left_end = std.text.floor_char_boundary(s, half)
+    let right_at = std.text.floor_char_boundary(s, s.len() - half)
+    let left_view: view str = s[0..left_end]
+    let right_view: view str = s[right_at..s.len()]
+    let left = left_view.to_owned()
+    let right = right_view.to_owned()
+    let clipped = s.len() - max
+    let out = left
+    std.text.push(mut out, "\n…[")
+    std.text.push_u64(mut out, clipped)
+    std.text.push(mut out, " bytes clipped]…\n")
+    std.text.push(mut out, right)
+    out
+}
+
+// Parse optional YAML frontmatter (--- ... ---) from a skill file.
+// Returns name, description, and markdown body.
+pub fn parse_skill_frontmatter(raw: str) -> (str, str, str) {
+    let s = raw.replace("\r\n", "\n")
+    let body = s.clone()
+    let name = ""
+    let desc = ""
+    if s.starts_with("---\n") {
+        let end: Option<u64> = try {
+            .Some(s.find_from("\n---", 4)?)
+        } catch {
+            NotFound { .. } => .None
+        }
+        if end is .Some(idx) {
+            let fm_view: view str = s[4..idx]
+            let fm = fm_view.to_owned()
+            let rest_view: view str = s[idx + 4..s.len()]
+            let rest = rest_view.to_owned()
+            if rest.starts_with("\n") {
+                let tail: view str = rest[1..rest.len()]
+                rest = tail.to_owned()
+            }
+            body = trim_left_newlines(rest)
+            let fm_lines = std.text.split(fm, "\n")
+            for line in fm_lines {
+                if split_once(line, ":") is .Some(pair) {
+                    let k_raw = pair.0
+                    let v_raw = pair.1
+                    let k = ascii_lower(std.text.trim(k_raw))
+                    let v = std.text.trim_matches(std.text.trim(v_raw), "\"'")
+                    if k == "name" {
+                        if !v.is_empty() {
+                            name = v
+                        }
+                    } else if k == "description" {
+                        if !v.is_empty() {
+                            desc = v
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if desc.is_empty() {
+        let lines = std.text.split(body, "\n")
+        for line in lines {
+            let t = std.text.trim(line)
+            if t.is_empty() || t.starts_with("#") {
+                continue
+            }
+            desc = skill_cut_width(t, 80)
+            break
+        }
+    }
+    (name, desc, body)
+}
+
+// Whether p exists as a regular (non-directory) file, following symlinks.
+priv fn is_file(p: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    match st.kind {
+        .Dir => false,
+        _ => true,
+    }
+}
+
+// Load skills from one directory (<dir>/<name>/SKILL.md or <dir>/<name>.md).
+pub fn scan_skill_dir(dir: str, source: str) -> Vec<Skill> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => return [],
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        names.push(e.name.clone())
+    }
+    names.sort()
+    let out: Vec<Skill> = []
+    for entry_name in move names {
+        if entry_name.starts_with(".") {
+            continue
+        }
+        let full = std.path.join(dir, entry_name)
+        let st = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full))? } catch {
+            std.sys.IoError { .. } => continue
+        }
+        let path = ""
+        let def_name = ""
+        if st.kind is .Dir {
+            def_name = entry_name.clone()
+            let p1 = std.path.join(full, "SKILL.md")
+            if is_file(p1) {
+                path = p1
+            } else {
+                let p2 = std.path.join(full, "skill.md")
+                if is_file(p2) {
+                    path = p2
+                }
+            }
+        } else if ascii_lower(entry_name).ends_with(".md") {
+            if rfind_byte(entry_name, '.') is .Some(dot) {
+                let prefix: view str = entry_name[0..dot]
+                def_name = prefix.to_owned()
+            } else {
+                def_name = entry_name.clone()
+            }
+            path = full
+        }
+        if path.is_empty() {
+            continue
+        }
+        let raw = try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        let parsed = parse_skill_frontmatter(raw)
+        let pname = parsed.0
+        let pdesc = parsed.1
+        let final_name = if pname.is_empty() { def_name } else { pname }
+        out.push(Skill {
+            name: final_name.clone(),
+            desc: pdesc,
+            path: path.clone(),
+            source: source.clone(),
+        })
+    }
+    out
+}
+
+// Directories from gitRoot(cwd) down to cwd (or just cwd).
+pub fn project_walk_dirs(cwd: str) -> Vec<str> needs { std.sys.Fs } {
+    if cwd.is_empty() {
+        return []
+    }
+    let root = git_root(cwd)
+    let target = if root.is_empty() { cwd.clone() } else { root }
+    let dirs: Vec<str> = []
+    let d = cwd.clone()
+    loop {
+        dirs.push(d.clone())
+        if d == target {
+            break
+        }
+        let parent = try { std.path.parent(d)? } catch {
+            NotFound { .. } => ""
+        }
+        if parent.is_empty() || parent == d {
+            break
+        }
+        d = parent
+    }
+    dirs.reverse()
+    dirs
+}
+
+priv fn add_skill_dir(mut by_name: Map<str, Skill>, dir: str, source: str) needs { std.sys.Fs } {
+    let found = scan_skill_dir(dir, source)
+    for sk in move found {
+        by_name.insert(sk.name.clone(), sk)
+    }
+}
+
+priv fn sorted_skills(by_name: Map<str, Skill>) -> Vec<Skill> {
+    let keys = by_name.keys()
+    keys.sort()
+    let out: Vec<Skill> = Vec.with_capacity(keys.len())
+    for k in keys {
+        if by_name.lookup(k.clone()) is .Some(sk) {
+            out.push(sk)
+        }
+    }
+    out
+}
+
+// Discover skills from global directories and, when include_project, project directories.
+// Closer project directories and .mini override .agents and global skills of the same name.
+pub fn discover_skills(cwd: str, include_project: bool) -> Vec<Skill> needs { std.sys.Env, std.sys.Fs } {
+    let home = home_dir()
+    let by_name: Map<str, Skill> = Map.new()
+    let d_agents = std.path.join(home, ".agents/skills")
+    let d_mini = std.path.join(home, ".mini/skills")
+    let d_config = std.path.join(home, ".config/mini/skills")
+    add_skill_dir(mut by_name, d_agents, "~/.agents")
+    add_skill_dir(mut by_name, d_mini, "~/.mini")
+    add_skill_dir(mut by_name, d_config, "~/.config/mini")
+
+    if include_project && !cwd.is_empty() {
+        let dirs = project_walk_dirs(cwd)
+        for d in dirs {
+            let pa = std.path.join(d, ".agents/skills")
+            let pm = std.path.join(d, ".mini/skills")
+            add_skill_dir(mut by_name, pa, ".agents")
+            add_skill_dir(mut by_name, pm, ".mini")
+        }
+    }
+    sorted_skills(by_name)
+}
+
+// Skills present in project .mini/.agents directories for cwd.
+pub fn project_only_skills(cwd: str) -> Vec<Skill> needs { std.sys.Fs } {
+    if cwd.is_empty() {
+        return []
+    }
+    let by_name: Map<str, Skill> = Map.new()
+    let dirs = project_walk_dirs(cwd)
+    for d in dirs {
+        let pa = std.path.join(d, ".agents/skills")
+        let pm = std.path.join(d, ".mini/skills")
+        add_skill_dir(mut by_name, pa, ".agents")
+        add_skill_dir(mut by_name, pm, ".mini")
+    }
+    sorted_skills(by_name)
+}
+
+// ============================================================================
+// Active skills and system-prompt formatting
+// ============================================================================
+
+// Whether a skill with name is active in active_skills.
+pub fn skill_is_active(active_skills: Vec<str>, name: str) -> bool {
+    for a in active_skills {
+        if a == name {
+            return true
+        }
+    }
+    false
+}
+
+// Add or replace sk in active_skills.
+pub fn skill_activate(mut active_skills: Vec<str>, sk: Skill) {
+    for a in active_skills {
+        if a == sk.name {
+            return
+        }
+    }
+    active_skills.push(sk.name.clone())
+}
+
+// Remove name from active_skills; reports whether it was active.
+pub fn skill_deactivate(mut active_skills: Vec<str>, name: str) -> bool {
+    let found: Option<u64> = .None
+    for i in 0..active_skills.len() {
+        if active_skills[i] == name {
+            found = .Some(i)
+            break
+        }
+    }
+    if found is .Some(i) {
+        let gone = try { active_skills.remove(i)? } catch {
+            NotFound { .. } => ""
+        }
+        let _ = gone
+        return true
+    }
+    false
+}
+
+// Remove all active skills.
+pub fn skill_clear_active(mut active_skills: Vec<str>) {
+    if !active_skills.is_empty() {
+        active_skills.clear()
+    }
+}
+
+// State-backed active skill helpers (AppState carries active_skills and prompt cache).
+pub fn skill_is_active_state(st: AppState, name: str) -> bool {
+    skill_is_active(st.active_skills, name)
+}
+
+pub fn skill_activate_state(mut st: AppState, sk: Skill) {
+    skill_activate(mut st.active_skills, sk)
+    st.system_prompt_cache = .None
+}
+
+pub fn skill_deactivate_state(mut st: AppState, name: str) -> bool {
+    let removed = skill_deactivate(mut st.active_skills, name)
+    if removed {
+        st.system_prompt_cache = .None
+    }
+    removed
+}
+
+pub fn skill_clear_active_state(mut st: AppState) {
+    if !st.active_skills.is_empty() {
+        skill_clear_active(mut st.active_skills)
+        st.system_prompt_cache = .None
+    }
+}
+
+// Read and parse a skill file's markdown body.
+pub fn load_skill_content(path: str) -> Option<str> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let parsed = parse_skill_frontmatter(raw)
+    .Some(parsed.2)
+}
+
+// Look up a skill by name among skills visible for cwd with explicit project inclusion.
+pub fn find_skill_with(cwd: str, name: str, include_project: bool) -> Option<Skill> needs { std.sys.Env, std.sys.Fs } {
+    let all = discover_skills(cwd, include_project)
+    for sk in move all {
+        if sk.name == name {
+            return .Some(sk)
+        }
+    }
+    .None
+}
+
+// Look up a skill by name among skills visible for cwd.
+pub fn find_skill(cwd: str, name: str) -> Option<Skill> needs { std.sys.Env, std.sys.Fs } {
+    find_skill_with(cwd, name, is_project_trusted(cwd))
+}
+
+priv fn find_skill_any(cwd: str, name: str) -> Option<Skill> needs { std.sys.Env, std.sys.Fs } {
+    find_skill_with(cwd, name, true)
+}
+
+// Format discovered and active skills for the system prompt.
+pub fn skills_prompt_section(cwd: str, active_skills: Vec<str> = []) -> str needs { std.sys.Env, std.sys.Fs } {
+    let avail = discover_skills(cwd, is_project_trusted(cwd))
+    if avail.is_empty() && active_skills.is_empty() {
+        return ""
+    }
+    let b = std.text.Builder.new()
+    if !avail.is_empty() {
+        b.push_str("Available skills (read the SKILL.md path when a task matches a skill):\n")
+        for sk in move avail {
+            b.push_str("- ")
+            b.push_str(sk.name)
+            b.push_str(" (")
+            b.push_str(sk.path)
+            if !sk.desc.is_empty() {
+                b.push_str("): ")
+                b.push_str(sk.desc)
+                b.push_str("\n")
+            } else {
+                b.push_str(")\n")
+            }
+        }
+    }
+    for name in active_skills {
+        if find_skill_any(cwd, name) is .Some(sk) {
+            if load_skill_content(sk.path) is .Some(raw_body) {
+                let body = skill_clip_text(std.text.trim(raw_body), 20000)
+                b.push_str("Active skill ")
+                b.push_str(sk.name)
+                b.push_str(" (from ")
+                b.push_str(sk.path)
+                b.push_str("):\n")
+                b.push_str(body)
+                b.push_str("\n")
+            }
+        }
+    }
+    b.finish()
+}
+
+// State-backed skills prompt section.
+pub fn skills_prompt_section_state(cwd: str, st: AppState) -> str needs { std.sys.Env, std.sys.Fs } {
+    skills_prompt_section(cwd, st.active_skills)
+}

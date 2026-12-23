@@ -1,0 +1,1388 @@
+namespace mini
+
+// Port of Go pick.go: an interactive, filterable terminal picker plus the
+// read-secret prompt and the slash-menu helpers that live in the same file.
+
+/// Default number of matching rows the picker shows at once.
+pub const PICK_ROWS: u64 = 10
+
+/// Lower-case alias matching the Go constant name.
+pub const pick_rows: u64 = 10
+
+/// How many bullets readSecret shows at once.
+pub const PICK_SECRET_MAX: u64 = 16
+
+/// How many rows the inline slash-command menu shows.
+pub const PICK_MENU_ROWS: u64 = 8
+
+// ============================================================================
+// Data types
+// ============================================================================
+
+/// One entry of a list the user picks from: the label on the left and a dim
+/// note after it. `value`, `detail`, `meta`, `active`, `current` and `group`
+/// are optional extensions; the default display uses label and note.
+@derive(Eq)
+pub struct PickItem {
+    pub label: str = "",
+    pub value: str = "",
+    pub note: str = "",
+    pub detail: str = "",
+    pub meta: str = "",
+    pub active: bool = false,
+    pub current: bool = false,
+    pub group: str = "",
+    pub section: str = "",
+}
+
+pub fn PickItem.new(label: str, note: str) -> PickItem {
+    PickItem { label: label.clone(), note: note.clone() }
+}
+
+pub fn PickItem.with_value(label: str, value: str, note: str) -> PickItem {
+    PickItem { label: label.clone(), value: value.clone(), note: note.clone() }
+}
+
+/// Label shown for an item: `label`, falling back to `value`.
+pub fn PickItem.display_label(it: PickItem) -> str {
+    if it.label.is_empty() { it.value.clone() } else { it.label.clone() }
+}
+
+/// Dim note shown for an item: `note`, `detail`, then `meta`.
+pub fn PickItem.display_note(it: PickItem) -> str {
+    if !it.note.is_empty() {
+        it.note.clone()
+    } else if !it.detail.is_empty() {
+        it.detail.clone()
+    } else {
+        it.meta.clone()
+    }
+}
+
+/// Options for the interactive picker.
+@derive(Eq)
+pub struct PickOpts {
+    pub title: str = "",
+    pub placeholder: str = "",
+    pub initial_filter: str = "",
+    pub filter: str = "",
+    pub max_rows: u64 = PICK_ROWS,
+    pub width: i64 = 80,
+    pub current: i64 = -1,
+    pub allow_custom: bool = false,
+}
+
+/// Whether the picker is still running, confirmed an entry or was cancelled.
+@derive(Eq)
+pub enum PickStatus {
+    Active,
+    Confirmed,
+    Cancelled,
+}
+
+/// Pure picker state: filter text, matching indexes, selected match and the
+/// first visible row.
+@derive(Eq)
+pub struct PickerState {
+    pub filter: str = "",
+    pub matches: Vec<u64> = [],
+    pub sel: i64 = 0,
+    pub top: i64 = 0,
+    pub rows: u64 = PICK_ROWS,
+    pub status: PickStatus = PickStatus.Active,
+    pub chosen: i64 = -1,
+    pub custom: bool = false,
+    pub allow_custom: bool = false,
+}
+
+/// A decoded key or key sequence for the picker/secret prompts.
+@derive(Eq)
+pub enum PickKey {
+    Rune { c: u32 },
+    Paste { text: str },
+    Backspace,
+    DeleteWord,
+    Clear,
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Enter,
+    Escape,
+    Cancel,
+    Eof,
+    Ignore,
+}
+
+/// What the caller should do after a pure picker step.
+@derive(Eq)
+pub enum PickAction {
+    // Ignored key: do not repaint.
+    None,
+    // State changed or selection moved: repaint the frame.
+    Redraw,
+    // Picker finished (confirmed or cancelled): erase the frame.
+    Finish,
+}
+
+/// Outcome of a picker run.
+@derive(Eq)
+pub struct PickOutcome {
+    pub ok: bool = false,
+    pub index: i64 = -1,
+    pub custom: bool = false,
+    pub filter: str = "",
+}
+
+/// Outcome plus captured terminal output for a byte-driven simulation.
+@derive(Eq)
+pub struct PickSim {
+    pub ok: bool = false,
+    pub index: i64 = -1,
+    pub custom: bool = false,
+    pub filter: str = "",
+    pub output: str = "",
+}
+
+/// Pure read-secret state.
+@derive(Eq)
+pub struct SecretState {
+    pub buf: str = "",
+    pub shown: u64 = 0,
+    pub prompt: str = "",
+    pub finished: bool = false,
+    pub ok: bool = false,
+    pub secret: str = "",
+}
+
+/// What the secret prompt loop does after a step.
+@derive(Eq)
+pub enum SecretAction {
+    Continue,
+    Finish,
+}
+
+/// Result of a read-secret run.
+@derive(Eq)
+pub struct SecretResult {
+    pub secret: str = "",
+    pub ok: bool = false,
+}
+
+/// Result plus captured output from a byte-driven secret simulation.
+@derive(Eq)
+pub struct SecretSim {
+    pub secret: str = "",
+    pub ok: bool = false,
+    pub output: str = "",
+}
+
+/// Parsed slash-command argument around the cursor.
+@derive(Eq)
+pub struct SlashArg {
+    pub cmd: str = "",
+    pub start: u64 = 0,
+    pub end: u64 = 0,
+}
+
+// ============================================================================
+// Width and text helpers (kept local to this file to avoid name collisions)
+// ============================================================================
+
+priv fn pick_ed_width(c: u32) -> i64 {
+    // Go's edWidth returns 0 for combining marks, joiners and variation
+    // selectors, 2 for East Asian wide/fullwidth and emoji, 1 otherwise.
+    if c == 0x200D || (c >= 0xFE00 && c <= 0xFE0F) {
+        return 0
+    }
+    let w = std.text.char_width(std.text.Char(c))
+    if w == 0 {
+        if c < 0x20 || c == 0x7F {
+            return 1
+        }
+        return 0
+    }
+    if w == 2 {
+        return 2
+    }
+    1
+}
+
+/// Display width of `s` in terminal columns.
+pub fn pick_cols(s: str) -> i64 {
+    let col: i64 = 0
+    for c: u32 in s.chars() {
+        col += pick_ed_width(c)
+    }
+    col
+}
+
+/// Cuts `s` to at most `n` display columns, appending `…` when cut.
+pub fn pick_cut_cols(s: str, n: i64) -> str {
+    if n <= 0 {
+        return ""
+    }
+    if pick_cols(s) <= n {
+        return s.clone()
+    }
+    let b = std.text.Builder.new()
+    let col: i64 = 0
+    for c: u32 in s.chars() {
+        let w = pick_ed_width(c)
+        if col + w > n - 1 {
+            break
+        }
+        b.push_scalar(c)
+        col += w
+    }
+    b.push_scalar(0x2026u32)
+    b.to_str()
+}
+
+priv fn pick_dim(s: str) -> str {
+    "\x1b[2m$s\x1b[0m"
+}
+
+/// Normalizes CRLF and CR line ends to LF.
+pub fn pick_paste_text(text: str) -> str {
+    let s = std.text.replace(text, "\r\n", "\n")
+    std.text.replace(s, "\r", "\n")
+}
+
+/// Turns pasted text into filter characters: line breaks and tabs become
+/// spaces, other control characters are dropped.
+pub fn pick_filter_runes(text: str) -> Vec<u32> {
+    let norm = pick_paste_text(text)
+    let out: Vec<u32> = []
+    for c: u32 in norm.chars() {
+        if c == '\n' || c == '\t' {
+            out.push(' ')
+        } else if c >= 0x20 && c != 0x7F {
+            out.push(c)
+        }
+    }
+    out
+}
+
+priv fn pick_scalars_to_str(cs: Vec<u32>) -> str {
+    let b = std.text.Builder.new()
+    for c in cs {
+        b.push_scalar(c)
+    }
+    b.to_str()
+}
+
+priv fn pick_str_scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c: u32 in s.chars() {
+        out.push(c)
+    }
+    out
+}
+
+// ============================================================================
+// Filtering, scrolling, rows and frames (pure functions)
+// ============================================================================
+
+/// Returns the indexes of the items matching `filter`. The filter is split at
+/// whitespace into terms; an item matches when every term is a
+/// case-insensitive substring of its label or its note. Label matches come
+/// first, then note-only matches, each in original order.
+pub fn pick_filter(items: Vec<PickItem>, filter: str) -> Vec<u64> {
+    let low = std.text.lower(filter)
+    let terms = std.text.split_whitespace(low)
+    let label_matches: Vec<u64> = []
+    let note_matches: Vec<u64> = []
+    for i in 0..items.len() {
+        let label = std.text.lower(items[i].display_label())
+        let note = std.text.lower(items[i].display_note())
+        let ok = true
+        let label_ok = true
+        for t in terms {
+            if !label.contains(t) {
+                label_ok = false
+                if !note.contains(t) {
+                    ok = false
+                    break
+                }
+            }
+        }
+        if ok {
+            if label_ok {
+                label_matches.push(i)
+            } else {
+                note_matches.push(i)
+            }
+        }
+    }
+    for i in note_matches {
+        label_matches.push(i)
+    }
+    label_matches
+}
+
+/// Go name for `pick_filter`.
+pub fn pick_match(items: Vec<PickItem>, filter: str) -> Vec<u64> {
+    pick_filter(items, filter)
+}
+
+/// First visible row so `sel` stays inside a window of `rows` lines over
+/// `total` matches, clamped to the list.
+pub fn pick_scroll(top: i64, sel: i64, total: i64, rows: i64) -> i64 {
+    let rows = if rows < 1 { 1i64 } else { rows }
+    let sel = if sel < 0 { 0i64 } else { sel }
+    let top = top
+    let max_top = total - rows
+    if max_top < 0 {
+        max_top = 0
+    }
+    if sel < top {
+        top = sel
+    }
+    if sel >= top + rows {
+        top = sel - rows + 1
+    }
+    if top > max_top {
+        top = max_top
+    }
+    if top < 0 {
+        top = 0
+    }
+    top
+}
+
+/// One picker row: marker and label, then note in dim text, cut to `width`.
+pub fn pick_row(label: str, note: str, selected: bool, width: i64) -> str {
+    let prefix = if selected { "› " } else { "  " }
+    let head = "$prefix$label"
+    if note.is_empty() || pick_cols(head) >= width {
+        return pick_cut_cols(head, width)
+    }
+    let room = width - pick_cols(head) - 1
+    if room < 1 {
+        return head
+    }
+    let cut = pick_cut_cols(note, room)
+    "$head ${pick_dim(cut)}"
+}
+
+/// One picker frame as lines: dim title, filter prompt, visible rows, footer.
+pub fn pick_frame(title: str, items: Vec<PickItem>, st: PickerState, width: i64) -> Vec<str> {
+    let max_rows = if st.rows < 1 { PICK_ROWS } else { st.rows }
+    let lines: Vec<str> = [
+        pick_dim(pick_cut_cols(title, width)),
+        pick_cut_cols("› ${st.filter}", width),
+    ]
+    let top = if st.top < 0 { 0i64 } else { st.top }
+    let total = st.matches.len().to_i64()
+    let end = top + max_rows.to_i64()
+    if end > total {
+        end = total
+    }
+    let i = top
+    while i < end {
+        let idx = st.matches[i.to_u64()]
+        if idx < items.len() {
+            let item = items[idx]
+            lines.push(pick_row(
+                item.display_label(),
+                item.display_note(),
+                i == st.sel,
+                width,
+            ))
+        }
+        i += 1
+    }
+    let pos: i64 = 0
+    if total > 0 && st.sel >= 0 && st.sel < total {
+        pos = st.sel + 1
+    }
+    let foot = "$pos/$total · ↑↓ move · enter select · esc cancel"
+    lines.push(pick_dim(pick_cut_cols(foot, width)))
+    lines
+}
+
+/// Frame with an explicit row count instead of `st.rows`.
+pub fn pick_frame_rows(
+    title: str,
+    items: Vec<PickItem>,
+    st: PickerState,
+    width: i64,
+    max_rows: u64,
+) -> Vec<str> {
+    let copy = PickerState { rows: max_rows, ..st.clone() }
+    pick_frame(title, items, copy, width)
+}
+
+/// Pure frame body: frame lines joined with CRLF.
+pub fn pick_render(title: str, items: Vec<PickItem>, st: PickerState, width: i64) -> str {
+    std.text.join(pick_frame(title, items, st, width), "\r\n")
+}
+
+/// Output to paint a frame, matching Go's paint(first).
+pub fn pick_paint(first: bool, prev_rows: u64, lines: Vec<str>) -> str {
+    let b = std.text.Builder.new()
+    if first {
+        b.push_str("\r\n")
+    } else {
+        if prev_rows > 1 {
+            let n = prev_rows - 1
+            b.push_str("\x1b[${n}A")
+        }
+        b.push_str("\r\x1b[J")
+    }
+    b.push_str(std.text.join(lines, "\r\n"))
+    b.to_str()
+}
+
+/// Output to erase a drawn frame and return the cursor, matching Go's erase.
+pub fn pick_erase(rows: u64) -> str {
+    if rows == 0 {
+        return ""
+    }
+    let b = std.text.Builder.new()
+    if rows > 1 {
+        let n = rows - 1
+        b.push_str("\x1b[${n}A")
+    }
+    b.push_str("\r\x1b[J\x1b[1A\r")
+    b.to_str()
+}
+
+// ============================================================================
+// Pure picker state machine
+// ============================================================================
+
+priv fn pick_initial_filter(opts: PickOpts) -> str {
+    if !opts.initial_filter.is_empty() {
+        opts.initial_filter.clone()
+    } else {
+        opts.filter.clone()
+    }
+}
+
+/// Builds the initial state for `items` and `opts`, including its match list,
+/// selection, viewport and first paint position.
+pub fn pick_initial(items: Vec<PickItem>, opts: PickOpts) -> PickerState {
+    let filter = pick_initial_filter(opts.clone())
+    let matches = pick_filter(items, filter)
+    let rows = if opts.max_rows < 1 { PICK_ROWS } else { opts.max_rows }
+    let sel: i64 = 0
+    if opts.current >= 0 && opts.current.to_u64() < items.len() {
+        if filter.is_empty() {
+            sel = opts.current
+            if sel >= matches.len().to_i64() && matches.len() > 0 {
+                sel = matches.len().to_i64() - 1
+            }
+        } else {
+            let found: Option<i64> = .None
+            for i in 0..matches.len() {
+                if matches[i] == opts.current.to_u64() {
+                    found = .Some(i.to_i64())
+                    break
+                }
+            }
+            sel = found ?? 0
+        }
+    }
+    let total = matches.len().to_i64()
+    let top = pick_scroll(0, sel, total, rows.to_i64())
+    PickerState {
+        filter,
+        matches,
+        sel,
+        top,
+        rows,
+        status: PickStatus.Active,
+        chosen: -1,
+        custom: false,
+        allow_custom: opts.allow_custom,
+    }
+}
+
+priv fn pick_sync_top(mut st: PickerState) {
+    st.top = pick_scroll(st.top, st.sel, st.matches.len().to_i64(), st.rows.to_i64())
+}
+
+priv fn pick_apply_filter(mut st: PickerState, items: Vec<PickItem>) {
+    st.matches = pick_filter(items, st.filter)
+    st.sel = 0
+    st.top = 0
+}
+
+priv fn pick_append_filter(mut st: PickerState, text: str) {
+    st.filter = "${st.filter}$text"
+}
+
+/// Applies one decoded key to `st`. Returns what the terminal loop should do.
+pub fn pick_step(mut st: PickerState, items: Vec<PickItem>, key: PickKey) -> PickAction {
+    if st.status != PickStatus.Active {
+        return PickAction.None
+    }
+    match key {
+        .Ignore => PickAction.None,
+        .Enter => {
+            if !st.matches.is_empty() {
+                let pos = st.sel
+                if pos < 0 {
+                    st.sel = 0
+                } else if pos >= st.matches.len().to_i64() {
+                    st.sel = st.matches.len().to_i64() - 1
+                }
+                let idx = st.matches[st.sel.to_u64()]
+                st.chosen = idx.to_i64()
+                st.custom = false
+                st.status = PickStatus.Confirmed
+                PickAction.Finish
+            } else if st.allow_custom {
+                st.chosen = -1
+                st.custom = true
+                st.status = PickStatus.Confirmed
+                PickAction.Finish
+            } else {
+                PickAction.Redraw
+            }
+        }
+        .Escape => {
+            st.status = PickStatus.Cancelled
+            PickAction.Finish
+        }
+        .Cancel => {
+            st.status = PickStatus.Cancelled
+            PickAction.Finish
+        }
+        .Eof => {
+            st.status = PickStatus.Cancelled
+            PickAction.Finish
+        }
+        .Backspace => {
+            if !st.filter.is_empty() {
+                let cut = std.text.prev_grapheme(st.filter, st.filter.len())
+                let v: view str = st.filter[0..cut]
+                st.filter = v.to_owned()
+                pick_apply_filter(mut st, items)
+            }
+            PickAction.Redraw
+        }
+        .DeleteWord => {
+            if !st.filter.is_empty() {
+                let next = pick_remove_last_word(st.filter)
+                st.filter = next
+                pick_apply_filter(mut st, items)
+            }
+            PickAction.Redraw
+        }
+        .Clear => {
+            if !st.filter.is_empty() {
+                st.filter = ""
+                pick_apply_filter(mut st, items)
+            }
+            PickAction.Redraw
+        }
+        .Up => {
+            if st.sel > 0 {
+                st.sel -= 1
+                pick_sync_top(mut st)
+            }
+            PickAction.Redraw
+        }
+        .Down => {
+            if st.sel < st.matches.len().to_i64() - 1 {
+                st.sel += 1
+                pick_sync_top(mut st)
+            }
+            PickAction.Redraw
+        }
+        .PageUp => {
+            st.sel -= st.rows.to_i64()
+            if st.sel < 0 {
+                st.sel = 0
+            }
+            pick_sync_top(mut st)
+            PickAction.Redraw
+        }
+        .PageDown => {
+            st.sel += st.rows.to_i64()
+            let total = st.matches.len().to_i64()
+            if st.sel >= total {
+                st.sel = total - 1
+            }
+            if st.sel < 0 {
+                st.sel = 0
+            }
+            pick_sync_top(mut st)
+            PickAction.Redraw
+        }
+        .Rune { c } => {
+            if c < 0x20 || c == 0x7F {
+                PickAction.None
+            } else {
+                pick_append_filter(mut st, std.text.from_scalar(c))
+                pick_apply_filter(mut st, items)
+                PickAction.Redraw
+            }
+        }
+        .Paste { text } => {
+            let chars = pick_filter_runes(text)
+            pick_append_filter(mut st, pick_scalars_to_str(chars))
+            pick_apply_filter(mut st, items)
+            PickAction.Redraw
+        }
+    }
+}
+
+priv fn pick_remove_last_word(s: str) -> str {
+    let trimmed = std.text.trim_end(s)
+    if trimmed.is_empty() {
+        return ""
+    }
+    let i = trimmed.len()
+    while i > 0 {
+        let prev = std.text.prev_grapheme(trimmed, i)
+        let cp = std.text.scalar_at(trimmed, prev)
+        if std.text.is_whitespace(std.text.Char(cp)) {
+            break
+        }
+        i = prev
+    }
+    let v: view str = trimmed[0..i]
+    v.to_owned()
+}
+
+// ============================================================================
+// Byte/key decoder (shared by the pure simulator and the live loop)
+// ============================================================================
+
+priv fn pick_utf8_decode(bytes: [u8], at: u64) -> (u32, u64) {
+    let b0 = bytes[at]
+    if b0 < 0x80u8 {
+        return (b0.to_u32(), 1)
+    }
+    if (b0 & 0xE0u8) == 0xC0u8 && at + 2 <= bytes.len() {
+        let b1 = bytes[at + 1]
+        if (b1 & 0xC0u8) == 0x80u8 {
+            let cp = ((b0 & 0x1Fu8).to_u32() << 6) | ((b1 & 0x3Fu8).to_u32())
+            return (cp, 2)
+        }
+    } else if (b0 & 0xF0u8) == 0xE0u8 && at + 3 <= bytes.len() {
+        let b1 = bytes[at + 1]
+        let b2 = bytes[at + 2]
+        if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 {
+            let cp = ((b0 & 0x0Fu8).to_u32() << 12)
+                | ((b1 & 0x3Fu8).to_u32() << 6)
+                | ((b2 & 0x3Fu8).to_u32())
+            return (cp, 3)
+        }
+    } else if (b0 & 0xF8u8) == 0xF0u8 && at + 4 <= bytes.len() {
+        let b1 = bytes[at + 1]
+        let b2 = bytes[at + 2]
+        let b3 = bytes[at + 3]
+        if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 && (b3 & 0xC0u8) == 0x80u8 {
+            let cp = ((b0 & 0x07u8).to_u32() << 18)
+                | ((b1 & 0x3Fu8).to_u32() << 12)
+                | ((b2 & 0x3Fu8).to_u32() << 6)
+                | ((b3 & 0x3Fu8).to_u32())
+            return (cp, 4)
+        }
+    }
+    (0xFFFDu32, 1)
+}
+
+priv fn pick_find_paste_end(bytes: [u8], from: u64) -> u64 {
+    let marker: [u8; 6] = [0x1B, '[', '2', '0', '1', '~']
+    let n = bytes.len()
+    if n < marker.len() {
+        return n
+    }
+    let limit = n - marker.len()
+    let i = from
+    while i <= limit {
+        let same = true
+        let j = 0u64
+        while j < marker.len() {
+            if bytes[i + j] != marker[j] {
+                same = false
+                break
+            }
+            j += 1
+        }
+        if same {
+            return i
+        }
+        i += 1
+    }
+    n
+}
+
+/// Decodes one key from `bytes[at..]`. `.None` means the sequence is not yet
+/// complete in this buffer.
+pub fn pick_decode_key(bytes: [u8], at: u64) -> Option<(PickKey, u64)> {
+    let n = bytes.len()
+    if at >= n {
+        return .Some((PickKey.Eof, at))
+    }
+    let b = bytes[at]
+    if b == 0x1B {
+        if at + 1 >= n {
+            return .Some((PickKey.Escape, at + 1))
+        }
+        let b2 = bytes[at + 1]
+        if b2 != '[' {
+            return .Some((PickKey.Ignore, at + 2))
+        }
+        let i = at + 2
+        while i < n {
+            let c = bytes[i]
+            i += 1
+            if c >= 0x40u8 && c <= 0x7Eu8 {
+                let seq = std.text.from_utf8_lossy(bytes[at + 2..i])
+                if seq == "A" {
+                    return .Some((PickKey.Up, i))
+                } else if seq == "B" {
+                    return .Some((PickKey.Down, i))
+                } else if seq == "5~" {
+                    return .Some((PickKey.PageUp, i))
+                } else if seq == "6~" {
+                    return .Some((PickKey.PageDown, i))
+                } else if seq == "200~" {
+                    let end = pick_find_paste_end(bytes, i)
+                    if end >= n {
+                        return .None
+                    }
+                    let text = std.text.from_utf8_lossy(bytes[i..end])
+                    return .Some((PickKey.Paste { text }, end + 6))
+                }
+                return .Some((PickKey.Ignore, i))
+            }
+        }
+        return .None
+    }
+    if b == '\r' || b == '\n' {
+        return .Some((PickKey.Enter, at + 1))
+    }
+    if b == 0x7F || b == 0x08 {
+        return .Some((PickKey.Backspace, at + 1))
+    }
+    if b == 0x15 {
+        return .Some((PickKey.Clear, at + 1))
+    }
+    if b == 0x17 {
+        return .Some((PickKey.DeleteWord, at + 1))
+    }
+    if b == 0x03 || b == 0x04 {
+        return .Some((PickKey.Cancel, at + 1))
+    }
+    if b == 0x10 {
+        return .Some((PickKey.Up, at + 1))
+    }
+    if b == 0x0E {
+        return .Some((PickKey.Down, at + 1))
+    }
+    if b < 0x20 {
+        return .Some((PickKey.Ignore, at + 1))
+    }
+    let dec = pick_utf8_decode(bytes, at)
+    let c = dec.0
+    let width = dec.1
+    if c < 0x20 || c == 0x7F {
+        return .Some((PickKey.Ignore, at + width))
+    }
+    .Some((PickKey.Rune { c }, at + width))
+}
+
+/// Decodes an entire byte buffer into keys.
+pub fn pick_decode_all(input: str) -> Vec<PickKey> {
+    let bytes: Vec<u8> = std.bytes.of_str(input)
+    let keys: Vec<PickKey> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        if pick_decode_key(bytes, at) is .Some(kv) {
+            keys.push(kv.0)
+            at = kv.1
+        } else {
+            break
+        }
+    }
+    keys
+}
+
+// ============================================================================
+// Byte-driven pure simulation (mirrors Go pickOne/pick_test.go)
+// ============================================================================
+
+/// Runs the picker over an in-memory byte stream and returns its outcome plus
+/// exactly the bytes that would have been written to the terminal.
+pub fn pick_one_bytes(input: str, items: Vec<PickItem>, opts: PickOpts) -> PickSim {
+    let bytes: Vec<u8> = std.bytes.of_str(input)
+    let title = opts.title.clone()
+    let width = opts.width
+    let st = pick_initial(items, opts.clone())
+    let out = std.text.Builder.new()
+    let rows: u64 = 0
+    let first_lines = pick_frame(title, items, st, width)
+    out.push_str(pick_paint(true, 0, first_lines))
+    rows = first_lines.len()
+    let at: u64 = 0
+    let done = false
+    while !done {
+        let key: PickKey = if at >= bytes.len() {
+            PickKey.Eof
+        } else if pick_decode_key(bytes, at) is .Some(kv) {
+            at = kv.1
+            kv.0
+        } else {
+            PickKey.Eof
+        }
+        let action = pick_step(mut st, items, key)
+        match action {
+            PickAction.None => {}
+            PickAction.Finish => {
+                out.push_str(pick_erase(rows))
+                rows = 0
+                done = true
+            }
+            PickAction.Redraw => {
+                let lines = pick_frame(title, items, st, width)
+                out.push_str(pick_paint(false, rows, lines))
+                rows = lines.len()
+            }
+        }
+    }
+    let ok = st.status == PickStatus.Confirmed
+    PickSim {
+        ok,
+        index: if ok && !st.custom { st.chosen } else { -1 },
+        custom: st.custom,
+        filter: st.filter,
+        output: out.to_str(),
+    }
+}
+
+/// Go pickOne-equivalent pure driver: returns (index, ok, output) through
+/// PickSim (index is -1 on cancel).
+pub fn pick_one_string(
+    input: str,
+    title: str,
+    items: Vec<PickItem>,
+    current: i64,
+    width: i64,
+) -> PickSim {
+    pick_one_bytes(
+        input,
+        items,
+        PickOpts {
+            title: title.clone(),
+            width,
+            current,
+            max_rows: PICK_ROWS,
+        },
+    )
+}
+
+/// Convenience wrapper with full options and remembered title/width in opts.
+pub fn pick_one_opts(input: str, items: Vec<PickItem>, opts: PickOpts) -> PickSim {
+    pick_one_bytes(input, items, opts)
+}
+
+// ============================================================================
+// Live terminal loop
+// ============================================================================
+
+/// Interactive picker reading keys from std.sys.Stdio and painting/erasing the
+/// inline frame through std.sys.Stdio. Returns the selected item outcome.
+pub fn pick_run(items: Vec<PickItem>, opts: PickOpts) -> PickOutcome needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let title = opts.title.clone()
+    let width = opts.width
+    let st = pick_initial(items, opts)
+    let pending = std.bytes.Bytes.with_capacity(256)
+    let rows: u64 = 0
+    let first_lines = pick_frame(title, items, st, width)
+    std.sys.Stdio.write_out(pick_paint(true, 0, first_lines))?
+    rows = first_lines.len()
+    let done = false
+    while !done {
+        let key: PickKey = if pending.len() > 0 {
+            if pick_decode_key(pending.view_of(), 0) is .Some(kv) {
+                pending.consume(kv.1)
+                kv.0
+            } else {
+                // Need more bytes to finish an escape/paste sequence.
+                let n = std.sys.Stdio.read_in(mut pending)?
+                if n == 0 {
+                    PickKey.Cancel
+                } else {
+                    PickKey.Ignore
+                }
+            }
+        } else {
+            let n = std.sys.Stdio.read_in(mut pending)?
+            if n == 0 {
+                PickKey.Eof
+            } else {
+                PickKey.Ignore
+            }
+        }
+        if key == PickKey.Ignore && pending.len() > 0 {
+            // A read completed but still left bytes; decode on the next turn.
+            continue
+        }
+        if key == PickKey.Ignore && pending.len() == 0 {
+            // An ignored key (or a read that just filled `pending` for the next
+            // loop turn): nothing to paint.
+            continue
+        }
+        let action = pick_step(mut st, items, key)
+        match action {
+            PickAction.None => {}
+            PickAction.Finish => {
+                std.sys.Stdio.write_out(pick_erase(rows))?
+                rows = 0
+                done = true
+            }
+            PickAction.Redraw => {
+                let lines = pick_frame(title, items, st, width)
+                std.sys.Stdio.write_out(pick_paint(false, rows, lines))?
+                rows = lines.len()
+            }
+        }
+    }
+    let ok = st.status == PickStatus.Confirmed
+    PickOutcome {
+        ok,
+        index: if ok && !st.custom { st.chosen } else { -1 },
+        custom: st.custom,
+        filter: st.filter,
+    }
+}
+
+/// Go pickOne live-equivalent returning (index, ok) as an Option index.
+pub fn pick_one(title: str, items: Vec<PickItem>, current: i64, width: i64) -> Option<u64> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let res = pick_run(
+        items,
+        PickOpts { title: title.clone(), width, current, max_rows: PICK_ROWS },
+    )?
+    if res.ok && res.index >= 0 {
+        .Some(res.index.to_u64())
+    } else {
+        .None
+    }
+}
+
+// ============================================================================
+// readSecret
+// ============================================================================
+
+priv fn secret_finish(mut st: SecretState, ok: bool) -> (SecretAction, str) {
+    st.finished = true
+    st.ok = ok
+    if ok {
+        st.secret = std.text.trim(st.buf)
+    } else {
+        st.secret = ""
+    }
+    (SecretAction.Finish, "\n")
+}
+
+priv fn secret_want(st: SecretState) -> u64 {
+    let n = std.text.char_count(st.buf)
+    if n > PICK_SECRET_MAX { PICK_SECRET_MAX } else { n }
+}
+
+priv fn secret_add(mut st: SecretState, text: str) -> str {
+    st.buf = "${st.buf}$text"
+    let want = secret_want(st)
+    if want > st.shown {
+        let count = want - st.shown
+        st.shown = want
+        return std.text.repeat("•", count)
+    }
+    ""
+}
+
+/// Builds a new pure secret prompt state.
+pub fn read_secret_initial(prompt: str) -> SecretState {
+    SecretState { prompt: prompt.clone() }
+}
+
+/// Applies one decoded key to the secret prompt. The second tuple element is
+/// the output delta to write.
+pub fn read_secret_step(mut st: SecretState, key: PickKey) -> (SecretAction, str) {
+    if st.finished {
+        return (SecretAction.Finish, "")
+    }
+    match key {
+        .Ignore => (SecretAction.Continue, ""),
+        .Enter => secret_finish(mut st, true),
+        .Escape => secret_finish(mut st, false),
+        .Cancel => secret_finish(mut st, false),
+        .Eof => secret_finish(mut st, false),
+        .Clear => {
+            st.buf = ""
+            st.shown = 0
+            (SecretAction.Continue, "\r${st.prompt}\x1b[K")
+        }
+        .Backspace => {
+            if !st.buf.is_empty() {
+                let cut = std.text.prev_grapheme(st.buf, st.buf.len())
+                let v: view str = st.buf[0..cut]
+                st.buf = v.to_owned()
+                let want = secret_want(st)
+                let b = std.text.Builder.new()
+                if st.shown > want {
+                    let n = st.shown - want
+                    let i = 0u64
+                    while i < n {
+                        b.push_str("\x08 \x08")
+                        i += 1
+                    }
+                    st.shown = want
+                }
+                (SecretAction.Continue, b.to_str())
+            } else {
+                (SecretAction.Continue, "")
+            }
+        }
+        .DeleteWord => {
+            if !st.buf.is_empty() {
+                st.buf = pick_remove_last_word(st.buf)
+                let want = secret_want(st)
+                let b = std.text.Builder.new()
+                if st.shown > want {
+                    let n = st.shown - want
+                    let i = 0u64
+                    while i < n {
+                        b.push_str("\x08 \x08")
+                        i += 1
+                    }
+                    st.shown = want
+                }
+                (SecretAction.Continue, b.to_str())
+            } else {
+                (SecretAction.Continue, "")
+            }
+        }
+        .Rune { c } => {
+            if c < 0x20 || c == 0x7F {
+                (SecretAction.Continue, "")
+            } else {
+                let delta = secret_add(mut st, std.text.from_scalar(c))
+                (SecretAction.Continue, delta)
+            }
+        }
+        .Paste { text } => {
+            let norm = pick_paste_text(text)
+            let b = std.text.Builder.new()
+            if norm.contains("\n") {
+                // A newline in the paste ends the input.
+                let idx = norm.find("\n") ?? norm.len()
+                let before: view str = norm[0..idx]
+                b.push_str(secret_add(mut st, before.to_owned()))
+                let (act, tail) = secret_finish(mut st, true)
+                b.push_str(tail)
+                (act, b.to_str())
+            } else {
+                b.push_str(secret_add(mut st, norm))
+                (SecretAction.Continue, b.to_str())
+            }
+        }
+        .Up => (SecretAction.Continue, ""),
+        .Down => (SecretAction.Continue, ""),
+        .PageUp => (SecretAction.Continue, ""),
+        .PageDown => (SecretAction.Continue, ""),
+    }
+}
+
+/// Runs readSecret over an in-memory byte stream and captures its output.
+pub fn read_secret_bytes(input: str, prompt: str) -> SecretSim {
+    let bytes: Vec<u8> = std.bytes.of_str(input)
+    let st = read_secret_initial(prompt)
+    let out = std.text.Builder.new()
+    out.push_str(prompt)
+    let at: u64 = 0
+    let done = false
+    while !done {
+        let key: PickKey = if at >= bytes.len() {
+            PickKey.Eof
+        } else if pick_decode_key(bytes, at) is .Some(kv) {
+            at = kv.1
+            kv.0
+        } else {
+            PickKey.Eof
+        }
+        let res = read_secret_step(mut st, key)
+        out.push_str(res.1)
+        if res.0 == SecretAction.Finish {
+            done = true
+        }
+    }
+    SecretSim { secret: st.secret, ok: st.ok, output: out.to_str() }
+}
+
+/// Interactive readSecret reading keys and writing its prompt/bullets through
+/// std.sys.Stdio. Returns whether input was confirmed.
+pub fn read_secret(prompt: str) -> SecretResult needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let st = read_secret_initial(prompt)
+    let pending = std.bytes.Bytes.with_capacity(256)
+    std.sys.Stdio.write_out(prompt)?
+    let done = false
+    while !done {
+        let key: PickKey = if pending.len() > 0 {
+            if pick_decode_key(pending.view_of(), 0) is .Some(kv) {
+                pending.consume(kv.1)
+                kv.0
+            } else {
+                let n = std.sys.Stdio.read_in(mut pending)?
+                if n == 0 {
+                    PickKey.Eof
+                } else {
+                    PickKey.Ignore
+                }
+            }
+        } else {
+            let n = std.sys.Stdio.read_in(mut pending)?
+            if n == 0 {
+                PickKey.Eof
+            } else {
+                PickKey.Ignore
+            }
+        }
+        if key == PickKey.Ignore && pending.len() > 0 {
+            continue
+        }
+        if key == PickKey.Ignore && pending.len() == 0 {
+            continue
+        }
+        let res = read_secret_step(mut st, key)
+        if !res.1.is_empty() {
+            std.sys.Stdio.write_out(res.1)?
+        }
+        if res.0 == SecretAction.Finish {
+            done = true
+        }
+    }
+    SecretResult { secret: st.secret, ok: st.ok }
+}
+
+// ============================================================================
+// Slash-menu and argument-completion helpers from pick.go
+// ============================================================================
+
+/// Whether `buf` is a single word that starts with `/`.
+pub fn pick_ed_slash_word(buf: Vec<u32>) -> bool {
+    if buf.is_empty() || buf[0] != '/' {
+        return false
+    }
+    for r in buf {
+        if r == '\n' || std.text.is_whitespace(std.text.Char(r)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns the commands whose label starts with `text`.
+pub fn pick_ed_menu_filter(menu: Vec<PickItem>, text: str) -> Vec<PickItem> {
+    let out: Vec<PickItem> = []
+    for it in menu {
+        if it.label.starts_with(text) {
+            out.push(it.clone())
+        }
+    }
+    out
+}
+
+/// Whether `label` is one of the menu's command names.
+pub fn pick_ed_has_command(menu: Vec<PickItem>, label: str) -> bool {
+    for it in menu {
+        if it.label == label {
+            return true
+        }
+    }
+    false
+}
+
+/// Writes the slash menu rows below the input and returns the row count.
+pub fn pick_ed_menu_draw(
+    mut b: std.text.Builder,
+    cands: Vec<PickItem>,
+    sel: i64,
+    top: i64,
+    width: i64,
+    cur_row: i64,
+    cur_col: i64,
+    end_row: i64,
+) -> u64 {
+    let top = if top < 0 { 0i64 } else { top }
+    let total = cands.len().to_i64()
+    let end = top + PICK_MENU_ROWS.to_i64()
+    if end > total {
+        end = total
+    }
+    let lines: Vec<str> = []
+    let i = top
+    while i < end {
+        let it = cands[i.to_u64()]
+        lines.push(pick_row(it.display_label(), it.display_note(), i == sel, width))
+        i += 1
+    }
+    if !lines.is_empty() {
+        b.push_str("\r\n")
+        b.push_str(std.text.join(lines, "\r\n"))
+    }
+    let d = end_row + lines.len().to_i64() - cur_row
+    if d > 0 {
+        b.push_str("\x1b[${d}A")
+    }
+    b.push_str("\r")
+    if cur_col > 0 {
+        b.push_str("\x1b[${cur_col}C")
+    }
+    lines.len()
+}
+
+/// Returns the erase sequence for the slash menu (Go edMenuClear).
+pub fn ed_menu_clear_seq(rows: u64, cur_row: i64, cur_col: i64, end_row: i64) -> str {
+    if rows == 0 {
+        return ""
+    }
+    let b = std.text.Builder.new()
+    let d = end_row + 1 - cur_row
+    if d > 0 {
+        b.push_str("\x1b[${d}B")
+    }
+    b.push_str("\r\x1b[J")
+    if d > 0 {
+        b.push_str("\x1b[${d}A")
+    }
+    b.push_str("\r")
+    if cur_col > 0 {
+        b.push_str("\x1b[${cur_col}C")
+    }
+    b.to_str()
+}
+
+/// Erases the slash menu rows through std.sys.Stdio.
+pub fn pick_ed_menu_clear(rows: u64, cur_row: i64, cur_col: i64, end_row: i64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let seq = ed_menu_clear_seq(rows, cur_row, cur_col, end_row)
+    if !seq.is_empty() {
+        std.sys.Stdio.write_out(seq)?
+    }
+}
+
+priv fn pick_line_start(buf: Vec<u32>, pos: u64) -> u64 {
+    let p = pos
+    if p > buf.len() {
+        p = buf.len()
+    }
+    while p > 0 && buf[p - 1] != '\n' {
+        p -= 1
+    }
+    p
+}
+
+priv fn pick_word_bounds(buf: Vec<u32>, pos: u64) -> (u64, u64) {
+    let p = if pos > buf.len() { buf.len() } else { pos }
+    let start = p
+    let end = p
+    while start > 0 && !std.text.is_whitespace(std.text.Char(buf[start - 1])) {
+        start -= 1
+    }
+    while end < buf.len() && !std.text.is_whitespace(std.text.Char(buf[end])) {
+        end += 1
+    }
+    (start, end)
+}
+
+priv fn pick_scalars_range(buf: Vec<u32>, from: u64, to: u64) -> str {
+    let b = std.text.Builder.new()
+    let i = from
+    while i < to && i < buf.len() {
+        b.push_scalar(buf[i])
+        i += 1
+    }
+    b.to_str()
+}
+
+priv fn pick_trim_right_spaces(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == ' ' {
+        end -= 1
+    }
+    let v: view str = s[0..end]
+    v.to_owned()
+}
+
+/// Finds a slash command at the start of the cursor's line followed by a
+/// space and a partial argument word around `pos`.
+pub fn pick_ed_slash_arg(buf: Vec<u32>, pos: u64) -> Option<SlashArg> {
+    let line = pick_line_start(buf, pos)
+    let bounds = pick_word_bounds(buf, pos)
+    let start = bounds.0
+    let end = bounds.1
+    if line > start {
+        return .None
+    }
+    let prefix = pick_scalars_range(buf, line, start)
+    if !prefix.starts_with("/") || !prefix.ends_with(" ") {
+        return .None
+    }
+    let cmd = pick_trim_right_spaces(prefix)
+    if cmd == "/" || cmd.contains(" ") || cmd.contains("\t") || cmd.contains("\n") {
+        return .None
+    }
+    .Some(SlashArg { cmd, start, end })
+}
+
+/// Argument candidates matching `prefix`: case-insensitive prefix matches
+/// first, else items containing it.
+pub fn pick_ed_arg_cands(args: Vec<str>, prefix: str) -> Vec<str> {
+    let needle = std.text.lower(prefix)
+    let pref: Vec<str> = []
+    let sub: Vec<str> = []
+    for a in args {
+        let low = std.text.lower(a)
+        if low.starts_with(needle) {
+            pref.push(a.clone())
+        } else if low.contains(needle) {
+            sub.push(a.clone())
+        }
+    }
+    if !pref.is_empty() {
+        return pref
+    }
+    sub
+}
+
+/// Longest common prefix of `cands`, ignoring case, in the casing of the
+/// first candidate.
+pub fn pick_ed_arg_lcp(cands: Vec<str>) -> str {
+    if cands.is_empty() {
+        return ""
+    }
+    let first = pick_str_scalars(cands[0])
+    let n = first.len()
+    let ci = 1u64
+    while ci < cands.len() {
+        let r = pick_str_scalars(cands[ci])
+        if r.len() < n {
+            n = r.len()
+        }
+        let i = 0u64
+        while i < n
+            && std.text.lower_char(std.text.Char(first[i])) == std.text.lower_char(std.text.Char(r[i])) {
+            i += 1
+        }
+        n = i
+        if n == 0 {
+            return ""
+        }
+        ci += 1
+    }
+    let b = std.text.Builder.new()
+    let i = 0u64
+    while i < n {
+        b.push_scalar(first[i])
+        i += 1
+    }
+    b.to_str()
+}

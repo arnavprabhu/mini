@@ -1,0 +1,1233 @@
+namespace mini
+
+// ============================================================================
+// Session data types
+// ============================================================================
+
+// The active session in memory. An empty `id` means there is no active session.
+@derive(Eq)
+pub struct SessionState {
+    pub id: str = ""
+    pub name: str = ""
+    pub created: i64 = 0
+    pub updated: i64 = 0
+    pub dir: str = ""
+    pub cwd: str = ""
+    pub model: str = ""
+    pub provider: str = ""
+    pub usage: Usage = Usage {}
+    pub clock: i64 = 0
+}
+
+// One saved session file. Times are nanoseconds since the Unix epoch.
+@derive(Eq)
+pub struct SessionFile {
+    pub id: str = ""
+    pub name: str = ""
+    pub cwd: str = ""
+    pub model: str = ""
+    pub provider: str = ""
+    pub created: i64 = 0
+    pub updated: i64 = 0
+    pub usage: Usage = Usage {}
+    pub messages: Vec<std.json.Value> = []
+}
+
+// One typed user message and its index in the history.
+@derive(Eq)
+pub struct SessionTurn {
+    pub index: u64 = 0
+    pub text: str = ""
+}
+
+// One assistant tool call in the stored message format.
+@derive(Eq)
+pub struct SessionToolCall {
+    pub id: str = ""
+    pub name: str = ""
+    pub arguments: str = ""
+}
+
+// The first line of a JSONL export.
+@derive(Eq)
+pub struct SessionHeader {
+    pub id: str = ""
+    pub name: str = ""
+    pub cwd: str = ""
+    pub created: str = ""
+    pub updated: str = ""
+}
+
+pub const SESSION_SUMMARY_PREFIX: str = "Summary of the conversation so far:"
+pub const HIST_MAX: u64 = 1000
+
+// ============================================================================
+// Paths and identity
+// ============================================================================
+
+pub fn session_cwd() -> str needs { std.sys.Fs } {
+    current_dir()
+}
+
+// First 12 hex digits of sha256(cwd), naming the directory's session folder.
+pub fn session_hash_for(cwd: str) -> str {
+    let sum = sha256_hex(cwd)
+    let v: view str = sum[0..12]
+    v.to_owned()
+}
+
+pub fn session_hash() -> str needs { std.sys.Fs } {
+    session_hash_for(session_cwd())
+}
+
+priv fn mini_data_dir(home: str) -> str {
+    let p = path_join(home, ".local")
+    let p = path_join(p, "share")
+    path_join(p, "mini")
+}
+
+pub fn session_dir_for(home: str, cwd: str) -> str {
+    let sessions = path_join(mini_data_dir(home), "sessions")
+    path_join(sessions, session_hash_for(cwd))
+}
+
+pub fn session_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    session_dir_for(home_dir(), session_cwd())
+}
+
+pub fn session_legacy_path_for(home: str, cwd: str) -> str {
+    let name = "${session_hash_for(cwd)}.json"
+    path_join(mini_data_dir(home), name)
+}
+
+pub fn session_legacy_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    session_legacy_path_for(home_dir(), session_cwd())
+}
+
+pub fn session_path_in(dir: str, id: str) -> str {
+    path_join(dir, "$id.json")
+}
+
+// A new session id: local start time plus four random hex digits.
+pub fn new_session_id(now_ns: i64) -> str needs { std.sys.Random } {
+    let rfc = std.time.format_rfc3339(std.time.Timestamp { ns: now_ns })
+    // RFC3339 begins YYYY-MM-DDTHH:MM:SS...
+    let stamp = ""
+    stamp.push(rfc[0..4])
+    stamp.push(rfc[5..7])
+    stamp.push(rfc[8..10])
+    stamp.push("-")
+    stamp.push(rfc[11..13])
+    stamp.push(rfc[14..16])
+    stamp.push(rfc[17..19])
+    let suffix = random_hex(2)
+    "$stamp-$suffix"
+}
+
+// Format a session time; the zero time is empty text.
+pub fn session_time_text(ns: i64) -> str {
+    if ns == 0 {
+        return ""
+    }
+    std.time.format_rfc3339(std.time.Timestamp { ns: ns })
+}
+
+// ============================================================================
+// Filesystem helpers
+// ============================================================================
+
+// Create a directory tree with an explicit mode on every new directory.
+priv fn make_dir_all_mode(path: str, mode: u32) -> bool needs { std.sys.Fs } {
+    if path.is_empty() {
+        return false
+    }
+    let cur = if path.starts_with("/") { "/" } else { "." }
+    for part in path.split("/") {
+        if part.is_empty() {
+            continue
+        }
+        if cur == "/" {
+            cur = "/$part"
+        } else {
+            cur = "$cur/$part"
+        }
+        let exists = try { std.sys.Fs.exists(cur)? } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !exists {
+            let created = try {
+                std.sys.Fs.create_dir_mode(cur, mode)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !created {
+                let now_exists = try { std.sys.Fs.exists(cur)? } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if !now_exists {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+// Write text atomically through a same-directory temp file with an explicit mode.
+// Returns false on any failure and leaves no temporary file behind.
+priv fn write_atomic_text_mode(path: str, text: str, mode: u32) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let dir = path_dir(path)
+    if !make_dir_all_mode(dir, 0o700) {
+        return false
+    }
+    let tmp = "$path.tmp-${random_hex(8)}"
+    let os_tmp = std.path.OsPath.from_str(tmp)
+    let fd = try {
+        std.sys.Fs.open_mode_os(os_tmp, std.sys.OpenHow.CreateNew, mode)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let ok = try {
+        std.sys.Fs.write_all(fd, text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if !ok {
+        let _ = try { std.sys.Fs.remove(tmp)? } catch { std.sys.IoError { .. } => () }
+        return false
+    }
+    let renamed = try {
+        std.sys.Fs.rename(tmp, path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !renamed {
+        let _ = try { std.sys.Fs.remove(tmp)? } catch { std.sys.IoError { .. } => () }
+        return false
+    }
+    true
+}
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn fs_mtime(path: str) -> i64 needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.modified.ns
+    } catch {
+        std.sys.IoError { .. } => 0i64
+    }
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+// ============================================================================
+// Session clock and active state
+// ============================================================================
+
+// Current wall time, strictly after the previous timestamp given out.
+priv fn session_now(mut st: SessionState) -> i64 needs { std.sys.Clock } {
+    let now = std.time.wall_ns()
+    let next = if now > st.clock { now } else { st.clock + 1 }
+    st.clock = next
+    next
+}
+
+pub fn session_check_dir(mut st: SessionState, dir: str) {
+    if st.id != "" && st.dir != dir {
+        session_new(mut st)
+    }
+}
+
+// Forget the current session; the next save starts a new one.
+pub fn session_new(mut st: SessionState) {
+    let clock = st.clock
+    st.id = ""
+    st.name = ""
+    st.created = 0
+    st.updated = 0
+    st.dir = ""
+    st.cwd = ""
+    st.model = ""
+    st.provider = ""
+    st.usage = Usage {}
+    st.clock = clock
+}
+
+// Start a fresh active session in `dir` with `name` and working directory `cwd`.
+priv fn session_start_at(mut st: SessionState, dir: str, cwd: str, name: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let now = session_now(mut st)
+    let id = new_session_id(now)
+    let chosen = loop (candidate: str = id) {
+        if !fs_exists(session_path_in(dir, candidate)) {
+            break candidate.clone()
+        }
+        let next_now = session_now(mut st)
+        continue(new_session_id(next_now))
+    }
+    st.id = chosen
+    st.name = name.clone()
+    st.created = now
+    st.updated = now
+    st.dir = dir.clone()
+    st.cwd = cwd.clone()
+}
+
+pub fn session_start(mut st: SessionState, dir: str, name: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let cwd = session_cwd()
+    session_start_at(mut st, dir, cwd, name)
+}
+
+pub fn session_current_id_in(mut st: SessionState, home: str, cwd: str) -> str needs { std.sys.Fs } {
+    let dir = session_dir_for(home, cwd)
+    session_check_dir(mut st, dir)
+    st.id.clone()
+}
+
+pub fn session_current_id(mut st: SessionState) -> str needs { std.sys.Env, std.sys.Fs } {
+    let dir = session_dir()
+    session_check_dir(mut st, dir)
+    st.id.clone()
+}
+
+pub fn session_current_name(mut st: SessionState) -> str needs { std.sys.Env, std.sys.Fs } {
+    let dir = session_dir()
+    session_check_dir(mut st, dir)
+    st.name.clone()
+}
+
+// ============================================================================
+// Session JSON encoding / decoding
+// ============================================================================
+
+priv fn usage_to_value(u: Usage) -> std.json.Value {
+    j_obj([
+        ("input", j_int(u.input)),
+        ("output", j_int(u.output)),
+        ("cached", j_int(u.cached)),
+        ("last_input", j_int(u.last_input)),
+    ])
+}
+
+priv fn usage_from_value(v: std.json.Value) -> Usage {
+    if v.get_view("usage") is .Some(u) {
+        let input = j_get_i64(u, "input")
+        let input = if input == 0 { j_get_i64(u, "prompt") } else { input }
+        let output = j_get_i64(u, "output")
+        let output = if output == 0 { j_get_i64(u, "completion") } else { output }
+        let cached = j_get_i64(u, "cached")
+        let last_input = j_get_i64(u, "last_input")
+        let last_input = if last_input == 0 { j_get_i64(u, "last") } else { last_input }
+        Usage { input: input, output: output, cached: cached, last_input: last_input }
+    } else {
+        Usage {}
+    }
+}
+
+priv fn session_file_to_value(f: SessionFile) -> std.json.Value {
+    j_obj([
+        ("id", j_str(f.id.clone())),
+        ("name", j_str(f.name.clone())),
+        ("cwd", j_str(f.cwd.clone())),
+        ("model", j_str(f.model.clone())),
+        ("provider", j_str(f.provider.clone())),
+        ("created", j_str(session_time_text(f.created))),
+        ("updated", j_str(session_time_text(f.updated))),
+        ("usage", usage_to_value(f.usage)),
+        ("messages", j_list(f.messages.clone())),
+    ])
+}
+
+priv fn parse_time_field(v: std.json.Value, key: str) -> i64 fails { MiniError } {
+    if v.get_view(key) is .Some(sub) {
+        if sub.as_str() is .Some(text) {
+            if text.is_empty() {
+                return 0
+            }
+            let ts = try { std.time.parse_rfc3339(text)? } catch {
+                std.Malformed { .. } => return fail err_msg("invalid session time"),
+            }
+            return ts.ns
+        }
+        if sub.as_i64() is .Some(n) {
+            return n
+        }
+        if sub.as_u64() is .Some(n) {
+            return n.to_i64()
+        }
+    }
+    0
+}
+
+priv fn messages_from_value(v: std.json.Value) -> Vec<std.json.Value> {
+    let out = Vec.new()
+    if v.get_view("messages") is .Some(arr) {
+        if arr.is_array() {
+            let n = arr.len()
+            for i in 0..n {
+                if arr.at_view(i) is .Some(item) {
+                    out.push(item.to_owned())
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_session_value(v: std.json.Value, fallback_id: str) -> SessionFile fails { MiniError } {
+    let mut_id = j_get_str(v, "id")
+    let id = if mut_id.is_empty() { fallback_id.clone() } else { mut_id }
+    SessionFile {
+        id: id,
+        name: j_get_str(v, "name"),
+        cwd: j_get_str(v, "cwd"),
+        model: j_get_str(v, "model"),
+        provider: j_get_str(v, "provider"),
+        created: parse_time_field(v, "created")?,
+        updated: parse_time_field(v, "updated")?,
+        usage: usage_from_value(v),
+        messages: messages_from_value(v),
+    }
+}
+
+pub fn read_session_file(path: str, fallback_id: str) -> SessionFile needs { std.sys.Fs } fails { MiniError } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail err_msg("cannot read $path"),
+        std.Malformed { .. } => fail err_msg("cannot read $path"),
+    }
+    let value = j_parse(text)?
+    parse_session_value(value, fallback_id)?
+}
+
+priv fn parse_history_array(text: str) -> Vec<std.json.Value> fails { MiniError } {
+    let value = j_parse(text)?
+    if !value.is_array() {
+        return fail err_msg("invalid legacy session")
+    }
+    let out = Vec.new()
+    let n = value.len()
+    for i in 0..n {
+        if value.at_view(i) is .Some(item) {
+            out.push(item.to_owned())
+        }
+    }
+    out
+}
+
+priv fn read_legacy_opt(path: str) -> Option<(Vec<std.json.Value>, i64)> needs { std.sys.Fs } {
+    let text = read_text_opt(path) ?? return .None
+    let history = try { parse_history_array(text)? } catch {
+        MiniError.Message { .. } => return .None,
+        MiniError.NoKey { .. } => return .None,
+        MiniError.Cancelled => return .None,
+        MiniError.Exit { .. } => return .None,
+    }
+    .Some((history, fs_mtime(path)))
+}
+
+// ============================================================================
+// Saving and loading
+// ============================================================================
+
+// Write the active session atomically; empty histories and inactive states write nothing.
+priv fn session_write(mut st: SessionState, dir: str, cwd: str, history: Vec<std.json.Value>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if history.len() == 0 || st.id == "" {
+        return
+    }
+    if !make_dir_all_mode(dir, 0o700) {
+        return
+    }
+    let now = session_now(mut st)
+    let now = if now <= st.updated {
+        let next = st.updated + 1
+        if next > st.clock { st.clock = next }
+        next
+    } else {
+        now
+    }
+    if st.created == 0 {
+        st.created = now
+    }
+    if !cwd.is_empty() {
+        st.cwd = cwd.clone()
+    }
+    let file = SessionFile {
+        id: st.id.clone(),
+        name: st.name.clone(),
+        cwd: st.cwd.clone(),
+        model: st.model.clone(),
+        provider: st.provider.clone(),
+        created: st.created,
+        updated: now,
+        usage: st.usage,
+        messages: history.clone(),
+    }
+    let encoded = j_encode(session_file_to_value(file))
+    let path = session_path_in(dir, st.id.clone())
+    if write_atomic_text_mode(path, encoded, 0o600) {
+        st.updated = now
+    }
+}
+
+// Save the history to the current session, starting one if needed.
+pub fn save_session_in(mut st: SessionState, home: str, cwd: str, history: Vec<std.json.Value>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if history.len() == 0 {
+        return
+    }
+    let dir = session_dir_for(home, cwd)
+    session_check_dir(mut st, dir)
+    if st.id == "" {
+        session_start_at(mut st, dir.clone(), cwd, "")
+    }
+    session_write(mut st, dir, cwd, history)
+}
+
+pub fn save_session(mut st: SessionState, history: Vec<std.json.Value>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    save_session_in(mut st, home_dir(), session_cwd(), history)
+}
+
+// Load the most recently updated session of this directory; empty when there is none.
+pub fn load_latest_session_in(mut st: SessionState, home: str, cwd: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let infos = list_sessions_in(home, cwd)
+    if infos.len() == 0 {
+        return Vec.new()
+    }
+    try {
+        load_session_file_in(mut st, home, cwd, infos[0].id.clone())?
+    } catch {
+        MiniError.Message { .. } => Vec.new(),
+        MiniError.NoKey { .. } => Vec.new(),
+        MiniError.Cancelled => Vec.new(),
+        MiniError.Exit { .. } => Vec.new(),
+    }
+}
+
+pub fn load_latest_session(mut st: SessionState) -> Vec<std.json.Value> needs { std.sys.Env, std.sys.Fs } {
+    load_latest_session_in(mut st, home_dir(), session_cwd())
+}
+
+priv fn parse_session_text(text: str, fallback_id: str) -> SessionFile fails { MiniError } {
+    let value = j_parse(text)?
+    parse_session_value(value, fallback_id)?
+}
+
+pub fn load_session_file_in(mut st: SessionState, home: str, cwd: str, id: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { MiniError } {
+    if id.is_empty() || id == "." || id == ".." || id.contains("/") || id.contains("\\") {
+        return fail err_msg("invalid session id \"$id\"")
+    }
+    let dir = session_dir_for(home, cwd)
+    if id == "legacy" {
+        let new_path = session_path_in(dir, id)
+        if !fs_exists(new_path) {
+            let legacy_path = session_legacy_path_for(home, cwd)
+            let text = try { std.sys.Fs.read_text(legacy_path)? } catch {
+                std.sys.IoError { .. } => return fail err_msg("session \"legacy\": read failed"),
+                std.Malformed { .. } => return fail err_msg("session \"legacy\": read failed"),
+            }
+            let history = try { parse_history_array(text)? } catch {
+                MiniError.Message { msg } => return fail err_msg("session \"legacy\": $msg"),
+                MiniError.NoKey { msg } => return fail err_msg("session \"legacy\": $msg"),
+                MiniError.Cancelled => return fail err_msg("session \"legacy\": cancelled"),
+                MiniError.Exit { code } => return fail err_msg("session \"legacy\": exit $code"),
+            }
+            let mod = fs_mtime(legacy_path)
+            let clock = if st.clock > mod { st.clock } else { mod }
+            session_new(mut st)
+            st.clock = clock
+            st.id = "legacy"
+            st.created = mod
+            st.updated = mod
+            st.dir = dir
+            st.cwd = cwd.clone()
+            return history
+        }
+    }
+    let path = session_path_in(dir, id)
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound {
+                return fail err_msg("session \"$id\" not found")
+            }
+            return fail err_msg("session \"$id\": read failed")
+        },
+        std.Malformed { .. } => return fail err_msg("session \"$id\": invalid text"),
+    }
+    let file = try { parse_session_text(text, id)? } catch {
+        MiniError.Message { msg } => return fail err_msg("session \"$id\": $msg"),
+        MiniError.NoKey { msg } => return fail err_msg("session \"$id\": $msg"),
+        MiniError.Cancelled => return fail err_msg("session \"$id\": cancelled"),
+        MiniError.Exit { code } => return fail err_msg("session \"$id\": exit $code"),
+    }
+    let created = file.created
+    let updated = file.updated
+    let created = if created == 0 { updated } else { created }
+    let updated = if updated == 0 { created } else { updated }
+    let file_cwd = file.cwd
+    let effective_cwd = if file_cwd.is_empty() { cwd.clone() } else { file_cwd }
+    let old_clock = st.clock
+    let clock = if old_clock > updated { old_clock } else { updated }
+    let clock = if clock > created { clock } else { created }
+    session_new(mut st)
+    st.clock = clock
+    st.id = id.clone()
+    st.name = file.name
+    st.created = created
+    st.updated = updated
+    st.dir = dir
+    st.cwd = effective_cwd
+    st.model = file.model
+    st.provider = file.provider
+    st.usage = file.usage
+    file.messages
+}
+
+pub fn load_session_file(mut st: SessionState, id: str) -> Vec<std.json.Value> needs { std.sys.Env, std.sys.Fs } fails { MiniError } {
+    load_session_file_in(mut st, home_dir(), session_cwd(), id)?
+}
+
+// ============================================================================
+// Listing
+// ============================================================================
+
+priv fn session_meta_for(file: SessionFile, fallback_ns: i64, path: str) -> SessionMeta {
+    let updated = if file.updated == 0 { fallback_ns } else { file.updated }
+    let first = ""
+    let turns = session_user_turns(file.messages)
+    if turns.len() > 0 {
+        first = turns[0].text.clone()
+    }
+    SessionMeta {
+        id: file.id.clone(),
+        name: file.name.clone(),
+        path: path.clone(),
+        created: file.created,
+        updated: updated,
+        cwd: file.cwd.clone(),
+        model: file.model.clone(),
+        provider: file.provider.clone(),
+        messages: file.messages.len(),
+        preview: first,
+        legacy: false,
+    }
+}
+
+pub fn list_sessions_in(home: str, cwd: str) -> Vec<SessionMeta> needs { std.sys.Fs } {
+    let dir = session_dir_for(home, cwd)
+    let infos: Vec<SessionMeta> = Vec.new()
+    let legacy_json = false
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if entries_opt is .Some(entries) {
+        for entry in entries {
+            if entry.kind == std.sys.FileKind.Dir {
+                continue
+            }
+            if !entry.name.ends_with(".json") {
+                continue
+            }
+            let id = trim_suffix(entry.name, ".json")
+            if id == "legacy" {
+                legacy_json = true
+            }
+            let path = session_path_in(dir, id.clone())
+            let parsed: Option<SessionFile> = try {
+                .Some(read_session_file(path.clone(), id)?)
+            } catch {
+                MiniError.Message { .. } => .None,
+                MiniError.NoKey { .. } => .None,
+                MiniError.Cancelled => .None,
+                MiniError.Exit { .. } => .None,
+            }
+            if parsed is .Some(file) {
+                let meta = session_meta_for(file, fs_mtime(path), path)
+                infos.push(meta)
+            }
+        }
+    }
+    if !legacy_json {
+        let legacy_path = session_legacy_path_for(home, cwd)
+        let legacy_opt = read_legacy_opt(legacy_path)
+        if legacy_opt is .Some(pair) {
+            let history = pair.0
+            let mod = pair.1
+            let first = ""
+            let turns = session_user_turns(history)
+            if turns.len() > 0 {
+                first = turns[0].text.clone()
+            }
+            infos.push(SessionMeta {
+                id: "legacy",
+                name: "",
+                path: legacy_path,
+                created: mod,
+                updated: mod,
+                cwd: "",
+                model: "",
+                provider: "",
+                messages: history.len(),
+                preview: first,
+                legacy: true,
+            })
+        }
+    }
+    infos.sort_by { a, b => if a.updated != b.updated {
+        b.updated.cmp(a.updated)
+    } else {
+        b.id.cmp(a.id)
+    } }
+    infos
+}
+
+pub fn list_sessions() -> Vec<SessionMeta> needs { std.sys.Env, std.sys.Fs } {
+    list_sessions_in(home_dir(), session_cwd())
+}
+
+// ============================================================================
+// Naming, forking and cloning
+// ============================================================================
+
+// Set the current session's name and save the history.
+pub fn set_session_name(mut st: SessionState, name: str, history: Vec<std.json.Value>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let dir = session_dir()
+    session_check_dir(mut st, dir)
+    if st.id == "" {
+        session_start(mut st, dir, name)
+    } else {
+        st.name = name.clone()
+    }
+    save_session(mut st, history)
+}
+
+// Save the history as a new current session named after the old one.
+pub fn clone_session(mut st: SessionState, history: Vec<std.json.Value>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let old_name = session_current_name(mut st)
+    let name = if old_name.is_empty() { "" } else { "$old_name (copy)" }
+    let model = st.model.clone()
+    let provider = st.provider.clone()
+    let usage = st.usage
+    let dir = session_dir()
+    session_new(mut st)
+    session_start(mut st, dir, name)
+    st.model = model
+    st.provider = provider
+    st.usage = usage
+    save_session(mut st, history)
+}
+
+// Start a new current session before `index` and return the shorter history.
+// A cut inside a tool result batch moves before the assistant call, so calls
+// and their results stay together.
+pub fn fork_session(mut st: SessionState, history: Vec<std.json.Value>, index: u64) -> Vec<std.json.Value> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let cut = if index > history.len() { history.len() } else { index }
+    let cut = loop (i: u64 = cut) {
+        if i == 0 || i >= history.len() {
+            break i
+        }
+        if session_role(history[i]) != "tool" {
+            break i
+        }
+        continue(i - 1)
+    }
+    let sub: Vec<std.json.Value> = Vec.with_capacity(cut)
+    for i in 0..cut {
+        sub.push(history[i].clone())
+    }
+    let model = st.model.clone()
+    let provider = st.provider.clone()
+    let dir = session_dir()
+    session_new(mut st)
+    session_start(mut st, dir, "")
+    st.model = model
+    st.provider = provider
+    save_session(mut st, sub)
+    sub
+}
+
+// ============================================================================
+// Message and turn inspection
+// ============================================================================
+
+pub fn session_role(m: std.json.Value) -> str {
+    j_get_str(m, "role")
+}
+
+// The string content of a message, or the text parts of a multimodal message.
+pub fn session_content(m: std.json.Value) -> str {
+    if m.get_view("content") is .Some(cv) {
+        if cv.is_str() {
+            return cv.as_str() ?? ""
+        }
+        if cv.is_array() {
+            let out: Vec<str> = Vec.new()
+            let n = cv.len()
+            for i in 0..n {
+                if cv.at_view(i) is .Some(pv) {
+                    if pv.get_view("type") is .Some(tv) {
+                        if (tv.as_str() ?? "") == "text" {
+                            if pv.get_view("text") is .Some(xv) {
+                                let t = xv.as_str() ?? ""
+                                if !t.is_empty() {
+                                    out.push(t)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return std.text.join(out, "\n")
+        }
+    }
+    ""
+}
+
+pub fn session_is_bang_content(content: str) -> bool {
+    let prefix = "I ran `"
+    if !content.starts_with(prefix) {
+        return false
+    }
+    let tail: view str = content[prefix.len()..content.len()]
+    tail.contains("`:\n")
+}
+
+pub fn session_is_typed_user(m: std.json.Value) -> bool {
+    if session_role(m) != "user" {
+        return false
+    }
+    let content = session_content(m)
+    if content.is_empty() {
+        return false
+    }
+    !content.starts_with(SESSION_SUMMARY_PREFIX) && !session_is_bang_content(content)
+}
+
+pub fn session_one_line(s: str) -> str {
+    let trimmed = s.clone()
+    while trimmed.ends_with("\n") {
+        let n = trimmed.len() - 1
+        let v: view str = trimmed[0..n]
+        trimmed = v.to_owned()
+    }
+    trimmed.replace("\n", " ")
+}
+
+pub fn session_user_turns(history: Vec<std.json.Value>) -> Vec<SessionTurn> {
+    let turns: Vec<SessionTurn> = Vec.new()
+    for i in 0..history.len() {
+        if history.get_view(i) is .Some(m) {
+            if session_is_typed_user(m) {
+                turns.push(SessionTurn {
+                    index: i,
+                    text: session_one_line(session_content(m)),
+                })
+            }
+        }
+    }
+    turns
+}
+
+pub fn session_tool_calls(m: std.json.Value) -> Vec<SessionToolCall> {
+    let calls: Vec<SessionToolCall> = Vec.new()
+    if m.get_view("tool_calls") is .Some(tc) {
+        if tc.is_array() {
+            let n = tc.len()
+            for i in 0..n {
+                if tc.at_view(i) is .Some(item) {
+                    let id = j_get_str(item, "id")
+                    let name = ""
+                    let arguments = ""
+                    if item.get_view("function") is .Some(fn_v) {
+                        name = j_get_str(fn_v, "name")
+                        if fn_v.get_view("arguments") is .Some(av) {
+                            if av.is_str() {
+                                arguments = av.as_str() ?? ""
+                            } else if !av.is_null() {
+                                arguments = av.encode()
+                            }
+                        }
+                    }
+                    calls.push(SessionToolCall {
+                        id: id,
+                        name: name,
+                        arguments: arguments,
+                    })
+                }
+            }
+        }
+    }
+    calls
+}
+
+pub fn session_tool_names(history: Vec<std.json.Value>) -> Map<str, str> {
+    let names: Map<str, str> = Map.new()
+    for m in history {
+        if session_role(m) == "assistant" {
+            for c in session_tool_calls(m) {
+                if !c.id.is_empty() && !c.name.is_empty() {
+                    names.insert(c.id.clone(), c.name.clone())
+                }
+            }
+        }
+    }
+    names
+}
+
+// ============================================================================
+// Export
+// ============================================================================
+
+pub fn session_fence(lang: str, body: str) -> str {
+    let body = loop (n: u64 = body.len()) {
+        if n == 0 {
+            break ""
+        }
+        if body.byte(n - 1) == 10 {
+            continue(n - 1)
+        }
+        let out: str = body[0..n]
+        break out
+    }
+    let fence = "```"
+    while body.contains(fence) {
+        fence.push("`")
+    }
+    let out = ""
+    out.push(fence)
+    out.push(lang)
+    out.push("\n")
+    out.push(body)
+    out.push("\n")
+    out.push(fence)
+    out
+}
+
+pub fn session_current_header(mut st: SessionState) -> SessionHeader needs { std.sys.Env, std.sys.Fs } {
+    let dir = session_dir()
+    session_check_dir(mut st, dir)
+    let cwd = if st.cwd.is_empty() { session_cwd() } else { st.cwd.clone() }
+    SessionHeader {
+        id: st.id.clone(),
+        name: st.name.clone(),
+        cwd: cwd,
+        created: session_time_text(st.created),
+        updated: session_time_text(st.updated),
+    }
+}
+
+pub fn session_export_markdown(mut st: SessionState, history: Vec<std.json.Value>) -> str needs { std.sys.Env, std.sys.Fs } {
+    let header = session_current_header(mut st)
+    let title = header.name
+    let title = if title.is_empty() { header.id } else { title }
+    let title = if title.is_empty() { "session".clone() } else { title }
+    let out = ""
+    out.push("# $title\n\n- Working directory: ${header.cwd}\n- Created: ${header.created}\n- Updated: ${header.updated}\n")
+    let names = session_tool_names(history)
+    for m in history {
+        let role = session_role(m)
+        if role == "user" {
+            out.push("\n## User\n\n")
+            out.push(session_content(m))
+            out.push("\n")
+        } else if role == "assistant" {
+            out.push("\n## Assistant\n\n")
+            let text = session_content(m)
+            if !text.trim().is_empty() {
+                out.push(text)
+                out.push("\n")
+            }
+            for c in session_tool_calls(m) {
+                let name = c.name
+                let name = if name.is_empty() { "tool".clone() } else { name }
+                out.push("\nTool call: $name\n\n")
+                out.push(session_fence("json", c.arguments))
+                out.push("\n")
+            }
+        } else if role == "tool" {
+            let id = j_get_str(m, "tool_call_id")
+            let name = names.lookup(id) ?? ""
+            let name = if name.is_empty() { id } else { name }
+            let name = if name.is_empty() { "tool".clone() } else { name }
+            let content = session_content(m)
+            let total: u64 = 0
+            let kept = ""
+            for c in content.chars() {
+                if total < 2000 {
+                    kept.push_scalar(c)
+                }
+                total += 1
+            }
+            let cut = if total > 2000 { total - 2000 } else { 0 }
+            out.push("\n## Tool: $name\n\n")
+            out.push(session_fence("text", kept))
+            out.push("\n")
+            if cut > 0 {
+                out.push("\n…[")
+                out.push_u64(cut)
+                out.push(" characters cut]…\n")
+            }
+        }
+    }
+    out
+}
+
+priv fn session_header_to_value(h: SessionHeader) -> std.json.Value {
+    j_obj([
+        ("id", j_str(h.id)),
+        ("name", j_str(h.name)),
+        ("cwd", j_str(h.cwd)),
+        ("created", j_str(h.created)),
+        ("updated", j_str(h.updated)),
+    ])
+}
+
+pub fn session_export_jsonl(mut st: SessionState, history: Vec<std.json.Value>) -> str needs { std.sys.Env, std.sys.Fs } {
+    let header = session_current_header(mut st)
+    let out = ""
+    out.push(j_encode(session_header_to_value(header)))
+    out.push("\n")
+    for m in history {
+        out.push(j_encode(m))
+        out.push("\n")
+    }
+    out
+}
+
+priv fn path_has_jsonl_ext(path: str) -> bool {
+    let base = path_base(path)
+    if rfind_byte(base, '.') is .Some(idx) {
+        let v: view str = base[idx..base.len()]
+        ascii_lower(v.to_owned()) == ".jsonl"
+    } else {
+        false
+    }
+}
+
+// Write the session to path; empty path means mini-session-<id>.md in the working
+// directory. Refuses to overwrite an existing file.
+pub fn export_session(mut st: SessionState, history: Vec<std.json.Value>, path: str) -> str needs { std.sys.Env, std.sys.Fs } fails { MiniError } {
+    let target = if path.is_empty() {
+        "mini-session-${session_current_id(mut st)}.md"
+    } else {
+        path.clone()
+    }
+    let data = if path_has_jsonl_ext(target) {
+        session_export_jsonl(mut st, history)
+    } else {
+        session_export_markdown(mut st, history)
+    }
+    let os_target = std.path.OsPath.from_str(target)
+    let fd = try {
+        std.sys.Fs.open_mode_os(os_target, std.sys.OpenHow.CreateNew, 0o600)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.Exists {
+                return fail err_msg("$target already exists")
+            }
+            return fail err_msg("$target: cannot create file")
+        }
+    }
+    let ok = try {
+        std.sys.Fs.write_all(fd, data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if !ok {
+        let _ = try { std.sys.Fs.remove(target)? } catch { std.sys.IoError { .. } => () }
+        return fail err_msg("$target: write failed")
+    }
+    target
+}
+
+// ============================================================================
+// Miscellaneous session helpers
+// ============================================================================
+
+// The text of the last assistant message that has text.
+pub fn session_last_answer(history: Vec<std.json.Value>) -> str {
+    loop (i: u64 = history.len()) {
+        if i == 0 {
+            break ""
+        }
+        let idx = i - 1
+        if history.get_view(idx) is .Some(m) {
+            if session_role(m) == "assistant" {
+                let text = session_content(m)
+                if !text.trim().is_empty() {
+                    break text
+                }
+            }
+        }
+        continue(idx)
+    }
+}
+
+// Clipboard programs to try, in order, for a GOOS.
+pub fn session_clip_commands(goos: str) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = Vec.new()
+    if goos == "darwin" {
+        out.push(["pbcopy"])
+    } else if goos == "windows" {
+        out.push(["clip.exe"])
+    } else {
+        out.push(["wl-copy"])
+        out.push(["xclip", "-selection", "clipboard"])
+        out.push(["xsel", "--clipboard", "--input"])
+    }
+    out
+}
+
+// Encode text as UTF-16 little endian with a byte order mark.
+pub fn session_utf16_le(text: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push(0xFF)
+    out.push(0xFE)
+    for c in text.chars() {
+        let cp = c.to_u64()
+        if cp <= 0xFFFF {
+            out.push((cp & 0xFF).to_u8())
+            out.push(((cp >> 8) & 0xFF).to_u8())
+        } else {
+            let v = cp - 0x10000
+            let hi = 0xD800 + (v >> 10)
+            let lo = 0xDC00 + (v & 0x3FF)
+            out.push((hi & 0xFF).to_u8())
+            out.push(((hi >> 8) & 0xFF).to_u8())
+            out.push((lo & 0xFF).to_u8())
+            out.push(((lo >> 8) & 0xFF).to_u8())
+        }
+    }
+    out
+}
+
+// The terminal escape sequence that sets the system clipboard through OSC 52.
+pub fn session_osc52(text: str) -> str {
+    let encoded = std.enc.base64_str(std.bytes.of_str(text), std.enc.Base64.Standard)
+    "\x1b]52;c;$encoded\x07"
+}
+
+// Put text on the system clipboard, falling back to OSC 52 on stderr.
+pub fn session_copy(text: str) needs { std.sys.Stdio } fails { MiniError } {
+    if text.is_empty() {
+        return fail err_msg("nothing to copy")
+    }
+    std.sys.Stdio.eprintln(session_osc52(text))
+}
+
+// ============================================================================
+// Prompt input history
+// ============================================================================
+
+pub fn hist_path() -> str needs { std.sys.Env } {
+    path_join(mini_data_dir(home_dir()), "history")
+}
+
+// Store one entry on one line: backslash as \\ and newline as \n.
+pub fn hist_escape(line: str) -> str {
+    let out = ""
+    for c in line.chars() {
+        if c == 92 {
+            out.push("\\\\")
+        } else if c == 10 {
+            out.push("\\n")
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out
+}
+
+// Reverse hist_escape.
+pub fn hist_unescape(line: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(line.len())
+    let i = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == 92 && i + 1 < line.len() {
+            let next = line.byte(i + 1)
+            if next == 'n' {
+                out.push_byte(10)
+                i += 2
+                continue
+            }
+            if next == 92 {
+                out.push_byte(92)
+                i += 2
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+// Read the input history, oldest entry first.
+pub fn hist_load() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let data = read_text_opt(hist_path()) ?? return Vec.new()
+    let lines: Vec<str> = Vec.new()
+    for line in data.split("\n") {
+        if line.is_empty() {
+            continue
+        }
+        lines.push(hist_unescape(line))
+    }
+    if lines.len() <= HIST_MAX {
+        return lines
+    }
+    let start = lines.len() - HIST_MAX
+    let kept: Vec<str> = Vec.with_capacity(HIST_MAX)
+    for i in start..lines.len() {
+        kept.push(lines[i].clone())
+    }
+    kept
+}
+
+// Add one submitted line, keeping the last HIST_MAX entries. Consecutive
+// duplicates are stored once. Errors are ignored.
+pub fn hist_append(line: str) needs { std.sys.Env, std.sys.Fs } {
+    let lines = hist_load()
+    if lines.len() > 0 && lines[lines.len() - 1] == line {
+        return
+    }
+    lines.push(line.clone())
+    let lines = if lines.len() > HIST_MAX {
+        let start = lines.len() - HIST_MAX
+        let kept: Vec<str> = Vec.with_capacity(HIST_MAX)
+        for i in start..lines.len() {
+            kept.push(lines[i].clone())
+        }
+        kept
+    } else {
+        lines
+    }
+    let path = hist_path()
+    let dir = path_dir(path)
+    let _ = make_dir_all_mode(dir, 0o755)
+    let out = ""
+    for l in lines {
+        out.push(hist_escape(l))
+        out.push("\n")
+    }
+    let _ = try { std.sys.Fs.write(path, std.bytes.of_str(out))? } catch {
+        std.sys.IoError { .. } => (),
+    }
+}

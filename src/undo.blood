@@ -1,0 +1,133 @@
+namespace mini
+
+pub const UNDO_MAX_TURNS: u64 = 50
+
+// Resolve a path the way undo.go's filepath.Abs did: absolute and folded when
+// possible, falling back to lexical normalization for missing/unresolvable paths.
+priv fn undo_abs_path(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.resolve(path)? } catch {
+        std.sys.IoError { .. } => std.path.normalize(path)
+    }
+}
+
+// Starts recording file snapshots for a new turn.
+pub fn undo_begin_turn(mut st: UndoState) {
+    st.active = true
+    st.current = UndoTurn {}
+}
+
+// Snapshots path before it is modified, if a turn is active and path was not yet recorded.
+pub fn undo_record(mut st: UndoState, path: str) needs { std.sys.Fs } {
+    if !st.active {
+        return
+    }
+    let abs = undo_abs_path(path)
+    for snap in st.current.snaps {
+        if snap.path == abs {
+            return
+        }
+    }
+    let existed: bool = false
+    let bytes: Vec<u8> = []
+    let is_file = try {
+        let info = std.sys.Fs.stat(abs.clone())?
+        !(info.kind is std.sys.FileKind.Dir)
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if is_file {
+        let read_ok = try {
+            bytes = std.sys.Fs.read(abs.clone())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if read_ok {
+            existed = true
+        }
+    }
+    st.current.snaps.push(UndoSnap { path: abs, existed, data: bytes })
+}
+
+// Pushes the current turn onto the undo stack if any files were modified.
+pub fn undo_commit_turn(mut st: UndoState) {
+    if st.active && !st.current.snaps.is_empty() {
+        let turn = UndoTurn { snaps: std.mem.take(mut st.current.snaps) }
+        st.turns.push(move turn)
+        let count = st.turns.len()
+        if count > UNDO_MAX_TURNS {
+            let start = count - UNDO_MAX_TURNS
+            st.turns = st.turns.slice(start, count)
+        }
+    }
+    st.current = UndoTurn {}
+    st.active = false
+}
+
+// Reverts the most recent turn's file edits and returns restored and removed paths.
+pub fn undo_pop(mut st: UndoState) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } fails { MiniError } {
+    if st.turns.is_empty() {
+        fail err_msg("nothing to undo")
+    }
+    let turn: UndoTurn = try { st.turns.pop()? } catch {
+        NotFound { .. } => fail err_msg("nothing to undo")
+    }
+    let restored: Vec<str> = []
+    let removed: Vec<str> = []
+    let last_error: Option<str> = .None
+    let count = turn.snaps.len()
+    for idx in 0..count {
+        let i = count - 1 - idx
+        let path = turn.snaps[i].path.clone()
+        let existed = turn.snaps[i].existed
+        if existed {
+            let data = turn.snaps[i].data.clone()
+            let parent = path_dir(path)
+            let mk_ok = try {
+                std.sys.Fs.make_dir_all(parent)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !mk_ok {
+                last_error = .Some("mkdir failed: ${path}")
+                continue
+            }
+            let write_ok = try {
+                std.sys.Fs.write(path.clone(), data)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !write_ok {
+                last_error = .Some("write failed: ${path}")
+                continue
+            }
+            restored.push(path)
+        } else {
+            let removed_ok = try {
+                std.sys.Fs.remove(path.clone())?
+                true
+            } catch {
+                std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => true,
+                std.sys.IoError { .. } => false,
+            }
+            if !removed_ok {
+                last_error = .Some("remove failed: ${path}")
+                continue
+            }
+            removed.push(path)
+        }
+    }
+    if last_error is .Some(msg) {
+        fail err_msg(msg)
+    }
+    (restored, removed)
+}
+
+// Discards all recorded undo turns.
+pub fn undo_clear(mut st: UndoState) {
+    st.current = UndoTurn {}
+    st.turns.clear()
+    st.active = false
+}

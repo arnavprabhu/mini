@@ -1,0 +1,425 @@
+namespace mini
+
+// ============================================================================
+// Path/mention helpers
+// ============================================================================
+
+// Returns the MIME type for a supported image file extension, or "".
+pub fn image_mime(path: str) -> str {
+    let base = path_base(path)
+    if rfind_byte(base, '.') is .Some(idx) {
+        let ext_view: view str = base[idx..base.len()]
+        let ext = ascii_lower(ext_view.to_owned())
+        if ext == ".png" {
+            return "image/png"
+        }
+        if ext == ".jpg" || ext == ".jpeg" {
+            return "image/jpeg"
+        }
+        if ext == ".gif" {
+            return "image/gif"
+        }
+        if ext == ".webp" {
+            return "image/webp"
+        }
+    }
+    ""
+}
+
+// Expands a leading ~/ to home.
+pub fn expand_tilde(p: str, home: str) -> str {
+    if p == "~" {
+        return home.clone()
+    }
+    if p.starts_with("~/") {
+        let rest_view: view str = p[2..p.len()]
+        return std.path.join(home, rest_view.to_owned())
+    }
+    p.clone()
+}
+
+priv fn is_mention_trim_byte(b: u8) -> bool {
+    b == 44u8 // ,
+        || b == 46u8 // .
+        || b == 59u8 // ;
+        || b == 58u8 // :
+        || b == 33u8 // !
+        || b == 63u8 // ?
+        || b == 41u8 // )
+        || b == 93u8 // ]
+        || b == 125u8 // }
+}
+
+// Extracts @path tokens from line (ignoring emails where @ is preceded by non-space).
+pub fn parse_at_mentions(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        if line.byte(i) != 64u8 { // @
+            i += 1
+            continue
+        }
+        if i > 0 {
+            let prev = line.byte(i - 1)
+            if prev != 32u8 && prev != 9u8 && prev != 10u8 {
+                i += 1
+                continue
+            }
+        }
+        let j = i + 1
+        if j >= n {
+            break
+        }
+        let tok: str = ""
+        if line.byte(j) == 34u8 || line.byte(j) == 39u8 { // " or '
+            let quote = line.byte(j)
+            let start = j + 1
+            let k = start
+            while k < n && line.byte(k) != quote {
+                k += 1
+            }
+            let tok_view: view str = line[start..k]
+            tok = tok_view.to_owned()
+            i = k
+        } else {
+            let start = j
+            let k = j
+            while k < n && line.byte(k) != 32u8 && line.byte(k) != 9u8 && line.byte(k) != 10u8 {
+                k += 1
+            }
+            let end: u64 = k
+            while end > start && is_mention_trim_byte(line.byte(end - 1)) {
+                end -= 1
+            }
+            let tok_view: view str = line[start..end]
+            tok = tok_view.to_owned()
+            i = k - 1
+        }
+        if !tok.is_empty() && !out.contains(tok) {
+            out.push(tok.clone())
+        }
+        i += 1
+    }
+    out
+}
+
+// Go-style %q quoting for a string, used in prompt blocks and scripts.
+priv fn go_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte(34u8)
+    for idx in 0..s.len() {
+        let b = s.byte(idx)
+        if b == 34u8 {
+            out.push_byte(92u8)
+            out.push_byte(34u8)
+        } else if b == 92u8 {
+            out.push_byte(92u8)
+            out.push_byte(92u8)
+        } else if b == 10u8 {
+            out.push_byte(92u8)
+            out.push_byte(110u8)
+        } else if b == 9u8 {
+            out.push_byte(92u8)
+            out.push_byte(116u8)
+        } else if b == 13u8 {
+            out.push_byte(92u8)
+            out.push_byte(114u8)
+        } else if b < 32u8 || b == 127u8 {
+            out.push_str("\\x")
+            let hi = b / 16u8
+            let lo = b % 16u8
+            out.push_byte(if hi < 10u8 { 48u8 + hi } else { 87u8 + hi })
+            out.push_byte(if lo < 10u8 { 48u8 + lo } else { 87u8 + lo })
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+    out.to_str() ?? s.clone()
+}
+
+// Clips text around the middle like tools.go's clip.
+priv fn clip_text(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let half = max_bytes / 2
+    let head_end = s.floor_char_boundary(half)
+    let tail_start = s.len() - half
+    while tail_start < s.len() && !s.is_char_boundary(tail_start) {
+        tail_start += 1
+    }
+    let head: view str = s[0..head_end]
+    let tail: view str = s[tail_start..s.len()]
+    let clipped = s.len() - max_bytes
+    "${head}\n…[${clipped} bytes clipped]…\n${tail}"
+}
+
+// ============================================================================
+// Clipboard image capture
+// ============================================================================
+
+// Runs a command with stdout redirected to a temp file, preserving raw bytes.
+priv fn capture_command_bytes(
+    program: str,
+    args: Vec<str>,
+    temp_name: str,
+) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let tmp = std.path.join(std.sys.temp_dir(), temp_name)
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.stdout = std.sys.Stream.File { path: tmp.clone(), append: false }
+    let ok = try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+    let result: Option<Vec<u8>> = if ok {
+        try { .Some(std.sys.Fs.read(tmp.clone())?) } catch {
+            std.sys.IoError { .. } => .None
+        }
+    } else {
+        .None
+    }
+    let _ = try { std.sys.Fs.remove(tmp)? } catch {
+        std.sys.IoError { .. } => ()
+    }
+    result
+}
+
+priv fn run_command_ok(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    try { let _ = std.sys.Process.run(cmd)?; true } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+}
+
+priv fn read_temp_bytes(tmp: str) -> Vec<u8> needs { std.sys.Fs } {
+    let data = try { std.sys.Fs.read(tmp.clone())? } catch {
+        std.sys.IoError { .. } => Vec.new<u8>()
+    }
+    let _ = try { std.sys.Fs.remove(tmp)? } catch {
+        std.sys.IoError { .. } => ()
+    }
+    data
+}
+
+// Captures an image from the system clipboard as PNG bytes.
+pub fn read_clipboard_image() -> (Vec<u8>, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let empty: Vec<u8> = []
+    if std.os.target() is .MacOs {
+        if std.sys.which("pngpaste", std.sys.WhichMode.BinaryOnly) is .Some(bin) {
+            let args: Vec<str> = ["-"]
+            if capture_command_bytes(bin, args, "mini-clip-pngpaste.png") is .Some(data) {
+                if !data.is_empty() {
+                    return (data, "image/png")
+                }
+            }
+        }
+        let tmp = std.path.join(std.sys.temp_dir(), "mini-clip-osascript.png")
+        let _ = try { std.sys.Fs.write(tmp.clone(), Vec.new<u8>())? } catch {
+            std.sys.IoError { .. } => ()
+        }
+        let quoted = go_quote(tmp)
+        let script = "set p to POSIX file ${quoted}\nset f to open for access p with write permission\ntry\n\twrite (the clipboard as «class PNGf») to f\n\tclose access f\non error errMsg\n\tclose access f\n\terror errMsg\nend try"
+        let args: Vec<str> = ["-e", script]
+        let ok = run_command_ok("osascript", args)
+        let data = if ok { read_temp_bytes(tmp.clone()) } else {
+            let _ = try { std.sys.Fs.remove(tmp)? } catch {
+                std.sys.IoError { .. } => ()
+            }
+            Vec.new<u8>()
+        }
+        if ok && !data.is_empty() {
+            return (data, "image/png")
+        }
+        return (empty, "")
+    }
+    if std.os.target() is .Windows {
+        let tmp = std.path.join(std.sys.temp_dir(), "mini-clip-powershell.png")
+        let _ = try { std.sys.Fs.write(tmp.clone(), Vec.new<u8>())? } catch {
+            std.sys.IoError { .. } => ()
+        }
+        let quoted = go_quote(tmp)
+        let ps = "Add-Type -AssemblyName System.Windows.Forms; $$img = [Windows.Forms.Clipboard]::GetImage(); if ($$null -eq $$img) { exit 1 }; $$img.Save(${quoted}, [System.Drawing.Imaging.ImageFormat]::Png)"
+        let args: Vec<str> = ["-NoProfile", "-Command", ps]
+        let ok = run_command_ok("powershell.exe", args)
+        let data = if ok { read_temp_bytes(tmp.clone()) } else {
+            let _ = try { std.sys.Fs.remove(tmp)? } catch {
+                std.sys.IoError { .. } => ()
+            }
+            Vec.new<u8>()
+        }
+        if ok && !data.is_empty() {
+            return (data, "image/png")
+        }
+        return (empty, "")
+    }
+    if std.sys.which("wl-paste", std.sys.WhichMode.BinaryOnly) is .Some(bin) {
+        let args: Vec<str> = ["--no-newline", "--type", "image/png"]
+        if capture_command_bytes(bin, args, "mini-clip-wlpaste.png") is .Some(data) {
+            if !data.is_empty() {
+                return (data, "image/png")
+            }
+        }
+    }
+    if std.sys.which("xclip", std.sys.WhichMode.BinaryOnly) is .Some(bin) {
+        let args: Vec<str> = ["-selection", "clipboard", "-t", "image/png", "-o"]
+        if capture_command_bytes(bin, args, "mini-clip-xclip.png") is .Some(data) {
+            if !data.is_empty() {
+                return (data, "image/png")
+            }
+        }
+    }
+    (empty, "")
+}
+
+// ============================================================================
+// User message construction
+// ============================================================================
+
+// Builds a user history message, expanding @file, @dir, @image, and @clipboard mentions.
+// Returns the message JSON and a list of short attachment labels (empty if none were attached).
+pub fn build_user_message(line: str) -> (std.json.Value, Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let mentions = parse_at_mentions(line)
+    let attached: Vec<str> = []
+    if mentions.is_empty() {
+        let msg = j_obj([("role", j_str("user")), ("content", j_str(line))])
+        return (msg, attached)
+    }
+    let max_image_bytes: u64 = 20971520u64
+    let text_blocks: Vec<str> = []
+    let img_urls: Vec<str> = []
+
+    for tok in mentions {
+        if tok == "clipboard" {
+            let (data, mime) = read_clipboard_image()
+            if !data.is_empty() && data.len() <= max_image_bytes {
+                let encoded = std.enc.base64_str(data.view_of(), std.enc.Base64.Standard)
+                let url = "data:${mime};base64,${encoded}"
+                img_urls.push(move url)
+                attached.push("clipboard (${mime})")
+            }
+            continue
+        }
+        let path: str = if tok == "~" || tok.starts_with("~/") {
+            expand_tilde(tok, home_dir())
+        } else {
+            tok.clone()
+        }
+        let stat_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path.clone())?) } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let info = match stat_opt {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if info.kind is std.sys.FileKind.Dir {
+            let list_opt: Option<Vec<std.sys.DirEntry>> = try {
+                .Some(std.sys.Fs.list(path.clone())?)
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            let entries = match list_opt {
+                .Some(v) => v,
+                .None => continue,
+            }
+            entries.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering {
+                std.text.cmp(a.name, b.name)
+            })
+            let names: Vec<str> = []
+            for i in 0..entries.len() {
+                if i >= 200 {
+                    let more = entries.len() - 200
+                    names.push("… (${more} more)")
+                    break
+                }
+                let entry = entries[i]
+                let name = if entry.kind is std.sys.FileKind.Dir {
+                    "${entry.name}/"
+                } else {
+                    entry.name.clone()
+                }
+                names.push(move name)
+            }
+            let listing = std.text.join(names, "\n")
+            let block = "<dir path=${go_quote(tok)}>\n${listing}\n</dir>"
+            text_blocks.push(move block)
+            attached.push(tok.clone())
+            continue
+        }
+        let mime = image_mime(path)
+        if !mime.is_empty() {
+            if info.len > max_image_bytes {
+                continue
+            }
+            let data_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path.clone())?) } catch {
+                std.sys.IoError { .. } => .None
+            }
+            let data = match data_opt {
+                .Some(v) => v,
+                .None => continue,
+            }
+            if data.is_empty() {
+                continue
+            }
+            let encoded = std.enc.base64_str(data.view_of(), std.enc.Base64.Standard)
+            let url = "data:${mime};base64,${encoded}"
+            img_urls.push(move url)
+            attached.push(tok.clone())
+            continue
+        }
+        let data_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path.clone())?) } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let data = match data_opt {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let probe_len: u64 = if data.len() > 512u64 { 512u64 } else { data.len() }
+        let has_nul = false
+        for i in 0..probe_len {
+            if data[i] == 0u8 {
+                has_nul = true
+                break
+            }
+        }
+        if has_nul {
+            continue
+        }
+        let text = std.text.from_utf8_lossy(data.view_of())
+        let clipped = clip_text(text, 30000u64)
+        let block = "<file path=${go_quote(tok)}>\n${clipped}\n</file>"
+        text_blocks.push(move block)
+        attached.push(tok.clone())
+    }
+
+    let full_text = if text_blocks.is_empty() {
+        line.clone()
+    } else {
+        let joined = std.text.join(text_blocks, "\n\n")
+        "${line}\n\n${joined}"
+    }
+    if img_urls.is_empty() {
+        let msg = j_obj([("role", j_str("user")), ("content", j_str(full_text))])
+        return (msg, attached)
+    }
+    let parts: Vec<std.json.Value> = []
+    parts.push(j_obj([("type", j_str("text")), ("text", j_str(full_text))]))
+    for url in img_urls {
+        let image_obj = j_obj([("url", j_str(url))])
+        let part = j_obj([("type", j_str("image_url")), ("image_url", move image_obj)])
+        parts.push(move part)
+    }
+    let msg = j_obj([("role", j_str("user")), ("content", j_list(move parts))])
+    (msg, attached)
+}

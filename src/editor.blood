@@ -1,0 +1,1347 @@
+namespace mini
+
+// Interactive multiline terminal line editor, ported from editor.go.
+
+pub const ED_MENU_ROWS: u64 = 8
+
+// One poll result from the key source callback.
+@derive(Copy, Eq)
+pub enum EditorPoll {
+    Byte(u8),
+    Timeout,
+    Eof,
+}
+
+// Outcome of an interactive line-editing session.
+pub enum EditorResult {
+    Submit { text: str },
+    Eof,
+    Interrupt,
+    Clear,
+}
+
+@derive(Eq)
+pub struct EditorMenuItem {
+    pub label: str = ""
+    pub note: str = ""
+}
+
+@derive(Eq)
+pub struct EditorArgSpec {
+    pub command: str = ""
+    pub args: Vec<str> = [],
+}
+
+@derive(Copy, Eq)
+pub enum EditorSinkKind {
+    Buffer,
+    Stdio,
+    Null,
+}
+
+pub struct EditorSink {
+    pub kind: EditorSinkKind = .Buffer
+    pub buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+pub struct EditorCompleteResult {
+    pub buf: Vec<u32> = []
+    pub pos: u64 = 0
+    pub cands: Vec<str> = [],
+}
+
+pub struct EditorState {
+    pub buf: Vec<u32> = []
+    pub pos: u64 = 0
+    pub prompt: str = "› "
+    pub width: u64 = 80
+    pub history: Vec<str> = []
+    pub hidx: u64 = 0
+    pub prev_row: u64 = 0
+    pub menu_closed: bool = false
+    pub from_hist: bool = false
+    pub menu_text: str = ""
+    pub menu_cands: Vec<EditorMenuItem> = []
+    pub menu_sel: u64 = 0
+    pub menu_top: u64 = 0
+    pub menu_rows: u64 = 0
+    pub menu: Vec<EditorMenuItem> = []
+    pub command_names: Vec<str> = []
+    pub arg_specs: Vec<EditorArgSpec> = [],
+}
+
+// ============================================================================
+// Runes, display cells, layout
+// ============================================================================
+
+priv fn ed_char(c: u32) -> Option<std.text.Char> {
+    std.text.Char.check(c)
+}
+
+pub fn ed_width(c: u32) -> u64 {
+    // Go's edWidth gives every control scalar (including newline) width 1;
+    // std.text.char_width returns 0 for controls, so handle them first.
+    if c < 0x20 || (c >= 0x7f && c < 0xA0) {
+        return 1
+    }
+    match ed_char(c) {
+        .Some(ch) => std.text.char_width(ch),
+        .None => 1,
+    }
+}
+
+pub fn ed_word_rune(c: u32) -> bool {
+    if c == '_' {
+        return true
+    }
+    match ed_char(c) {
+        .Some(ch) => std.text.is_alphanumeric(ch),
+        .None => false,
+    }
+}
+
+pub fn ed_is_space(c: u32) -> bool {
+    match ed_char(c) {
+        .Some(ch) => std.text.is_whitespace(ch),
+        .None => false,
+    }
+}
+
+pub fn ed_runes(s: str) -> Vec<u32> {
+    let v: Vec<u32> = []
+    for c: u32 in s.chars() {
+        v.push(c)
+    }
+    v
+}
+
+pub fn ed_runes_to_str(buf: [u32]) -> str {
+    let out = ""
+    for i in 0..buf.len() {
+        std.text.push_scalar(mut out, buf[i])
+    }
+    out
+}
+
+pub fn ed_runes_range_to_str(buf: [u32], from: u64, to: u64) -> str {
+    let out = ""
+    let end = if to > buf.len() { buf.len() } else { to }
+    let start = if from > end { end } else { from }
+    for i in start..end {
+        std.text.push_scalar(mut out, buf[i])
+    }
+    out
+}
+
+pub fn ed_replace_range(buf: [u32], start: u64, end: u64, repl: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n = buf.len()
+    let s = if start > n { n } else { start }
+    let e = if end > n { n } else { end }
+    for i in 0..s {
+        out.push(buf[i])
+    }
+    for r in repl {
+        out.push(r)
+    }
+    let tail = if e < s { s } else { e }
+    for i in tail..n {
+        out.push(buf[i])
+    }
+    out
+}
+
+pub fn ed_insert_rune(buf: [u32], pos: u64, r: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n = buf.len()
+    let p = if pos > n { n } else { pos }
+    for i in 0..p {
+        out.push(buf[i])
+    }
+    out.push(r)
+    for i in p..n {
+        out.push(buf[i])
+    }
+    out
+}
+
+pub fn ed_prev(buf: [u32], pos: u64) -> u64 {
+    let p = if pos > buf.len() { buf.len() } else { pos }
+    while p > 0 && ed_width(buf[p - 1]) == 0 {
+        p -= 1
+    }
+    if p > 0 {
+        p -= 1
+    }
+    p
+}
+
+pub fn ed_next(buf: [u32], pos: u64) -> u64 {
+    let p = pos
+    if p < buf.len() {
+        p += 1
+    }
+    while p < buf.len() && ed_width(buf[p]) == 0 {
+        p += 1
+    }
+    p
+}
+
+pub fn ed_snap(buf: [u32], pos: u64) -> u64 {
+    let p = pos
+    while p > 0 && p < buf.len() && ed_width(buf[p]) == 0 {
+        p += 1
+    }
+    p
+}
+
+pub fn ed_layout(buf: [u32], pos: u64, width: u64) -> (u64, u64, u64, u64) {
+    ed_layout_with(buf, pos, width, { c => ed_width(c) })
+}
+
+pub fn ed_layout_with(buf: [u32], pos: u64, width: u64, rw: (u32) -> u64 from { rw }) -> (u64, u64, u64, u64) {
+    let row: u64 = 0
+    let col: u64 = 2
+    let cur_row: u64 = 0
+    let cur_col: u64 = 0
+    for i in 0..buf.len() {
+        if i == pos {
+            cur_row = row
+            cur_col = col
+        }
+        let r = buf[i]
+        if r == '\n' {
+            row += 1
+            col = 0
+        } else {
+            let w = rw(r)
+            if w > 0 && col + w > width {
+                row += 1
+                col = 0
+            }
+            col += w
+            if col >= width {
+                row += 1
+                col = 0
+            }
+        }
+    }
+    let end_row = row
+    let end_col = col
+    if pos == buf.len() {
+        cur_row = end_row
+        cur_col = end_col
+    }
+    (cur_row, cur_col, end_row, end_col)
+}
+
+pub fn ed_line_start(buf: [u32], pos: u64) -> u64 {
+    let p = if pos > buf.len() { buf.len() } else { pos }
+    while p > 0 && buf[p - 1] != '\n' {
+        p -= 1
+    }
+    p
+}
+
+pub fn ed_line_end(buf: [u32], pos: u64) -> u64 {
+    let p = if pos > buf.len() { buf.len() } else { pos }
+    while p < buf.len() && buf[p] != '\n' {
+        p += 1
+    }
+    p
+}
+
+pub fn ed_col(buf: [u32], pos: u64) -> u64 {
+    let p = if pos > buf.len() { buf.len() } else { pos }
+    let start = ed_line_start(buf, p)
+    let col: u64 = 0
+    for i in start..p {
+        col += ed_width(buf[i])
+    }
+    col
+}
+
+pub fn ed_pos_at(buf: [u32], start: u64, col: u64) -> u64 {
+    let end = ed_line_end(buf, start)
+    let c: u64 = 0
+    let i = start
+    while i < end {
+        let w = ed_width(buf[i])
+        if c + w > col {
+            break
+        }
+        c += w
+        i += 1
+    }
+    i
+}
+
+pub fn ed_move_up(buf: [u32], pos: u64) -> (u64, bool) {
+    let start = ed_line_start(buf, pos)
+    if start == 0 {
+        return (pos, false)
+    }
+    (ed_snap(buf, ed_pos_at(buf, ed_line_start(buf, start - 1), ed_col(buf, pos))), true)
+}
+
+pub fn ed_move_down(buf: [u32], pos: u64) -> (u64, bool) {
+    let end = ed_line_end(buf, pos)
+    if end == buf.len() {
+        return (pos, false)
+    }
+    (ed_snap(buf, ed_pos_at(buf, end + 1, ed_col(buf, pos))), true)
+}
+
+pub fn ed_word_left(buf: [u32], pos: u64) -> u64 {
+    let p = if pos > buf.len() { buf.len() } else { pos }
+    let i = p
+    while i > 0 && !ed_word_rune(buf[i - 1]) {
+        i -= 1
+    }
+    while i > 0 && ed_word_rune(buf[i - 1]) {
+        i -= 1
+    }
+    ed_snap(buf, i)
+}
+
+pub fn ed_word_right(buf: [u32], pos: u64) -> u64 {
+    let i = if pos > buf.len() { buf.len() } else { pos }
+    while i < buf.len() && !ed_word_rune(buf[i]) {
+        i += 1
+    }
+    while i < buf.len() && ed_word_rune(buf[i]) {
+        i += 1
+    }
+    ed_snap(buf, i)
+}
+
+pub fn ed_kill_line(buf: [u32], pos: u64) -> Vec<u32> {
+    let p = if pos > buf.len() { buf.len() } else { pos }
+    let mut_end = ed_line_end(buf, p)
+    if p == mut_end && mut_end < buf.len() {
+        mut_end += 1
+    }
+    let out: Vec<u32> = []
+    for i in 0..p {
+        out.push(buf[i])
+    }
+    for i in mut_end..buf.len() {
+        out.push(buf[i])
+    }
+    out
+}
+
+pub fn ed_word_bounds(buf: [u32], pos: u64) -> (u64, u64) {
+    let p = if pos > buf.len() { buf.len() } else { pos }
+    let start = p
+    let end = p
+    while start > 0 && !ed_is_space(buf[start - 1]) {
+        start -= 1
+    }
+    while end < buf.len() && !ed_is_space(buf[end]) {
+        end += 1
+    }
+    (start, end)
+}
+
+pub fn ed_slash_word(buf: [u32]) -> bool {
+    if buf.len() == 0 || buf[0] != '/' {
+        return false
+    }
+    for i in 0..buf.len() {
+        let r = buf[i]
+        if r == '\n' || ed_is_space(r) {
+            return false
+        }
+    }
+    true
+}
+
+// ============================================================================
+// String helpers and directory listing
+// ============================================================================
+
+pub fn ed_lcp(ss: [str]) -> str {
+    if ss.len() == 0 {
+        return ""
+    }
+    let first = ed_runes(ss[0])
+    let n = first.len()
+    for k in 1..ss.len() {
+        let r = ed_runes(ss[k])
+        let lim = if r.len() < n { r.len() } else { n }
+        let i: u64 = 0
+        while i < lim && first[i] == r[i] {
+            i += 1
+        }
+        n = i
+        if n == 0 {
+            return ""
+        }
+    }
+    ed_runes_range_to_str(first, 0, n)
+}
+
+priv fn ed_fold_rune(c: u32) -> u32 {
+    let one = std.text.from_scalar(c)
+    let low = std.text.lower(one)
+    let rs = ed_runes(low)
+    if rs.len() > 0 {
+        rs[0]
+    } else {
+        c
+    }
+}
+
+pub fn ed_arg_cands(args: [str], prefix: str) -> Vec<str> {
+    let needle = std.text.lower(prefix)
+    let pref: Vec<str> = []
+    let sub: Vec<str> = []
+    for a in args {
+        let low = std.text.lower(a)
+        if low.starts_with(needle) {
+            pref.push(a.clone())
+        } else if low.contains(needle) {
+            sub.push(a.clone())
+        }
+    }
+    if pref.len() > 0 {
+        pref
+    } else {
+        sub
+    }
+}
+
+pub fn ed_arg_lcp(cands: [str]) -> str {
+    if cands.len() == 0 {
+        return ""
+    }
+    let first = ed_runes(cands[0])
+    let n = first.len()
+    for k in 1..cands.len() {
+        let r = ed_runes(cands[k])
+        let lim = if r.len() < n { r.len() } else { n }
+        let i: u64 = 0
+        while i < lim && ed_fold_rune(first[i]) == ed_fold_rune(r[i]) {
+            i += 1
+        }
+        n = i
+        if n == 0 {
+            return ""
+        }
+    }
+    ed_runes_range_to_str(first, 0, n)
+}
+
+pub fn ed_slash_arg(buf: [u32], pos: u64) -> Option<(str, u64, u64)> {
+    let line = ed_line_start(buf, pos)
+    let (start, end) = ed_word_bounds(buf, pos)
+    let prefix = ed_runes_range_to_str(buf, line, start)
+    if !prefix.starts_with("/") || !prefix.ends_with(" ") {
+        return .None
+    }
+    // Trim trailing spaces only.
+    let plen = prefix.len()
+    let mut_i = plen
+    while mut_i > 0 && prefix.byte(mut_i - 1) == ' ' {
+        mut_i -= 1
+    }
+    let cmd = prefix.clone()
+    if mut_i < plen {
+        let v: view str = prefix[0..mut_i]
+        cmd = v.to_owned()
+    }
+    if cmd == "/" || cmd.contains(" ") || cmd.contains("\t") || cmd.contains("\n") {
+        return .None
+    }
+    .Some((cmd, start, end))
+}
+
+priv fn ed_split_path(raw: str) -> (str, str) {
+    let idx: Option<u64> = .None
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        if raw.byte(i) == '/' {
+            idx = .Some(i)
+        }
+        i += 1
+    }
+    if idx is .Some(at) {
+        let d: view str = raw[0..at + 1]
+        let b: view str = raw[at + 1..n]
+        return (d.to_owned(), b.to_owned())
+    }
+    ("", raw.clone())
+}
+
+pub fn ed_list_dir(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let d = if dir == "" { "." } else { dir.clone() }
+    let entries = try { std.sys.Fs.list(d)? } catch {
+        std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>(),
+    }
+    entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.kind is .Dir {
+            names.push("${e.name}/")
+        } else {
+            names.push(e.name.clone())
+        }
+    }
+    names
+}
+
+pub fn ed_complete_with(
+    buf: [u32],
+    pos: u64,
+    command_names: [str],
+    arg_specs: [EditorArgSpec],
+    list_dir: (str) -> Vec<str> from { list_dir },
+) -> EditorCompleteResult {
+    let p = if pos > buf.len() { buf.len() } else { pos }
+    if arg_specs.len() > 0 {
+        if ed_slash_arg(buf, p) is .Some((cmd, ws, we)) {
+            let spec_idx: Option<u64> = .None
+            for i in 0..arg_specs.len() {
+                if arg_specs[i].command == cmd {
+                    spec_idx = .Some(i)
+                    break
+                }
+            }
+            if spec_idx is .Some(si) {
+                let prefix = ed_runes_range_to_str(buf, ws, p)
+                let cands = ed_arg_cands(arg_specs[si].args, prefix)
+                if cands.len() == 0 {
+                    return EditorCompleteResult { buf: ed_clone_runes(buf), pos: p, cands: [] }
+                }
+                if cands.len() == 1 {
+                    let repl = ed_runes(cands[0])
+                    let out = ed_replace_range(buf, ws, we, repl)
+                    return EditorCompleteResult { buf: out, pos: ws + repl.len(), cands: [] }
+                }
+                let repl = ed_runes(ed_arg_lcp(cands))
+                let prefix_len = ed_runes(prefix).len()
+                if repl.len() > prefix_len {
+                    let out = ed_replace_range(buf, ws, we, repl)
+                    return EditorCompleteResult { buf: out, pos: ws + repl.len(), cands }
+                }
+                return EditorCompleteResult { buf: ed_clone_runes(buf), pos: p, cands }
+            }
+        }
+    }
+    let (start, end) = ed_word_bounds(buf, p)
+    let prefix = ed_runes_range_to_str(buf, start, p)
+    let cands: Vec<str> = []
+    if ed_line_start(buf, p) == start && prefix.starts_with("/") {
+        for name in command_names {
+            if name.starts_with(prefix) {
+                cands.push(name.clone())
+            }
+        }
+    } else if prefix.starts_with("@") {
+        let raw = trim_prefix(prefix, "@")
+        let (dir, base) = ed_split_path(raw)
+        for name in list_dir(dir) {
+            if name.starts_with(base) {
+                cands.push("@${dir}${name}")
+            }
+        }
+    } else {
+        let (dir, base) = ed_split_path(prefix)
+        for name in list_dir(dir) {
+            if name.starts_with(base) {
+                cands.push("${dir}${name}")
+            }
+        }
+    }
+    if cands.len() == 0 {
+        return EditorCompleteResult { buf: ed_clone_runes(buf), pos: p, cands: [] }
+    }
+    let lcp = ed_lcp(cands)
+    if lcp == prefix {
+        if cands.len() > 1 {
+            return EditorCompleteResult { buf: ed_clone_runes(buf), pos: p, cands }
+        }
+        return EditorCompleteResult { buf: ed_clone_runes(buf), pos: p, cands: [] }
+    }
+    let repl = ed_runes(lcp)
+    let out = ed_replace_range(buf, start, end, repl)
+    EditorCompleteResult { buf: out, pos: start + repl.len(), cands: [] }
+}
+
+priv fn ed_clone_runes(buf: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..buf.len() {
+        out.push(buf[i])
+    }
+    out
+}
+
+pub fn ed_complete(buf: [u32], pos: u64, command_names: [str], arg_specs: [EditorArgSpec]) -> EditorCompleteResult needs { std.sys.Fs } {
+    ed_complete_with(buf, pos, command_names, arg_specs, { d => ed_list_dir(d) })
+}
+
+pub fn ed_default_command_names() -> Vec<str> {
+    [
+        "/model",
+        "/thinking",
+        "/effort",
+        "/login",
+        "/logout",
+        "/settings",
+        "/skills",
+        "/new",
+        "/clear",
+        "/resume",
+        "/name",
+        "/session",
+        "/status",
+        "/fork",
+        "/clone",
+        "/compact",
+        "/undo",
+        "/copy",
+        "/export",
+        "/reload",
+        "/hotkeys",
+        "/code",
+        "/reasoning",
+        "/show-thinking",
+        "/help",
+        "/quit",
+        "/exit",
+    ]
+}
+
+pub fn ed_default_menu() -> Vec<EditorMenuItem> {
+    [
+        EditorMenuItem { label: "/model", note: "select a model" },
+        EditorMenuItem { label: "/thinking", note: "set the thinking level" },
+        EditorMenuItem { label: "/login", note: "sign in to a provider or add a custom one" },
+        EditorMenuItem { label: "/logout", note: "remove saved provider credentials" },
+        EditorMenuItem { label: "/settings", note: "change settings" },
+        EditorMenuItem { label: "/skills", note: "load or manage skills (.mini / .agents)" },
+        EditorMenuItem { label: "/new", note: "start a new session" },
+        EditorMenuItem { label: "/resume", note: "resume a saved session" },
+        EditorMenuItem { label: "/name", note: "name the current session" },
+        EditorMenuItem { label: "/session", note: "show session and usage info" },
+        EditorMenuItem { label: "/fork", note: "fork from an earlier message" },
+        EditorMenuItem { label: "/clone", note: "copy the current session" },
+        EditorMenuItem { label: "/compact", note: "summarize the history now" },
+        EditorMenuItem { label: "/undo", note: "undo file edits from the last turn" },
+        EditorMenuItem { label: "/copy", note: "copy the last answer" },
+        EditorMenuItem { label: "/export", note: "export the session" },
+        EditorMenuItem { label: "/reload", note: "reload the config file" },
+        EditorMenuItem { label: "/hotkeys", note: "show the editor keys" },
+        EditorMenuItem { label: "/code", note: "toggle codemode" },
+        EditorMenuItem { label: "/reasoning", note: "show or hide model thinking" },
+        EditorMenuItem { label: "/help", note: "list commands and notes" },
+        EditorMenuItem { label: "/quit", note: "quit mini" },
+    ]
+}
+
+// History persistence (HIST_MAX, hist_path, hist_escape, hist_unescape,
+// hist_load, hist_append) is defined in src/session.blood.
+
+// ============================================================================
+// Menu, picker scrolling, and rendering
+// ============================================================================
+
+pub fn ed_dim(s: str) -> str {
+    "\x1b[2m${s}\x1b[0m"
+}
+
+pub fn ed_pick_cols(s: str) -> u64 {
+    let col: u64 = 0
+    for c: u32 in s.chars() {
+        col += ed_width(c)
+    }
+    col
+}
+
+pub fn ed_cut_cols(s: str, n: u64) -> str {
+    if n == 0 {
+        return ""
+    }
+    if ed_pick_cols(s) <= n {
+        return s.clone()
+    }
+    let out = ""
+    let col: u64 = 0
+    for c: u32 in s.chars() {
+        let w = ed_width(c)
+        if col + w > n - 1 {
+            break
+        }
+        std.text.push_scalar(mut out, c)
+        col += w
+    }
+    out.push("…")
+    out
+}
+
+pub fn ed_pick_scroll(top: u64, sel: u64, total: u64, rows: u64) -> u64 {
+    let r = if rows < 1 { 1 } else { rows }
+    let max_top = if total > r { total - r } else { 0 }
+    let t = top
+    let s = sel
+    if s < t {
+        t = s
+    }
+    if t + r <= s {
+        t = s - r + 1
+    }
+    if t > max_top {
+        t = max_top
+    }
+    t
+}
+
+pub fn ed_pick_row(label: str, note: str, selected: bool, width: u64) -> str {
+    let prefix = if selected { "› " } else { "  " }
+    let head = "${prefix}${label}"
+    let hcols = ed_pick_cols(head)
+    if note == "" || hcols >= width {
+        return ed_cut_cols(head, width)
+    }
+    let room = width - hcols - 1
+    if room < 1 {
+        return head
+    }
+    "${head} ${ed_dim(ed_cut_cols(note, room))}"
+}
+
+pub fn ed_menu_filter(menu: [EditorMenuItem], text: str) -> Vec<EditorMenuItem> {
+    let out: Vec<EditorMenuItem> = []
+    for it in menu {
+        if it.label.starts_with(text) {
+            out.push(it.clone())
+        }
+    }
+    out
+}
+
+pub fn ed_has_command(menu: [EditorMenuItem], label: str) -> bool {
+    for it in menu {
+        if it.label == label {
+            return true
+        }
+    }
+    false
+}
+
+pub fn ed_menu_draw(
+    mut out: str,
+    cands: [EditorMenuItem],
+    sel: u64,
+    top: u64,
+    width: u64,
+    cur_row: u64,
+    cur_col: u64,
+    end_row: u64,
+) -> u64 {
+    let t = top
+    let mut_end = t + ED_MENU_ROWS
+    if mut_end > cands.len() {
+        mut_end = cands.len()
+    }
+    let lines = ""
+    let count: u64 = 0
+    let i = t
+    while i < mut_end {
+        let line = ed_pick_row(cands[i].label, cands[i].note, i == sel, width)
+        if count > 0 {
+            lines.push("\r\n")
+        }
+        lines.push(line)
+        count += 1
+        i += 1
+    }
+    if count > 0 {
+        out.push("\r\n")
+        out.push(lines)
+    }
+    let cur_total = end_row + count
+    if cur_total > cur_row {
+        let d = cur_total - cur_row
+        out.push("\x1b[${d}A")
+    }
+    out.push("\r")
+    if cur_col > 0 {
+        out.push("\x1b[${cur_col}C")
+    }
+    count
+}
+
+pub fn ed_menu_clear(mut sink: EditorSink, rows: u64, cur_row: u64, cur_col: u64, end_row: u64) needs { std.sys.Stdio } {
+    if rows == 0 {
+        return
+    }
+    let d: u64 = 0
+    if end_row + 1 > cur_row {
+        d = end_row + 1 - cur_row
+    }
+    let b = ""
+    if d > 0 {
+        b.push("\x1b[${d}B")
+    }
+    b.push("\r\x1b[J")
+    if d > 0 {
+        b.push("\x1b[${d}A")
+    }
+    b.push("\r")
+    if cur_col > 0 {
+        b.push("\x1b[${cur_col}C")
+    }
+    ed_sink_write(mut sink, b)
+}
+
+// ============================================================================
+// Sink
+// ============================================================================
+
+pub fn EditorSink.buffer() -> EditorSink {
+    EditorSink { kind: .Buffer, buf: std.bytes.Bytes.new() }
+}
+
+pub fn EditorSink.stdio() -> EditorSink {
+    EditorSink { kind: .Stdio, buf: std.bytes.Bytes.new() }
+}
+
+pub fn EditorSink.null() -> EditorSink {
+    EditorSink { kind: .Null, buf: std.bytes.Bytes.new() }
+}
+
+pub fn EditorSink.text(s: EditorSink) -> str {
+    s.buf.to_str() ?? ""
+}
+
+pub fn EditorSink.clear(mut s: EditorSink) {
+    s.buf.clear()
+}
+
+pub fn EditorSink.is_buffer(s: EditorSink) -> bool {
+    s.kind is .Buffer
+}
+
+pub fn ed_sink_write(mut sink: EditorSink, text: str) needs { std.sys.Stdio } {
+    if sink.kind is .Buffer {
+        sink.buf.push_str(text)
+    } else if sink.kind is .Stdio {
+        let _ = try { std.sys.Stdio.write_out(text)? } catch {
+            std.sys.IoError { .. } => (),
+        }
+    }
+}
+
+// ============================================================================
+// Editor state
+// ============================================================================
+
+pub fn EditorState.new(
+    prompt: str,
+    initial: str,
+    history: [str],
+    width: u64,
+    menu: [EditorMenuItem],
+    command_names: [str],
+    arg_specs: [EditorArgSpec],
+) -> EditorState {
+    let buf = ed_runes(initial)
+    let pos = buf.len()
+    let hist: Vec<str> = []
+    for h in history {
+        hist.push(h.clone())
+    }
+    let items: Vec<EditorMenuItem> = []
+    for it in menu {
+        items.push(it.clone())
+    }
+    let names: Vec<str> = []
+    for n in command_names {
+        names.push(n.clone())
+    }
+    let specs: Vec<EditorArgSpec> = []
+    for sp in arg_specs {
+        specs.push(sp.clone())
+    }
+    EditorState {
+        buf,
+        pos,
+        prompt: prompt.clone(),
+        width,
+        history: hist,
+        hidx: history.len(),
+        menu: items,
+        command_names: names,
+        arg_specs: specs,
+    }
+}
+
+pub fn EditorState.text(s: EditorState) -> str {
+    ed_runes_to_str(s.buf)
+}
+
+pub fn EditorState.menu_active(s: EditorState) -> bool {
+    s.menu.len() > 0 && !s.menu_closed && !s.from_hist && ed_slash_word(s.buf)
+}
+
+pub fn EditorState.clear_menu(mut s: EditorState, mut sink: EditorSink) needs { std.sys.Stdio } {
+    if s.menu_rows == 0 {
+        return
+    }
+    let (cur_row, cur_col, end_row, _) = ed_layout(s.buf, s.pos, s.width)
+    ed_menu_clear(mut sink, s.menu_rows, cur_row, cur_col, end_row)
+    s.menu_rows = 0
+}
+
+pub fn EditorState.redraw(mut s: EditorState, mut sink: EditorSink) needs { std.sys.Stdio } {
+    if s.buf.len() == 0 {
+        s.menu_closed = false
+    }
+    let b = ""
+    if s.prev_row > 0 {
+        b.push("\x1b[${s.prev_row}A")
+    }
+    b.push("\r\x1b[J\x1b[1m")
+    b.push(s.prompt)
+    b.push("\x1b[0m")
+    b.push(ed_runes_to_str(s.buf))
+    let (cur_row, cur_col, end_row, end_col) = ed_layout(s.buf, s.pos, s.width)
+    if end_col == 0 && s.buf.len() > 0 && s.buf[s.buf.len() - 1] != '\n' {
+        b.push("\n")
+    }
+    if s.menu_active() {
+        let text = ed_runes_to_str(s.buf)
+        if text != s.menu_text {
+            s.menu_text = text.clone()
+            s.menu_sel = 0
+            s.menu_top = 0
+        }
+        s.menu_cands = ed_menu_filter(s.menu, text)
+        if s.menu_cands.len() == 0 {
+            s.menu_sel = 0
+        } else if s.menu_sel >= s.menu_cands.len() {
+            s.menu_sel = s.menu_cands.len() - 1
+        }
+        s.menu_top = ed_pick_scroll(s.menu_top, s.menu_sel, s.menu_cands.len(), ED_MENU_ROWS)
+        s.menu_rows = ed_menu_draw(mut b, s.menu_cands, s.menu_sel, s.menu_top, s.width, cur_row, cur_col, end_row)
+    } else {
+        if end_row > cur_row {
+            b.push("\x1b[${end_row - cur_row}A")
+        }
+        b.push("\r")
+        if cur_col > 0 {
+            b.push("\x1b[${cur_col}C")
+        }
+        s.menu_cands = Vec.new<EditorMenuItem>()
+        s.menu_text = ""
+        s.menu_rows = 0
+    }
+    ed_sink_write(mut sink, b)
+    s.prev_row = cur_row
+}
+
+// ============================================================================
+// Key source helpers
+// ============================================================================
+
+priv fn ed_next_timed(next: () -> EditorPoll from { next }) -> Option<u8> {
+    match next() {
+        .Byte(b) => .Some(b),
+        _ => .None,
+    }
+}
+
+priv fn ed_next_blocking(next: () -> EditorPoll from { next }) -> Option<u8> {
+    loop {
+        match next() {
+            .Byte(b) => break .Some(b),
+            .Timeout => continue,
+            .Eof => break .None,
+        }
+    }
+}
+
+priv fn ed_ends_paste_marker(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    if n < 6 {
+        return false
+    }
+    bytes[n - 6] == 0x1b && bytes[n - 5] == '[' && bytes[n - 4] == '2' && bytes[n - 3] == '0' && bytes[n - 2] == '1' && bytes[n - 1] == '~'
+}
+
+priv fn ed_paste_runes(bytes: [u8]) -> Vec<u32> {
+    let n = bytes.len()
+    if n >= 6 {
+        n -= 6
+    }
+    let norm = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let c = bytes[i]
+        if c == '\r' {
+            if i + 1 < n && bytes[i + 1] == '\n' {
+                i += 2
+            } else {
+                i += 1
+            }
+            norm.push_byte('\n')
+        } else {
+            norm.push_byte(c)
+            i += 1
+        }
+    }
+    let text = std.text.from_utf8_lossy(norm.view_of())
+    ed_runes(text)
+}
+
+priv fn ed_decode_utf8(bytes: [u8]) -> u32 {
+    let text = std.text.from_utf8_lossy(bytes)
+    let rs = ed_runes(text)
+    if rs.len() > 0 {
+        rs[0]
+    } else {
+        0xFFFD
+    }
+}
+
+priv fn ed_read_utf8_rune(next: () -> EditorPoll from { next }, first: u8) -> u32 {
+    if first < 0x80 {
+        return first.to_u32()
+    }
+    let seq = std.bytes.Bytes.with_capacity(4)
+    seq.push_byte(first)
+    let need: u64 = if first >= 0xC2 && first <= 0xDF {
+        2
+    } else if first >= 0xE0 && first <= 0xEF {
+        3
+    } else if first >= 0xF0 && first <= 0xF4 {
+        4
+    } else {
+        1
+    }
+    if need == 1 {
+        return 0xFFFD
+    }
+    let invalid = false
+    while seq.len() < need && !invalid {
+        match ed_next_timed(next) {
+            .Some(c) => {
+                seq.push_byte(c)
+                let idx = seq.len() - 1
+                if idx == 1 {
+                    let ok: bool = if first == 0xE0 {
+                        c >= 0xA0 && c <= 0xBF
+                    } else if first == 0xED {
+                        c >= 0x80 && c <= 0x9F
+                    } else if first == 0xF0 {
+                        c >= 0x90 && c <= 0xBF
+                    } else if first == 0xF4 {
+                        c >= 0x80 && c <= 0x8F
+                    } else {
+                        c >= 0x80 && c <= 0xBF
+                    }
+                    if !ok {
+                        invalid = true
+                    }
+                } else if c < 0x80 || c > 0xBF {
+                    invalid = true
+                }
+            }
+            _ => break,
+        }
+    }
+    ed_decode_utf8(seq.view_of())
+}
+
+// ============================================================================
+// Interactive read loop
+// ============================================================================
+
+pub fn read_line(
+    next: () -> EditorPoll from { next },
+    mut sink: EditorSink,
+    prompt: str,
+    initial: str,
+    history: [str],
+    width: u64,
+    menu: [EditorMenuItem],
+    command_names: [str],
+    arg_specs: [EditorArgSpec],
+) -> EditorResult needs { std.sys.Stdio, std.sys.Fs } {
+    let state = EditorState.new(prompt, initial, history, width, menu, command_names, arg_specs)
+    state.redraw(mut sink)
+    loop {
+        let poll = next()
+        let b: u8 = 0
+        if poll is .Timeout {
+            continue
+        } else if poll is .Eof {
+            state.clear_menu(mut sink)
+            return EditorResult.Eof
+        } else if poll is .Byte(v) {
+            b = v
+        } else {
+            continue
+        }
+
+        if b == '\r' || b == '\n' {
+            let line = ed_runes_to_str(state.buf)
+            if state.menu_active() && state.menu_cands.len() > 0 && !ed_has_command(state.menu, line) {
+                let picked = state.menu_cands[state.menu_sel].label.clone()
+                state.clear_menu(mut sink)
+                state.buf = ed_runes(picked)
+                state.pos = state.buf.len()
+                state.menu_closed = true
+                state.redraw(mut sink)
+                line = picked
+            }
+            state.clear_menu(mut sink)
+            let (cur_row, cur_col, end_row, end_col) = ed_layout(state.buf, state.pos, state.width)
+            let fin = ""
+            if end_row > cur_row {
+                fin.push("\x1b[${end_row - cur_row}B")
+            }
+            fin.push("\r")
+            if end_col > 0 {
+                fin.push("\x1b[${end_col}C")
+            }
+            fin.push("\n")
+            ed_sink_write(mut sink, fin)
+            return EditorResult.Submit(line)
+        } else if b == 0x7f || b == 0x08 {
+            if state.pos > 0 {
+                let from = ed_prev(state.buf, state.pos)
+                state.buf = ed_replace_range(state.buf, from, state.pos, [])
+                state.pos = from
+                state.from_hist = false
+            }
+        } else if b == 0x15 || (b == 0x03 && state.buf.len() > 0) {
+            state.buf.clear()
+            state.pos = 0
+            state.from_hist = false
+        } else if b == 0x03 || (b == 0x04 && state.buf.len() == 0) {
+            state.clear_menu(mut sink)
+            if b == 0x03 {
+                return EditorResult.Interrupt
+            }
+            return EditorResult.Eof
+        } else if b == 0x04 {
+            if state.pos < state.buf.len() {
+                let to = ed_next(state.buf, state.pos)
+                state.buf = ed_replace_range(state.buf, state.pos, to, [])
+                state.from_hist = false
+            }
+        } else if b == 0x17 {
+            let i = state.pos
+            while i > 0 && state.buf[i - 1] == ' ' {
+                i -= 1
+            }
+            while i > 0 && state.buf[i - 1] != ' ' {
+                i -= 1
+            }
+            if i != state.pos {
+                state.buf = ed_replace_range(state.buf, i, state.pos, [])
+                state.pos = i
+                state.from_hist = false
+            }
+        } else if b == '\t' {
+            if state.menu_active() && state.menu_cands.len() > 0 {
+                let label = state.menu_cands[state.menu_sel].label.clone()
+                state.buf = ed_runes("${label} ")
+                state.pos = state.buf.len()
+            } else {
+                let res = ed_complete_with(state.buf, state.pos, state.command_names, state.arg_specs, { d => ed_list_dir(d) })
+                state.buf = res.buf
+                state.pos = res.pos
+                if res.cands.len() > 0 {
+                    let l = ""
+                    if state.prev_row > 0 {
+                        l.push("\x1b[${state.prev_row}A")
+                    }
+                    l.push("\r\x1b[J")
+                    for c in res.cands {
+                        l.push(ed_dim(c))
+                        l.push("\n")
+                    }
+                    ed_sink_write(mut sink, l)
+                    state.prev_row = 0
+                }
+            }
+            state.from_hist = false
+        } else if b == 0x0b {
+            let nb = ed_kill_line(state.buf, state.pos)
+            if nb.len() != state.buf.len() {
+                state.buf = nb
+                state.from_hist = false
+            }
+        } else if b == 0x0c {
+            ed_sink_write(mut sink, "\x1b[H\x1b[2J")
+            state.prev_row = 0
+        } else if b == 0x01 {
+            state.pos = 0
+        } else if b == 0x05 {
+            state.pos = state.buf.len()
+        } else if b == 0x1b {
+            let p2 = next()
+            if p2 is .Byte(b2) {
+                if b2 == '\r' || b2 == '\n' {
+                    state.buf = ed_insert_rune(state.buf, state.pos, '\n')
+                    state.pos += 1
+                    state.from_hist = false
+                } else if b2 == 'b' {
+                    state.pos = ed_word_left(state.buf, state.pos)
+                } else if b2 == 'f' {
+                    state.pos = ed_word_right(state.buf, state.pos)
+                } else if b2 == '[' {
+                    let seqb = std.bytes.Bytes.with_capacity(8)
+                    loop {
+                        match ed_next_timed(next) {
+                            .Some(c) => {
+                                seqb.push_byte(c)
+                                if c >= 0x40 && c <= 0x7e {
+                                    break
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                    let seq = seqb.to_str() ?? ""
+                    if seq == "D" {
+                        state.pos = ed_prev(state.buf, state.pos)
+                    } else if seq == "C" {
+                        state.pos = ed_next(state.buf, state.pos)
+                    } else if seq == "1;5D" || seq == "1;3D" {
+                        state.pos = ed_word_left(state.buf, state.pos)
+                    } else if seq == "1;5C" || seq == "1;3C" {
+                        state.pos = ed_word_right(state.buf, state.pos)
+                    } else if seq == "A" {
+                        if state.menu_active() {
+                            if state.menu_sel > 0 {
+                                state.menu_sel -= 1
+                            }
+                            state.menu_top = ed_pick_scroll(state.menu_top, state.menu_sel, state.menu_cands.len(), ED_MENU_ROWS)
+                        } else {
+                            let (p, moved) = ed_move_up(state.buf, state.pos)
+                            if moved {
+                                state.pos = p
+                            } else if state.hidx > 0 {
+                                state.hidx -= 1
+                                state.buf = ed_runes(state.history[state.hidx])
+                                state.pos = state.buf.len()
+                                state.from_hist = true
+                            }
+                        }
+                    } else if seq == "B" {
+                        if state.menu_active() {
+                            if state.menu_cands.len() > 0 && state.menu_sel + 1 < state.menu_cands.len() {
+                                state.menu_sel += 1
+                            }
+                            state.menu_top = ed_pick_scroll(state.menu_top, state.menu_sel, state.menu_cands.len(), ED_MENU_ROWS)
+                        } else {
+                            let (p, moved) = ed_move_down(state.buf, state.pos)
+                            if moved {
+                                state.pos = p
+                            } else if state.hidx < state.history.len() {
+                                state.hidx += 1
+                                if state.hidx == state.history.len() {
+                                    state.buf.clear()
+                                } else {
+                                    state.buf = ed_runes(state.history[state.hidx])
+                                }
+                                state.pos = state.buf.len()
+                                state.from_hist = true
+                            }
+                        }
+                    } else if seq == "H" {
+                        state.pos = 0
+                    } else if seq == "F" {
+                        state.pos = state.buf.len()
+                    } else if seq == "3~" {
+                        if state.pos < state.buf.len() {
+                            let to = ed_next(state.buf, state.pos)
+                            state.buf = ed_replace_range(state.buf, state.pos, to, [])
+                            state.from_hist = false
+                        }
+                    } else if seq == "200~" {
+                        let paste = std.bytes.Bytes.with_capacity(32)
+                        let paste_ok = true
+                        loop {
+                            match ed_next_blocking(next) {
+                                .Some(c) => {
+                                    paste.push_byte(c)
+                                    if ed_ends_paste_marker(paste.view_of()) {
+                                        break
+                                    }
+                                }
+                                .None => {
+                                    paste_ok = false
+                                    break
+                                }
+                            }
+                        }
+                        if !paste_ok {
+                            state.clear_menu(mut sink)
+                            return EditorResult.Eof
+                        }
+                        let pr = ed_paste_runes(paste.view_of())
+                        if pr.len() > 0 {
+                            state.buf = ed_replace_range(state.buf, state.pos, state.pos, pr)
+                            state.pos += pr.len()
+                            state.from_hist = false
+                        }
+                    }
+                }
+            } else {
+                if !state.menu_active() {
+                    continue
+                }
+                state.menu_closed = true
+            }
+        } else if b < 0x20 {
+            continue
+        } else {
+            let r = ed_read_utf8_rune(next, b)
+            state.buf = ed_insert_rune(state.buf, state.pos, r)
+            state.pos += 1
+            state.from_hist = false
+        }
+        state.redraw(mut sink)
+    }
+}
+
+pub fn read_line_from_bytes(
+    input: [u8],
+    prompt: str,
+    initial: str,
+    history: [str],
+    width: u64,
+    menu: [EditorMenuItem],
+    command_names: [str],
+    arg_specs: [EditorArgSpec],
+) -> (EditorResult, str) needs { std.sys.Stdio, std.sys.Fs } {
+    let sink = EditorSink.buffer()
+    let at: u64 = 0
+    let res = read_line(
+        { =>
+            if at < input.len() {
+                let b = input[at]
+                at += 1
+                EditorPoll.Byte(b)
+            } else {
+                .Eof
+            }
+        },
+        mut sink,
+        prompt,
+        initial,
+        history,
+        width,
+        menu,
+        command_names,
+        arg_specs,
+    )
+    (res, sink.text())
+}

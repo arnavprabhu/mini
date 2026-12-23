@@ -1,0 +1,925 @@
+namespace mini
+
+// ============================================================================
+// Test helpers
+// ============================================================================
+
+priv fn st_user(content: str) -> std.json.Value {
+    j_obj([("role", j_str("user")), ("content", j_str(content))])
+}
+
+priv fn st_assistant(content: str) -> std.json.Value {
+    j_obj([("role", j_str("assistant")), ("content", j_str(content))])
+}
+
+priv fn st_system(content: str) -> std.json.Value {
+    j_obj([("role", j_str("system")), ("content", j_str(content))])
+}
+
+priv fn st_tool(id: str, content: str) -> std.json.Value {
+    j_obj([
+        ("role", j_str("tool")),
+        ("tool_call_id", j_str(id)),
+        ("content", j_str(content)),
+    ])
+}
+
+priv fn st_tool_call(content: str, id: str, name: str, arguments: str) -> std.json.Value {
+    let fn_v = j_obj([
+        ("name", j_str(name)),
+        ("arguments", j_str(arguments)),
+    ])
+    let call = j_obj([
+        ("id", j_str(id)),
+        ("type", j_str("function")),
+        ("function", fn_v),
+    ])
+    j_obj([
+        ("role", j_str("assistant")),
+        ("content", j_str(content)),
+        ("tool_calls", j_list([call])),
+    ])
+}
+
+priv fn history_json(history: Vec<std.json.Value>) -> str {
+    j_encode(j_list(history.clone()))
+}
+
+priv fn load_err_text(mut st: SessionState, id: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    try {
+        let _ = load_session_file(mut st, id)?
+        ""
+    } catch {
+        MiniError.Message { msg } => msg,
+        MiniError.NoKey { msg } => msg,
+        MiniError.Cancelled => "cancelled",
+        MiniError.Exit { code } => "exit $code",
+    }
+}
+
+priv fn load_err_text_in(mut st: SessionState, home: str, cwd: str, id: str) -> str needs { std.sys.Fs } {
+    try {
+        let _ = load_session_file_in(mut st, home, cwd, id)?
+        ""
+    } catch {
+        MiniError.Message { msg } => msg,
+        MiniError.NoKey { msg } => msg,
+        MiniError.Cancelled => "cancelled",
+        MiniError.Exit { code } => "exit $code",
+    }
+}
+
+priv fn export_err_text(mut st: SessionState, history: Vec<std.json.Value>, path: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    try {
+        let _ = export_session(mut st, history, path)?
+        ""
+    } catch {
+        MiniError.Message { msg } => msg,
+        MiniError.NoKey { msg } => msg,
+        MiniError.Cancelled => "cancelled",
+        MiniError.Exit { code } => "exit $code",
+    }
+}
+
+priv fn copy_err_text(text: str) -> str needs { std.sys.Stdio } {
+    try {
+        session_copy(text)?
+        ""
+    } catch {
+        MiniError.Message { msg } => msg,
+        MiniError.NoKey { msg } => msg,
+        MiniError.Cancelled => "cancelled",
+        MiniError.Exit { code } => "exit $code",
+    }
+}
+
+priv fn write_legacy_file(path: str, history: Vec<std.json.Value>, mode: u32) needs { std.sys.Fs, std.sys.Random } {
+    let _ = make_dir_all_mode(path_dir(path), 0o755)
+    let _ = write_atomic_text_mode(path, history_json(history), mode)
+}
+
+priv fn is_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_lower_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+}
+
+priv fn valid_session_id(id: str) -> bool {
+    if id.len() != 20 {
+        return false
+    }
+    for i in 0..8 {
+        if !is_digit_byte(id.byte(i)) {
+            return false
+        }
+    }
+    if id.byte(8) != '-' {
+        return false
+    }
+    for i in 9..15 {
+        if !is_digit_byte(id.byte(i)) {
+            return false
+        }
+    }
+    if id.byte(15) != '-' {
+        return false
+    }
+    for i in 16..20 {
+        if !is_lower_hex_byte(id.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn read_text_or_empty(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) ?? ""
+}
+
+priv fn file_perm(path: str) -> u64 needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) ?? return 0
+    st.mode.to_u64() & 0o777
+}
+
+priv fn time_field_ns(v: std.json.Value, key: str) -> i64 {
+    let text = j_get_str(v, key)
+    if text.is_empty() {
+        return 0
+    }
+    try {
+        std.time.parse_rfc3339(text)?.ns
+    } catch {
+        std.Malformed { .. } => 0,
+    }
+}
+
+// ============================================================================
+// Session persistence and listing tests
+// ============================================================================
+
+test "session save and load" {
+    provide { std.sys.Host } {
+        let home_td = std.r#test.TempDir.with_prefix("mini-sess")?
+        defer home_td.close_quiet()
+        let home = home_td.path()
+        let patch = std.sys.EnvPatch.new().set("HOME", home)?
+        provide { std.sys.Env.Overlay(patch) } {
+            let st = SessionState {}
+            let cwd = session_cwd()
+            let history: Vec<std.json.Value> = [
+                st_user("hello"),
+                st_tool_call("", "c1", "bash", "{\"command\":\"ls\"}"),
+                st_tool("c1", "file.txt"),
+            ]
+            st.model = "test-model"
+            st.provider = "test-provider"
+            st.usage = Usage { input: 10, output: 20, cached: 30, last_input: 40 }
+            save_session(mut st, history)
+            let id = session_current_id(mut st)
+            assert !id.is_empty()
+            assert valid_session_id(id)
+            let entries = std.sys.Fs.list(session_dir())?
+            assert entries.len() == 1
+            assert entries[0].name == "$id.json"
+            assert !std.sys.Fs.exists(session_legacy_path())?
+            let raw = read_text_or_empty(session_path_in(session_dir(), id))
+            let file = j_parse(raw)?
+            assert j_get_str(file, "id") == id
+            assert j_get_str(file, "name") == ""
+            assert j_get_str(file, "cwd") == cwd
+            assert j_get_str(file, "model") == "test-model"
+            assert j_get_str(file, "provider") == "test-provider"
+            if file.get_view("usage") is .Some(usage_v) {
+                assert j_get_i64(usage_v, "input") == 10
+                assert j_get_i64(usage_v, "output") == 20
+                assert j_get_i64(usage_v, "cached") == 30
+                assert j_get_i64(usage_v, "last_input") == 40
+            }
+            // created/updated are RFC3339 strings in Go-compatible files.
+            assert !j_get_str(file, "created").is_empty()
+            assert !j_get_str(file, "updated").is_empty()
+            let stored_messages = file.get("messages") ?? j_null()
+            assert j_encode(stored_messages) == history_json(history)
+            session_new(mut st)
+            let got = load_latest_session(mut st)
+            assert history_json(got) == history_json(history)
+            assert session_current_id(mut st) == id
+            assert st.model == "test-model"
+            assert st.provider == "test-provider"
+            assert st.usage.input == 10
+            assert st.usage.output == 20
+            assert st.usage.cached == 30
+            assert st.usage.last_input == 40
+        }
+    }
+}
+
+test "session list order and fields" {
+    provide { std.sys.Host } {
+        let home_td = std.r#test.TempDir.with_prefix("mini-sess")?
+        defer home_td.close_quiet()
+        let patch = std.sys.EnvPatch.new().set("HOME", home_td.path())?
+        provide { std.sys.Env.Overlay(patch) } {
+            let st = SessionState {}
+            let h1: Vec<std.json.Value> = [
+                st_user("first line\nsecond line"),
+                st_assistant("ok"),
+            ]
+            save_session(mut st, h1)
+            let id1 = session_current_id(mut st)
+            set_session_name(mut st, "alpha", h1)
+            session_new(mut st)
+            let h2: Vec<std.json.Value> = [st_user("second prompt")]
+            save_session(mut st, h2)
+            let id2 = session_current_id(mut st)
+            assert id1 != id2
+            let infos = list_sessions()
+            assert infos.len() == 2
+            assert infos[0].id == id2
+            assert infos[0].name == ""
+            assert infos[0].messages == 1
+            assert infos[0].preview == "second prompt"
+            assert infos[1].id == id1
+            assert infos[1].name == "alpha"
+            assert infos[1].messages == 2
+            assert infos[1].preview == "first line second line"
+            assert infos[0].updated != 0
+            assert infos[1].updated != 0
+            assert infos[0].updated > infos[1].updated
+        }
+    }
+}
+
+test "session new starts second session" {
+    provide { std.sys.Host } {
+        let home_td = std.r#test.TempDir.with_prefix("mini-sess")?
+        defer home_td.close_quiet()
+        let patch = std.sys.EnvPatch.new().set("HOME", home_td.path())?
+        provide { std.sys.Env.Overlay(patch) } {
+            let st = SessionState {}
+            let h1: Vec<std.json.Value> = [st_user("one")]
+            save_session(mut st, h1)
+            let id1 = session_current_id(mut st)
+            let first_path = session_path_in(session_dir(), id1)
+            let first_bytes = read_text_or_empty(first_path)
+            assert !first_bytes.is_empty()
+            session_new(mut st)
+            assert session_current_id(mut st) == ""
+            let h2: Vec<std.json.Value> = [st_user("two")]
+            save_session(mut st, h2)
+            let id2 = session_current_id(mut st)
+            assert !id2.is_empty()
+            assert id2 != id1
+            let entries = std.sys.Fs.list(session_dir())?
+            assert entries.len() == 2
+            assert read_text_or_empty(first_path) == first_bytes
+        }
+    }
+}
+
+test "session load" {
+    provide { std.sys.Host } {
+        let home_td = std.r#test.TempDir.with_prefix("mini-sess")?
+        defer home_td.close_quiet()
+        let patch = std.sys.EnvPatch.new().set("HOME", home_td.path())?
+        provide { std.sys.Env.Overlay(patch) } {
+            let st = SessionState {}
+            let h1: Vec<std.json.Value> = [st_user("first")]
+            save_session(mut st, h1)
+            let id1 = session_current_id(mut st)
+            set_session_name(mut st, "one", h1)
+            session_new(mut st)
+            let h2: Vec<std.json.Value> = [st_user("second")]
+            save_session(mut st, h2)
+            let id2 = session_current_id(mut st)
+            assert id1 != id2
+            let got = load_session_file(mut st, id1)?
+            assert history_json(got) == history_json(h1)
+            assert session_current_id(mut st) == id1
+            assert session_current_name(mut st) == "one"
+            let err = load_err_text(mut st, "no-such-session")
+            assert !err.is_empty()
+            assert err.contains("no-such-session")
+            assert session_current_id(mut st) == id1
+        }
+    }
+}
+
+test "session legacy" {
+    provide { std.sys.Host } {
+        let home_td = std.r#test.TempDir.with_prefix("mini-sess")?
+        defer home_td.close_quiet()
+        let patch = std.sys.EnvPatch.new().set("HOME", home_td.path())?
+        provide { std.sys.Env.Overlay(patch) } {
+            let st = SessionState {}
+            let legacy = session_legacy_path()
+            let history: Vec<std.json.Value> = [
+                st_user("old\nsession"),
+                st_assistant("old answer"),
+            ]
+            let raw = history_json(history)
+            write_legacy_file(legacy, history, 0o644)
+            let old_ns = std.time.wall_ns() - 3600000000000i64
+            std.sys.Fs.set_times(legacy, std.sys.FileTime.At { value: std.time.Timestamp { ns: old_ns } }, std.sys.FileTime.At { value: std.time.Timestamp { ns: old_ns } })?
+            let infos = list_sessions()
+            assert infos.len() == 1
+            let info = infos[0]
+            assert info.id == "legacy"
+            assert info.name == ""
+            assert info.messages == 2
+            assert info.preview == "old session"
+            assert info.updated != 0
+            assert info.legacy
+            let got = load_latest_session(mut st)
+            assert history_json(got) == history_json(history)
+            assert session_current_id(mut st) == "legacy"
+            assert read_text_or_empty(legacy) == raw
+            // The legacy entry stays listed and loadable alongside new sessions.
+            session_new(mut st)
+            let new_history: Vec<std.json.Value> = [st_user("new session")]
+            save_session(mut st, new_history)
+            let new_id = session_current_id(mut st)
+            let infos2 = list_sessions()
+            assert infos2.len() == 2
+            assert infos2[0].id == new_id
+            assert infos2[1].id == "legacy"
+            let got2 = load_session_file(mut st, "legacy")?
+            assert history_json(got2) == history_json(history)
+            // Saving the continued legacy session leaves the old file alone.
+            let continued: Vec<std.json.Value> = [
+                st_user("old\nsession"),
+                st_assistant("old answer"),
+                st_user("continued"),
+            ]
+            save_session(mut st, continued)
+            assert read_text_or_empty(legacy) == raw
+            assert std.sys.Fs.exists(session_path_in(session_dir(), "legacy"))?
+            let infos3 = list_sessions()
+            assert infos3.len() == 2
+            assert infos3[0].id == "legacy"
+            assert infos3[0].messages == 3
+        }
+    }
+}
+
+test "session set name" {
+    provide { std.sys.Host } {
+        let home_td = std.r#test.TempDir.with_prefix("mini-sess")?
+        defer home_td.close_quiet()
+        let patch = std.sys.EnvPatch.new().set("HOME", home_td.path())?
+        provide { std.sys.Env.Overlay(patch) } {
+            let st = SessionState {}
+            let history: Vec<std.json.Value> = [st_user("name me")]
+            let empty: Vec<std.json.Value> = []
+            set_session_name(mut st, "fresh", empty)
+            assert !session_current_id(mut st).is_empty()
+            assert list_sessions().len() == 0
+            save_session(mut st, history)
+            let id = session_current_id(mut st)
+            let file_path = session_path_in(session_dir(), id)
+            let before = j_parse(read_text_or_empty(file_path))?
+            let infos = list_sessions()
+            assert infos.len() == 1
+            assert infos[0].name == "fresh"
+            set_session_name(mut st, "my session", history)
+            assert session_current_name(mut st) == "my session"
+            assert session_current_id(mut st) == id
+            let after = j_parse(read_text_or_empty(file_path))?
+            assert j_get_str(after, "name") == "my session"
+            assert time_field_ns(after, "created") == time_field_ns(before, "created")
+            assert time_field_ns(after, "updated") > time_field_ns(before, "updated")
+            let infos2 = list_sessions()
+            assert infos2.len() == 1
+            assert infos2[0].name == "my session"
+            session_new(mut st)
+            let _ = load_latest_session(mut st)
+            assert session_current_name(mut st) == "my session"
+        }
+    }
+}
+
+test "session permissions" {
+    provide { std.sys.Host } {
+        let home_td = std.r#test.TempDir.with_prefix("mini-sess")?
+        defer home_td.close_quiet()
+        let home = home_td.path()
+        let patch = std.sys.EnvPatch.new().set("HOME", home)?
+        provide { std.sys.Env.Overlay(patch) } {
+            let st = SessionState {}
+            let history: Vec<std.json.Value> = [st_user("secret")]
+            save_session(mut st, history)
+            let export_path = path_join(home, "export.md")
+            let written = export_session(mut st, history, export_path)?
+            assert written == export_path
+            assert file_perm(path_dir(session_dir())) == 0o700
+            assert file_perm(session_dir()) == 0o700
+            assert file_perm(session_path_in(session_dir(), session_current_id(mut st))) == 0o600
+            assert file_perm(export_path) == 0o600
+        }
+    }
+}
+
+test "session clone" {
+    provide { std.sys.Host } {
+        let home_td = std.r#test.TempDir.with_prefix("mini-sess")?
+        defer home_td.close_quiet()
+        let patch = std.sys.EnvPatch.new().set("HOME", home_td.path())?
+        provide { std.sys.Env.Overlay(patch) } {
+            let st = SessionState {}
+            let history: Vec<std.json.Value> = [
+                st_user("clone me"),
+                st_assistant("copy"),
+            ]
+            save_session(mut st, history)
+            let id1 = session_current_id(mut st)
+            set_session_name(mut st, "work", history)
+            let old_path = session_path_in(session_dir(), id1)
+            let old_bytes = read_text_or_empty(old_path)
+            clone_session(mut st, history)
+            let id2 = session_current_id(mut st)
+            assert !id2.is_empty()
+            assert id2 != id1
+            assert session_current_name(mut st) == "work (copy)"
+            assert read_text_or_empty(old_path) == old_bytes
+            let clone_path = session_path_in(session_dir(), id2)
+            assert std.sys.Fs.exists(clone_path)?
+            let infos = list_sessions()
+            assert infos.len() == 2
+            assert infos[0].id == id2
+            assert infos[0].name == "work (copy)"
+            assert infos[0].messages == 2
+            assert infos[0].preview == "clone me"
+            assert infos[1].id == id1
+            assert infos[1].name == "work"
+            let got = load_latest_session(mut st)
+            assert history_json(got) == history_json(history)
+            // Cloning an unnamed session leaves the copy unnamed too.
+            session_new(mut st)
+            let plain: Vec<std.json.Value> = [st_user("plain")]
+            save_session(mut st, plain)
+            let id3 = session_current_id(mut st)
+            clone_session(mut st, plain)
+            let id4 = session_current_id(mut st)
+            assert !id4.is_empty()
+            assert id4 != id3
+            assert session_current_name(mut st) == ""
+        }
+    }
+}
+
+test "session user turns and fork" {
+    provide { std.sys.Host } {
+        let home_td = std.r#test.TempDir.with_prefix("mini-sess")?
+        defer home_td.close_quiet()
+        let patch = std.sys.EnvPatch.new().set("HOME", home_td.path())?
+        provide { std.sys.Env.Overlay(patch) } {
+            let st = SessionState {}
+            let history: Vec<std.json.Value> = [
+                st_user("${SESSION_SUMMARY_PREFIX}\nsummary of earlier work"),
+                st_tool_call("", "c1", "bash", "{\"command\":\"ls\"}"),
+                st_tool("c1", "file1\nfile2"),
+                st_user("first\nquestion"),
+                st_user("I ran `ls`:\nfile1\nfile2\n"),
+                st_assistant("the answer"),
+                st_user("second"),
+                st_assistant(""),
+                st_user("I ran away"),
+            ]
+            let turns = session_user_turns(history)
+            let want: Vec<SessionTurn> = [
+                SessionTurn { index: 3, text: "first question" },
+                SessionTurn { index: 6, text: "second" },
+                SessionTurn { index: 8, text: "I ran away" },
+            ]
+            assert turns == want
+            save_session(mut st, history)
+            let old_id = session_current_id(mut st)
+            let old_path = session_path_in(session_dir(), old_id)
+            let old_bytes = read_text_or_empty(old_path)
+            for ti in 0..2 {
+                let turn = turns[ti]
+                let sub = fork_session(mut st, history, turn.index)
+                assert sub.len() == turn.index
+                let got_id = session_current_id(mut st)
+                assert !got_id.is_empty()
+                assert got_id != old_id
+                if turn.index >= 3 {
+                    assert sub.len() >= 3
+                    assert session_role(sub[1]) == "assistant"
+                    assert session_role(sub[2]) == "tool"
+                }
+            }
+            let old_list = list_sessions()
+            assert old_list.len() == 3
+            assert read_text_or_empty(old_path) == old_bytes
+            // A cut in the middle of a tool result batch moves before the assistant call.
+            let short = fork_session(mut st, history, 2)
+            assert short.len() == 1
+            assert session_role(short[0]) == "user"
+        }
+    }
+}
+
+test "session export" {
+    provide { std.sys.Host } {
+        let home_td = std.r#test.TempDir.with_prefix("mini-sess")?
+        defer home_td.close_quiet()
+        let home = home_td.path()
+        let patch = std.sys.EnvPatch.new().set("HOME", home)?
+        provide { std.sys.Env.Overlay(patch) } {
+            let st = SessionState {}
+            let cwd = session_cwd()
+            let long_result = std.text.repeat("x", 3000)
+            let history: Vec<std.json.Value> = [
+                st_system("SECRET SYSTEM PROMPT"),
+                st_user("please list"),
+                st_tool_call("", "call-1", "bash", "{\"command\":\"ls\"}"),
+                st_tool("call-1", long_result),
+                st_assistant("all done"),
+            ]
+            save_session(mut st, history)
+            set_session_name(mut st, "Demo Session", history)
+            let id = session_current_id(mut st)
+            let md_path = path_join(home, "export.md")
+            let md_ret = export_session(mut st, history, md_path)?
+            assert md_ret == md_path
+            let md = read_text_or_empty(md_path)
+            let wants: Vec<str> = [
+                "# Demo Session",
+                "- Working directory: $cwd",
+                "- Created: 20",
+                "- Updated: 20",
+                "## User",
+                "please list",
+                "## Assistant",
+                "Tool call: bash",
+                "{\"command\":\"ls\"}",
+                "## Tool: bash",
+                "```text",
+                "all done",
+                "1000 characters cut",
+                std.text.repeat("x", 2000),
+            ]
+            for want in wants {
+                assert md.contains(want)
+            }
+            assert !md.contains("SECRET SYSTEM PROMPT")
+            assert !md.contains(std.text.repeat("x", 2001))
+            let jsonl_path = path_join(home, "export.jsonl")
+            let jsonl_ret = export_session(mut st, history, jsonl_path)?
+            assert jsonl_ret == jsonl_path
+            let jsonl = read_text_or_empty(jsonl_path)
+            let trimmed = trim_trailing_newline(jsonl)
+            let lines = trimmed.split("\n")
+            assert lines.len() == history.len() + 1
+            let header = j_parse(lines[0])?
+            assert j_get_str(header, "id") == id
+            assert j_get_str(header, "name") == "Demo Session"
+            assert j_get_str(header, "cwd") == cwd
+            let created_ok = try {
+                let _ = std.time.parse_rfc3339(j_get_str(header, "created"))?
+                true
+            } catch {
+                std.Malformed { .. } => false,
+            }
+            assert created_ok
+            let updated_ok = try {
+                let _ = std.time.parse_rfc3339(j_get_str(header, "updated"))?
+                true
+            } catch {
+                std.Malformed { .. } => false,
+            }
+            assert updated_ok
+            for i in 0..history.len() {
+                assert lines[i + 1] == j_encode(history[i])
+            }
+            // An empty path uses the session id.
+            let default_path = export_session(mut st, history, "")?
+            let want_default = "mini-session-$id.md"
+            assert default_path == want_default
+            assert std.sys.Fs.exists(want_default)?
+            // Existing files must not be overwritten.
+            let before = read_text_or_empty(md_path)
+            let overwrite_err = export_err_text(mut st, history, md_path)
+            assert !overwrite_err.is_empty()
+            assert overwrite_err.contains(md_path)
+            assert read_text_or_empty(md_path) == before
+            let keep_path = path_join(home, "keep.md")
+            assert write_atomic_text_mode(keep_path, "keep", 0o644)
+            let keep_err = export_err_text(mut st, history, keep_path)
+            assert !keep_err.is_empty()
+            assert keep_err.contains("keep.md")
+            let default_err = export_err_text(mut st, history, "")
+            assert !default_err.is_empty()
+            assert default_err.contains(want_default)
+            let _ = try { std.sys.Fs.remove(want_default)? } catch { std.sys.IoError { .. } => () }
+        }
+    }
+}
+
+priv fn trim_trailing_newline(s: str) -> str {
+    let out = s.clone()
+    while out.ends_with("\n") {
+        let n = out.len() - 1
+        let v: view str = out[0..n]
+        out = v.to_owned()
+    }
+    out
+}
+
+test "session last answer" {
+    let history: Vec<std.json.Value> = [
+        st_user("question"),
+        st_assistant("first answer"),
+        st_tool_call("", "c1", "bash", "{}"),
+        st_tool("c1", "result"),
+        st_assistant("second\nanswer"),
+        st_assistant(""),
+        st_assistant("   "),
+    ]
+    assert session_last_answer(history) == "second\nanswer"
+    let first_part = history.slice(0, 4)
+    assert session_last_answer(first_part) == "first answer"
+    let only_user: Vec<std.json.Value> = [st_user("hi")]
+    assert session_last_answer(only_user) == ""
+}
+
+test "session copy commands" {
+    let want_darwin: Vec<Vec<str>> = [["pbcopy"]]
+    let got_darwin = session_clip_commands("darwin")
+    assert got_darwin == want_darwin
+    let want_windows: Vec<Vec<str>> = [["clip.exe"]]
+    assert session_clip_commands("windows") == want_windows
+    let want_linux: Vec<Vec<str>> = [
+        ["wl-copy"],
+        ["xclip", "-selection", "clipboard"],
+        ["xsel", "--clipboard", "--input"],
+    ]
+    assert session_clip_commands("linux") == want_linux
+    provide { std.sys.Host } {
+        let err = copy_err_text("")
+        assert !err.is_empty()
+    }
+}
+
+test "session empty history" {
+    provide { std.sys.Host } {
+        let home_td = std.r#test.TempDir.with_prefix("mini-sess")?
+        defer home_td.close_quiet()
+        let patch = std.sys.EnvPatch.new().set("HOME", home_td.path())?
+        provide { std.sys.Env.Overlay(patch) } {
+            let st = SessionState {}
+            let empty: Vec<std.json.Value> = []
+            save_session(mut st, empty)
+            save_session(mut st, empty)
+            assert session_current_id(mut st) == ""
+            assert list_sessions().len() == 0
+            assert load_latest_session(mut st).len() == 0
+            assert !std.sys.Fs.exists(session_dir())?
+            let history: Vec<std.json.Value> = [st_user("keep me")]
+            save_session(mut st, history)
+            let id = session_current_id(mut st)
+            let path = session_path_in(session_dir(), id)
+            let before = read_text_or_empty(path)
+            save_session(mut st, empty)
+            assert read_text_or_empty(path) == before
+            assert session_current_id(mut st) == id
+            assert list_sessions().len() == 1
+        }
+    }
+}
+
+test "session directories isolated" {
+    provide { std.sys.Host } {
+        let home_td = std.r#test.TempDir.with_prefix("mini-sess")?
+        defer home_td.close_quiet()
+        let home = home_td.path()
+        let dir_a = path_join(home, "dirA")
+        let dir_b = path_join(home, "dirB")
+        std.sys.Fs.create_dir_mode(dir_a, 0o700)?
+        std.sys.Fs.create_dir_mode(dir_b, 0o700)?
+        let st = SessionState {}
+        let history_a: Vec<std.json.Value> = [st_user("from A")]
+        save_session_in(mut st, home, dir_a, history_a)
+        let id_a = st.id.clone()
+        assert !id_a.is_empty()
+        assert session_current_id_in(mut st, home, dir_b) == ""
+        assert list_sessions_in(home, dir_b).len() == 0
+        assert load_latest_session_in(mut st, home, dir_b).len() == 0
+        let history_b: Vec<std.json.Value> = [st_user("from B")]
+        save_session_in(mut st, home, dir_b, history_b)
+        let id_b = st.id.clone()
+        assert !id_b.is_empty()
+        assert id_b != id_a
+        let infos_b = list_sessions_in(home, dir_b)
+        assert infos_b.len() == 1
+        assert infos_b[0].preview == "from B"
+        assert history_json(load_latest_session_in(mut st, home, dir_b)) == history_json(history_b)
+        let infos_a = list_sessions_in(home, dir_a)
+        assert infos_a.len() == 1
+        assert infos_a[0].id == id_a
+        assert infos_a[0].preview == "from A"
+        assert history_json(load_latest_session_in(mut st, home, dir_a)) == history_json(history_a)
+    }
+}
+
+// ============================================================================
+// Extra session tests (session_extra_test.go)
+// ============================================================================
+
+test "session load rejects bad ids" {
+    provide { std.sys.Host } {
+        let home_td = std.r#test.TempDir.with_prefix("mini-sess")?
+        defer home_td.close_quiet()
+        let patch = std.sys.EnvPatch.new().set("HOME", home_td.path())?
+        provide { std.sys.Env.Overlay(patch) } {
+            let st = SessionState {}
+            let history: Vec<std.json.Value> = [st_user("keep")]
+            save_session(mut st, history)
+            let id = session_current_id(mut st)
+            let bads: Vec<str> = ["../escape", "a/b", "a\\b", ".", "..", ""]
+            for bad in bads {
+                let err = load_err_text(mut st, bad)
+                assert !err.is_empty()
+            }
+            assert session_current_id(mut st) == id
+        }
+    }
+}
+
+test "session export defaults to markdown" {
+    provide { std.sys.Host } {
+        let home_td = std.r#test.TempDir.with_prefix("mini-sess")?
+        defer home_td.close_quiet()
+        let home = home_td.path()
+        let patch = std.sys.EnvPatch.new().set("HOME", home)?
+        provide { std.sys.Env.Overlay(patch) } {
+            let st = SessionState {}
+            let history: Vec<std.json.Value> = [
+                st_user("please list"),
+                st_assistant("done"),
+            ]
+            save_session(mut st, history)
+            set_session_name(mut st, "Demo Session", history)
+            let path = path_join(home, "export.txt")
+            let got_path = export_session(mut st, history, path)?
+            assert got_path == path
+            let got = read_text_or_empty(got_path)
+            assert got.contains("## User")
+            assert got.contains("## Assistant")
+            assert got.contains("# Demo Session")
+        }
+    }
+}
+
+test "session copy helpers" {
+    let want_utf16: Vec<u8> = [0xFF, 0xFE, 104, 0, 105, 0]
+    assert session_utf16_le("hi") == want_utf16
+    let b64 = std.enc.base64_str(std.bytes.of_str("hi"), std.enc.Base64.Standard)
+    let want_osc = "\x1b]52;c;${b64}\x07"
+    assert session_osc52("hi") == want_osc
+}
+
+test "session list after new session" {
+    provide { std.sys.Host } {
+        let home_td = std.r#test.TempDir.with_prefix("mini-sess")?
+        defer home_td.close_quiet()
+        let patch = std.sys.EnvPatch.new().set("HOME", home_td.path())?
+        provide { std.sys.Env.Overlay(patch) } {
+            let st = SessionState {}
+            let h1: Vec<std.json.Value> = [st_user("one")]
+            save_session(mut st, h1)
+            let id1 = session_current_id(mut st)
+            session_new(mut st)
+            let h2: Vec<std.json.Value> = [st_user("two")]
+            save_session(mut st, h2)
+            let id2 = session_current_id(mut st)
+            assert id1 != id2
+            assert list_sessions().len() == 2
+        }
+    }
+}
+
+test "session load newest" {
+    provide { std.sys.Host } {
+        let home_td = std.r#test.TempDir.with_prefix("mini-sess")?
+        defer home_td.close_quiet()
+        let patch = std.sys.EnvPatch.new().set("HOME", home_td.path())?
+        provide { std.sys.Env.Overlay(patch) } {
+            let st = SessionState {}
+            let h1: Vec<std.json.Value> = [
+                st_user("first line\nsecond line"),
+                st_assistant("ok"),
+            ]
+            save_session(mut st, h1)
+            set_session_name(mut st, "alpha", h1)
+            session_new(mut st)
+            let h2: Vec<std.json.Value> = [st_user("second prompt")]
+            save_session(mut st, h2)
+            let id2 = session_current_id(mut st)
+            session_new(mut st)
+            let got = load_latest_session(mut st)
+            assert got.len() == 1
+            assert session_content(got[0]) == "second prompt"
+            assert session_current_id(mut st) == id2
+            assert session_current_name(mut st) == ""
+        }
+    }
+}
+
+test "session empty history writes nothing" {
+    provide { std.sys.Host } {
+        let home_td = std.r#test.TempDir.with_prefix("mini-sess")?
+        defer home_td.close_quiet()
+        let home = home_td.path()
+        let patch = std.sys.EnvPatch.new().set("HOME", home)?
+        provide { std.sys.Env.Overlay(patch) } {
+            let st = SessionState {}
+            let empty: Vec<std.json.Value> = []
+            save_session(mut st, empty)
+            save_session(mut st, empty)
+            assert !std.sys.Fs.exists(session_dir())?
+            let entries = std.sys.Fs.list(home)?
+            assert entries.len() == 0
+        }
+    }
+}
+
+test "session json is Go compatible" {
+    provide { std.sys.Host } {
+        let home_td = std.r#test.TempDir.with_prefix("mini-sess")?
+        defer home_td.close_quiet()
+        let home = home_td.path()
+        let cwd = path_join(home, "project")
+        std.sys.Fs.create_dir_mode(cwd, 0o700)?
+        let st = SessionState {}
+        let dir = session_dir_for(home, cwd)
+        let id = "20250102-030405-abcd"
+        let path = session_path_in(dir, id)
+        let raw = "{\"id\":\"$id\",\"name\":\"go\",\"cwd\":\"$cwd\",\"created\":\"2025-01-02T03:04:05Z\",\"updated\":\"2025-01-02T03:04:06Z\",\"messages\":[{\"role\":\"user\",\"content\":\"hello from go\"}]}"
+        assert write_atomic_text_mode(path, raw, 0o600)
+        let infos = list_sessions_in(home, cwd)
+        assert infos.len() == 1
+        assert infos[0].id == id
+        assert infos[0].name == "go"
+        assert infos[0].preview == "hello from go"
+        assert infos[0].messages == 1
+        let got = load_session_file_in(mut st, home, cwd, id)?
+        assert got.len() == 1
+        assert session_content(got[0]) == "hello from go"
+        assert st.name == "go"
+        assert st.created > 0
+        assert st.updated > st.created
+        assert st.usage.input == 0
+    }
+}
+
+// ============================================================================
+// Prompt history tests (editor_test.go hist cases)
+// ============================================================================
+
+test "history append and load" {
+    provide { std.sys.Host } {
+        let home_td = std.r#test.TempDir.with_prefix("mini-sess")?
+        defer home_td.close_quiet()
+        let patch = std.sys.EnvPatch.new().set("HOME", home_td.path())?
+        provide { std.sys.Env.Overlay(patch) } {
+            assert hist_load().len() == 0
+            hist_append("one")
+            hist_append("two\nlines\\here")
+            hist_append("two\nlines\\here")
+            hist_append("three")
+            let want: Vec<str> = ["one", "two\nlines\\here", "three"]
+            assert hist_load() == want
+            let data = read_text_or_empty(hist_path())
+            assert data.split("\n").len() == 4
+            assert data.contains("two\\nlines\\\\here")
+        }
+    }
+}
+
+test "history append keeps last" {
+    provide { std.sys.Host } {
+        let home_td = std.r#test.TempDir.with_prefix("mini-sess")?
+        defer home_td.close_quiet()
+        let patch = std.sys.EnvPatch.new().set("HOME", home_td.path())?
+        provide { std.sys.Env.Overlay(patch) } {
+            let path = hist_path()
+            let _ = make_dir_all_mode(path_dir(path), 0o755)
+            let b = ""
+            for i in 0..HIST_MAX {
+                b.push("entry")
+                b.push_u64(i % 10)
+                b.push("\n")
+            }
+            assert write_atomic_text_mode(path, b, 0o644)
+            hist_append("newest")
+            let got = hist_load()
+            assert got.len() == HIST_MAX
+            assert got[got.len() - 1] == "newest"
+            assert got[0] == "entry1"
+        }
+    }
+}

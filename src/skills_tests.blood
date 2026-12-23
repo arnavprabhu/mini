@@ -1,0 +1,309 @@
+namespace mini
+
+priv fn write_test_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = path_dir(path)
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.Fs.write(path, std.bytes.of_str(content))?
+}
+
+test "parse skill frontmatter" {
+    let raw = "---\nname: \"review-pr\"\ndescription: 'Check code for bugs'\n---\n\n# Review\nCheck all diffs carefully.\n"
+    let (name, desc, body) = parse_skill_frontmatter(raw)
+    assert name == "review-pr"
+    assert desc == "Check code for bugs"
+    assert body.starts_with("# Review")
+
+    let plain = parse_skill_frontmatter("# Title\n\nFirst body line here.\nMore.\n")
+    assert plain.0 == ""
+    assert plain.1 == "First body line here."
+    assert plain.2.contains("More.")
+
+    // CRLF normalization and frontmatter keys are case-insensitive.
+    let crlf = parse_skill_frontmatter("---\r\nName: crlf-skill\r\nDescription: \"Windows line endings\"\r\n---\r\n\r\nBody\r\n")
+    assert crlf.0 == "crlf-skill"
+    assert crlf.1 == "Windows line endings"
+    assert crlf.2.contains("Body")
+
+    // Long fallback descriptions are cut to 80 runes with an ellipsis.
+    let long_line = std.text.repeat("a", 100)
+    let long_doc = parse_skill_frontmatter("# T\n\n$long_line\n")
+    assert std.text.char_count(long_doc.1) == 80
+    assert long_doc.1.ends_with("…")
+}
+
+test "discover skills precedence and trust" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Random.Live } {
+        let root: std.r#test.TempDir = std.r#test.TempDir.with_prefix("mini-skills-discovery")?
+        defer { std.r#test.TempDir.close_quiet(move root) }
+        let base = std.r#test.TempDir.path(root)
+        let home = std.path.join(base, "home")
+        let proj = std.path.join(base, "proj")
+        let sub = std.path.join(proj, "sub")
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(sub)?
+        std.sys.Fs.make_dir_all(std.path.join(proj, ".git"))?
+
+        // Global skills (~/.agents and ~/.mini).
+        write_test_file(std.path.join(home, ".agents/skills/shared/SKILL.md"), "---\nname: shared\ndescription: global agents\n---\nglobal body\n")?
+        write_test_file(std.path.join(home, ".mini/skills/global-only.md"), "---\ndescription: global mini\n---\nbody\n")?
+
+        // Project skills (.agents and .mini).
+        write_test_file(std.path.join(proj, ".agents/skills/shared/SKILL.md"), "---\nname: shared\ndescription: project agents\n---\nproj agents\n")?
+        write_test_file(std.path.join(proj, ".mini/skills/shared/SKILL.md"), "---\nname: shared\ndescription: project mini\n---\nproj mini\n")?
+        write_test_file(std.path.join(sub, ".agents/skills/sub-skill/SKILL.md"), "---\ndescription: nested skill\n---\nnested\n")?
+
+        // Untrusted: only global skills are returned.
+        let untrusted = discover_skills(sub, false)
+        assert untrusted.len() == 2
+        assert untrusted[0].name == "global-only"
+        assert untrusted[0].source == "~/.mini"
+        assert untrusted[0].desc == "global mini"
+        assert untrusted[1].name == "shared"
+        assert untrusted[1].desc == "global agents"
+        assert untrusted[1].source == "~/.agents"
+
+        // Trusted: project skills included; .mini overrides .agents and global.
+        let trusted = discover_skills(sub, true)
+        assert trusted.len() == 3
+        let by_name: Map<str, Skill> = Map.new()
+        for sk in move trusted {
+            by_name.insert(sk.name.clone(), sk)
+        }
+        let shared = by_name.get("shared")?
+        assert shared.desc == "project mini"
+        assert shared.source == ".mini"
+        let nested = by_name.get("sub-skill")?
+        assert nested.desc == "nested skill"
+        assert nested.source == ".agents"
+
+        // Trust persistence and ancestor matching via git root.
+        assert !is_dir_trusted(sub)
+        trust_project(sub)?
+        let st = std.sys.Fs.stat(trusted_dirs_path())?
+        assert (st.mode & 511u16) == 384u16
+        assert is_dir_trusted(sub)
+        assert is_dir_trusted(proj)
+        assert is_project_trusted(sub)
+        assert !is_dir_trusted(home)
+
+        // MINI_TRUST=1 forces trust without the store.
+        std.sys.Env.Test.set("MINI_TRUST", "1")
+        assert is_dir_trusted(home)
+        std.sys.Env.Test.unset("MINI_TRUST")
+        assert !is_dir_trusted(home)
+
+        // Session override wins over the store.
+        assert !is_project_trusted_session(home, true, false)
+        assert is_project_trusted_session(home, true, true)
+        assert is_project_trusted_session(sub, false, false)
+    }
+}
+
+test "trust store save load untrust and invalid json" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Random.Live } {
+        let root: std.r#test.TempDir = std.r#test.TempDir.with_prefix("mini-trust-store")?
+        defer { std.r#test.TempDir.close_quiet(move root) }
+        let base = std.r#test.TempDir.path(root)
+        let home = std.path.join(base, "home")
+        let p1 = std.path.join(base, "project-one")
+        let p2 = std.path.join(base, "project-two")
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(p1)?
+        std.sys.Fs.make_dir_all(p2)?
+
+        // save sorts entries, writes a trailing newline, and uses mode 0600.
+        save_trusted_dirs(["z-dir", "a-dir"])?
+        let loaded = load_trusted_dirs()
+        assert loaded.len() == 2
+        assert loaded[0] == "a-dir"
+        assert loaded[1] == "z-dir"
+        let raw = std.sys.Fs.read_text(trusted_dirs_path())?
+        assert raw.ends_with("\n")
+        let st = std.sys.Fs.stat(trusted_dirs_path())?
+        assert (st.mode & 511u16) == 384u16
+
+        // Invalid JSON reads as an empty list.
+        write_test_file(trusted_dirs_path(), "{not json")?
+        assert load_trusted_dirs().is_empty()
+
+        // trust_project is idempotent and untrust_project removes the root.
+        save_trusted_dirs([])?
+        trust_project(p1)?
+        trust_project(p1)?
+        assert load_trusted_dirs().len() == 1
+        trust_project(p2)?
+        assert is_dir_trusted(p1)
+        assert is_dir_trusted(p2)
+        untrust_project(p1)?
+        assert !is_dir_trusted(p1)
+        assert is_dir_trusted(p2)
+        assert load_trusted_dirs().len() == 1
+        untrust_project(p2)?
+        assert !is_dir_trusted(p2)
+        assert load_trusted_dirs().is_empty()
+        // Untrusting an absent directory is a no-op.
+        untrust_project(p1)?
+        assert load_trusted_dirs().is_empty()
+    }
+}
+
+test "interactive trust prompt accept loads project skills" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Random.Live } {
+        let root: std.r#test.TempDir = std.r#test.TempDir.with_prefix("mini-trust-accept")?
+        defer { std.r#test.TempDir.close_quiet(move root) }
+        let base = std.r#test.TempDir.path(root)
+        let home = std.path.join(base, "home")
+        let cwd = std.path.join(base, "workspace")
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(cwd)?
+        std.sys.Fs.make_dir_all(std.path.join(cwd, ".git"))?
+        write_test_file(std.path.join(cwd, ".mini/skills/deploy/SKILL.md"), "---\nname: deploy\ndescription: Ship release\n---\nRun deploy steps.\n")?
+        write_test_file(std.path.join(cwd, ".agents/skills/audit/SKILL.md"), "---\nname: audit\ndescription: Security audit\n---\nCheck every input.\n")?
+
+        // Never-seen folder: no project skills before trust.
+        assert discover_skills(cwd, is_project_trusted(cwd)).is_empty()
+        assert skills_prompt_section(cwd, []).is_empty()
+
+        // Accept trust: project skills appear and are loadable.
+        trust_project(cwd)?
+        assert is_dir_trusted(cwd)
+        let prompt = skills_prompt_section(cwd, [])
+        assert prompt.contains("deploy")
+        assert prompt.contains("Ship release")
+        assert prompt.contains("audit")
+        assert prompt.contains("Security audit")
+        let loaded = find_skill(cwd, "deploy")
+        if loaded is .Some(sk) {
+            let body = load_skill_content(sk.path)
+            if body is .Some(text) {
+                assert text.contains("Run deploy steps.")
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+test "interactive trust prompt decline skips project skills" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Random.Live } {
+        let root: std.r#test.TempDir = std.r#test.TempDir.with_prefix("mini-trust-decline")?
+        defer { std.r#test.TempDir.close_quiet(move root) }
+        let base = std.r#test.TempDir.path(root)
+        let home = std.path.join(base, "home")
+        let cwd = std.path.join(base, "workspace")
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(cwd)?
+        std.sys.Fs.make_dir_all(std.path.join(cwd, ".git"))?
+        write_test_file(std.path.join(cwd, ".agents/skills/secret/SKILL.md"), "---\nname: secret\ndescription: Untrusted skill\n---\nDO_NOT_LOAD\n")?
+
+        assert !is_project_trusted(cwd)
+        assert discover_skills(cwd, is_project_trusted(cwd)).is_empty()
+        let prompt = skills_prompt_section(cwd, [])
+        assert !prompt.contains("secret")
+        assert !prompt.contains("DO_NOT_LOAD")
+
+        // The project-only list still exposes the name (for the trust prompt), but it is not loaded.
+        let proj = project_only_skills(cwd)
+        assert proj.len() == 1
+        assert proj[0].name == "secret"
+        assert find_skill(cwd, "secret").is_none()
+    }
+}
+
+test "interactive trust prompt exit leaves project untrusted" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Random.Live } {
+        let root: std.r#test.TempDir = std.r#test.TempDir.with_prefix("mini-trust-exit")?
+        defer { std.r#test.TempDir.close_quiet(move root) }
+        let base = std.r#test.TempDir.path(root)
+        let home = std.path.join(base, "home")
+        let cwd = std.path.join(base, "workspace")
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(cwd)?
+        std.sys.Fs.make_dir_all(std.path.join(cwd, ".git"))?
+
+        assert !is_dir_trusted(cwd)
+        assert load_trusted_dirs().is_empty()
+        assert !is_project_trusted(cwd)
+        assert discover_skills(cwd, is_project_trusted(cwd)).is_empty()
+    }
+}
+
+test "skills command activation, prompt, off, inline, and clear" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Random.Live } {
+        let root: std.r#test.TempDir = std.r#test.TempDir.with_prefix("mini-skills-command")?
+        defer { std.r#test.TempDir.close_quiet(move root) }
+        let base = std.r#test.TempDir.path(root)
+        let home = std.path.join(base, "home")
+        let cwd = std.path.join(base, "workspace")
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(cwd)?
+        std.sys.Fs.make_dir_all(std.path.join(cwd, ".git"))?
+        write_test_file(std.path.join(cwd, ".agents/skills/audit/SKILL.md"), "---\nname: audit\ndescription: Security audit\n---\nCheck every input for injection.\n")?
+
+        // Picker: untrusted project can show project-only skills, then trust loads it.
+        assert project_only_skills(cwd).len() == 1
+        trust_project(cwd)?
+
+        let sk = match find_skill(cwd, "audit") {
+            .Some(s) => s,
+            .None => {
+                assert false
+                return
+            }
+        }
+        assert sk.desc == "Security audit"
+
+        // Activate: available + active sections appear in the prompt.
+        let active: Vec<str> = []
+        skill_activate(mut active, sk)
+        assert skill_is_active(active, "audit")
+        let prompt = skills_prompt_section(cwd, active)
+        assert prompt.contains("Available skills (read the SKILL.md path when a task matches a skill):")
+        assert prompt.contains("- audit (")
+        assert prompt.contains("Security audit")
+        assert prompt.contains("Active skill audit (from ")
+        assert prompt.contains("Check every input for injection.")
+
+        // Off deactivates it.
+        assert skill_deactivate(mut active, "audit")
+        assert !skill_is_active(active, "audit")
+        assert !skill_deactivate(mut active, "audit")
+
+        // Inline /skills <name> activates and runs with the skill active; clear removes it.
+        skill_activate(mut active, sk)
+        assert active.len() == 1
+        skill_clear_active(mut active)
+        assert active.len() == 0
+
+        // AppState helpers clear the cached system prompt on every mutation.
+        let st = AppState {}
+        st.system_prompt_cache = .Some("cached")
+        skill_activate_state(mut st, sk)
+        assert skill_is_active_state(st, "audit")
+        assert st.system_prompt_cache.is_none()
+        let state_prompt = skills_prompt_section_state(cwd, st)
+        assert state_prompt.contains("Active skill audit (from ")
+        assert state_prompt.contains("Check every input for injection.")
+        assert skill_deactivate_state(mut st, "audit")
+        assert st.system_prompt_cache.is_none()
+        assert !skill_is_active_state(st, "audit")
+        st.system_prompt_cache = .Some("cached")
+        skill_activate_state(mut st, sk)
+        st.system_prompt_cache = .Some("cached")
+        skill_clear_active_state(mut st)
+        assert st.system_prompt_cache.is_none()
+        assert st.active_skills.is_empty()
+
+        // Missing skill content is reported as none.
+        assert load_skill_content(std.path.join(cwd, "missing.md")).is_none()
+        assert find_skill(cwd, "missing").is_none()
+    }
+}

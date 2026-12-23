@@ -1,0 +1,308 @@
+namespace mini
+
+priv struct MdCase {
+    input: str = "",
+    want: str = "",
+}
+
+priv struct MdWrapCase {
+    input: str = "",
+    want: str = "",
+    width: u64 = 0,
+}
+
+priv fn md_rule_line(n: u64) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("\x1b[2m")
+    b.push_str(std.text.repeat("─", n))
+    b.push_str("\x1b[0m\n")
+    b.finish()
+}
+
+priv fn md_fence_x_input(n: u64) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("```\n")
+    b.push_str(std.text.repeat("x", n))
+    b.push_str("\n```\n")
+    b.finish()
+}
+
+priv fn md_fence_x_want(n: u64) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("\x1b[2m```\x1b[0m\n\x1b[36m")
+    b.push_str(std.text.repeat("x", n))
+    b.push_str("\x1b[0m\n\x1b[2m```\x1b[0m\n")
+    b.finish()
+}
+
+priv fn md_cases() -> Vec<MdCase> {
+    let cases: Vec<MdCase> = []
+    cases.push(MdCase { input: "plain text, no markdown\n", want: "plain text, no markdown\n" })
+    cases.push(MdCase { input: "plain text without a newline", want: "plain text without a newline" })
+    cases.push(MdCase { input: "# Title\n", want: "\x1b[1mTitle\x1b[0m\n" })
+    cases.push(MdCase { input: "# a `b` c\n", want: "\x1b[1ma \x1b[36mb\x1b[0m\x1b[1m c\x1b[0m\n" })
+    cases.push(MdCase { input: "###### Six hashes\n", want: "\x1b[1mSix hashes\x1b[0m\n" })
+    cases.push(MdCase { input: "####### Seven is not a heading\n", want: "####### Seven is not a heading\n" })
+    cases.push(MdCase { input: "#no space\n", want: "#no space\n" })
+    cases.push(MdCase { input: "- one\n* two\n  - indented\n", want: "• one\n• two\n  • indented\n" })
+    cases.push(MdCase { input: "a **bold** word\n", want: "a \x1b[1mbold\x1b[0m word\n" })
+    cases.push(MdCase { input: "a `code` word\n", want: "a \x1b[36mcode\x1b[0m word\n" })
+    cases.push(MdCase { input: "`one` and **two**\n", want: "\x1b[36mone\x1b[0m and \x1b[1mtwo\x1b[0m\n" })
+    cases.push(MdCase { input: "a * b\n", want: "a * b\n" })
+    cases.push(MdCase { input: "**unclosed at the end\n", want: "\x1b[1munclosed at the end\x1b[0m\n" })
+    cases.push(MdCase {
+        input: "```\n**not bold**\n# not a heading\n```\n",
+        want: "\x1b[2m```\x1b[0m\n\x1b[36m**not bold**\x1b[0m\n\x1b[36m# not a heading\x1b[0m\n\x1b[2m```\x1b[0m\n",
+    })
+    cases.push(MdCase {
+        input: "```go\nfmt.Println(1)\n```\n",
+        want: "\x1b[2m```go\x1b[0m\n\x1b[36mfmt.Println(1)\x1b[0m\n\x1b[2m```\x1b[0m\n",
+    })
+    cases.push(MdCase { input: "after a fence\n", want: "after a fence\n" })
+    cases.push(MdCase { input: "a *italic* and _also_ word\n", want: "a \x1b[3mitalic\x1b[0m and \x1b[3malso\x1b[0m word\n" })
+    cases.push(MdCase { input: "keep snake_case_name intact\n", want: "keep snake_case_name intact\n" })
+    cases.push(MdCase { input: "__bold__ and ***both***\n", want: "\x1b[1mbold\x1b[0m and \x1b[1m\x1b[3mboth\x1b[0m\n" })
+    cases.push(MdCase { input: "~~removed~~ text\n", want: "\x1b[9mremoved\x1b[0m text\n" })
+    cases.push(MdCase { input: "`code *not italic* ~~not strike~~`\n", want: "\x1b[36mcode *not italic* ~~not strike~~\x1b[0m\n" })
+    cases.push(MdCase {
+        input: "see [mini](https://github.com/arnavprabhu/mini) now\n",
+        want: "see \x1b[4mmini\x1b[0m \x1b[2m(https://github.com/arnavprabhu/mini)\x1b[0m now\n",
+    })
+    cases.push(MdCase { input: "> quoted line\n", want: "\x1b[2m│\x1b[0m quoted line\n" })
+    cases.push(MdCase { input: "---\n", want: md_rule_line(16) })
+    cases.push(MdCase { input: "***\n", want: md_rule_line(16) })
+    cases.push(MdCase { input: "___\n", want: md_rule_line(16) })
+    cases.push(MdCase { input: "- [ ] todo\n- [x] done\n+ plus\n", want: "☐ todo\n☑ done\n• plus\n" })
+    cases.push(MdCase {
+        input: "~~~\ncode\n~~~\n",
+        want: "\x1b[2m~~~\x1b[0m\n\x1b[36mcode\x1b[0m\n\x1b[2m~~~\x1b[0m\n",
+    })
+    cases.push(MdCase {
+        input: "| a | b |\n|---|---|\n",
+        want: "\x1b[2m┌───┬───┐\x1b[0m\n\x1b[2m│\x1b[0m \x1b[1ma\x1b[0m \x1b[2m│\x1b[0m \x1b[1mb\x1b[0m \x1b[2m│\x1b[0m\n\x1b[2m├───┼───┤\x1b[0m\n\x1b[2m└───┴───┘\x1b[0m\n",
+    })
+    cases.push(MdCase {
+        input: "| Name | Value |\n|:---|---:|\n| `mini` | **42** |\n| go | 1000 |\n\nAfter table\n",
+        want: "\x1b[2m┌──────┬───────┐\x1b[0m\n\x1b[2m│\x1b[0m \x1b[1mName\x1b[0m \x1b[2m│\x1b[0m \x1b[1mValue\x1b[0m \x1b[2m│\x1b[0m\n\x1b[2m├──────┼───────┤\x1b[0m\n\x1b[2m│\x1b[0m \x1b[36mmini\x1b[0m \x1b[2m│\x1b[0m    \x1b[1m42\x1b[0m \x1b[2m│\x1b[0m\n\x1b[2m│\x1b[0m go   \x1b[2m│\x1b[0m  1000 \x1b[2m│\x1b[0m\n\x1b[2m└──────┴───────┘\x1b[0m\n\nAfter table\n",
+    })
+    cases.push(MdCase {
+        input: "| Col |\n|:---:|\n| hi |\n| center |\n",
+        want: "\x1b[2m┌────────┐\x1b[0m\n\x1b[2m│\x1b[0m  \x1b[1mCol\x1b[0m   \x1b[2m│\x1b[0m\n\x1b[2m├────────┤\x1b[0m\n\x1b[2m│\x1b[0m   hi   \x1b[2m│\x1b[0m\n\x1b[2m│\x1b[0m center \x1b[2m│\x1b[0m\n\x1b[2m└────────┘\x1b[0m\n",
+    })
+    cases
+}
+
+priv fn md_wrap_cases() -> Vec<MdWrapCase> {
+    let cases: Vec<MdWrapCase> = []
+    cases.push(MdWrapCase {
+        input: "The quick brown fox jumps over the lazy dog and keeps running far away\n",
+        want: "The quick brown fox jumps over the lazy\ndog and keeps running far away\n",
+        width: 40,
+    })
+    cases.push(MdWrapCase {
+        input: "  - a long bullet item that has many words and keeps going past the width\n",
+        want: "  • a long bullet item that has many\n    words and keeps going past the width\n",
+        width: 40,
+    })
+    cases.push(MdWrapCase {
+        input: "    - nested bullet with enough words to wrap around the line for sure\n",
+        want: "    • nested bullet with enough words to\n      wrap around the line for sure\n",
+        width: 40,
+    })
+    cases.push(MdWrapCase {
+        input: "10. numbered item text that is long enough to wrap at the width\n",
+        want: "10. numbered item text that is long\n    enough to wrap at the width\n",
+        width: 40,
+    })
+    cases.push(MdWrapCase {
+        input: "10. aaaa bbbb cccc dddd eeee ffff\n",
+        want: "10. aaaa bbbb cccc\n    dddd eeee ffff\n",
+        width: 20,
+    })
+    cases.push(MdWrapCase {
+        input: "  - aaaa bbbb cccc dddd eeee ffff gggg\n",
+        want: "  • aaaa bbbb cccc\n    dddd eeee ffff\n    gggg\n",
+        width: 20,
+    })
+    cases.push(MdWrapCase {
+        input: "words **bold text that crosses the wrap point here** end\n",
+        want: "words \x1b[1mbold text that\ncrosses the wrap\npoint here\x1b[0m end\n",
+        width: 20,
+    })
+    cases.push(MdWrapCase {
+        input: "words `code text that crosses the wrap` end\n",
+        want: "words \x1b[36mcode text that\ncrosses the wrap\x1b[0m end\n",
+        width: 20,
+    })
+    cases.push(MdWrapCase {
+        input: "short supercalifragilisticexpialidocious end\n",
+        want: "short\nsupercalifragilisticexpialidocious\nend\n",
+        width: 20,
+    })
+    cases.push(MdWrapCase {
+        input: md_fence_x_input(60),
+        want: md_fence_x_want(60),
+        width: 20,
+    })
+    cases.push(MdWrapCase {
+        input: "| a | b | a long table cell that does not wrap |\n",
+        want: "| a | b | a long table cell that does not wrap |\n",
+        width: 20,
+    })
+    cases.push(MdWrapCase {
+        input: "日本語 テキスト 漢字 もっと 長い 文章です\n",
+        want: "日本語 テキスト 漢字\nもっと 長い 文章です\n",
+        width: 20,
+    })
+    cases.push(MdWrapCase {
+        input: "12345678901234567890\n",
+        want: "12345678901234567890\n",
+        width: 20,
+    })
+    cases.push(MdWrapCase {
+        input: "12345678901234567890 next\n",
+        want: "12345678901234567890\nnext\n",
+        width: 20,
+    })
+    cases.push(MdWrapCase {
+        input: "# a heading that is long enough to wrap\n",
+        want: "\x1b[1ma heading that is\nlong enough to wrap\x1b[0m\n",
+        width: 20,
+    })
+    cases.push(MdWrapCase {
+        input: "hello world\nmore text without newline",
+        want: "hello\nworld\nmore text\nwithout\nnewline",
+        width: 10,
+    })
+    cases.push(MdWrapCase {
+        input: "> a long blockquote line that wraps cleanly under the bar\n",
+        want: "\x1b[2m│\x1b[0m a long blockquote\n\x1b[2m│\x1b[0m line that wraps\n\x1b[2m│\x1b[0m cleanly under the\n\x1b[2m│\x1b[0m bar\n",
+        width: 20,
+    })
+    cases.push(MdWrapCase {
+        input: "---\n",
+        want: md_rule_line(20),
+        width: 20,
+    })
+    cases
+}
+
+priv fn render_all(s: str) -> str {
+    let m = md_new(0, true, false)
+    let a = m.write(s)
+    let b = m.flush()
+    std.text.concat(a, b)
+}
+
+priv fn render_width(s: str, width: u64) -> str {
+    let m = md_new(width, true, false)
+    let a = m.write(s)
+    let b = m.flush()
+    std.text.concat(a, b)
+}
+
+priv fn render_chunks(s: str, width: u64) -> str {
+    let m = md_new(width, true, false)
+    let out = std.text.Builder.new()
+    if std.text.is_ascii(s) {
+        let i: u64 = 0
+        while i < s.len() {
+            let v: view str = s[i..i + 1]
+            let piece = v.to_owned()
+            let part = m.write(piece)
+            out.push_str(part)
+            i += 1
+        }
+    } else {
+        let i: u64 = 0
+        while i < s.len() {
+            let dec = std.text.decode_char(s, i)
+            let end = i + dec.len
+            let v: view str = s[i..end]
+            let piece = v.to_owned()
+            let part = m.write(piece)
+            out.push_str(part)
+            i = end
+        }
+    }
+    let tail = m.flush()
+    out.push_str(tail)
+    out.finish()
+}
+
+test "md render cases" {
+    let cases = md_cases()
+    for c in cases {
+        let got = render_all(c.input)
+        assert got == c.want
+    }
+}
+
+test "md render chunking" {
+    let cases = md_cases()
+    for c in cases {
+        let all = render_all(c.input)
+        let each = render_chunks(c.input, 0)
+        assert all == each
+    }
+}
+
+test "md wrap cases" {
+    let cases = md_wrap_cases()
+    for c in cases {
+        let got = render_width(c.input, c.width)
+        assert got == c.want
+        let lines = got.split("\n")
+        for line in lines {
+            assert !line.ends_with(" ")
+        }
+    }
+}
+
+test "md wrap chunking" {
+    let cases = md_wrap_cases()
+    for c in cases {
+        let all = render_width(c.input, c.width)
+        let each = render_chunks(c.input, c.width)
+        assert all == each
+    }
+}
+
+test "md render flush" {
+    let m = md_new(0, true, false)
+    let a = m.write("**open")
+    let b = m.flush()
+    let got = std.text.concat(a, b)
+    assert got == "\x1b[1mopen\x1b[0m"
+    assert m.write("plain") == "plain"
+}
+
+test "md render base style" {
+    let m = md_new(0, true, true)
+    let a = m.write("**step** and `code`\n")
+    let b = m.flush()
+    let got = std.text.concat(a, b)
+    let want = "\x1b[2m\x1b[1mstep\x1b[0m\x1b[2m and \x1b[36mcode\x1b[0m\x1b[2m\n\x1b[0m"
+    assert got == want
+}
+
+test "md table wide chars and escaped pipe" {
+    let input = "| Key | Desc |\n|---|---|\n| a\\|b | 日本 |\n"
+    let got = render_all(input)
+    let each = render_chunks(input, 0)
+    assert got == each
+    let trimmed = trim_suffix(got, "\n")
+    let lines = trimmed.split("\n")
+    assert lines.len() == 5
+    let want_w = ansi_display_width(lines[0].clone())
+    for i in 0..lines.len() {
+        assert ansi_display_width(lines[i].clone()) == want_w
+    }
+    assert got.contains("a|b")
+}
+
+test "md raw passthrough when not a tty" {
+    let m = md_new(40, false, false)
+    assert m.write("**plain**\n") == "**plain**\n"
+    assert m.flush() == ""
+}

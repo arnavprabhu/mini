@@ -1,0 +1,721 @@
+namespace mini
+
+// ============================================================================
+// Test helpers
+// ============================================================================
+
+priv fn ed_test_cat(parts: [str]) -> str {
+    let out = ""
+    for p in parts {
+        out.push(p)
+    }
+    out
+}
+
+priv fn ed_test_tokens(input: str) -> Vec<EditorPoll> {
+    let toks: Vec<EditorPoll> = []
+    let bs = std.bytes.of_str(input)
+    for b in bs {
+        toks.push(.Byte(b))
+    }
+    toks
+}
+
+priv fn ed_test_delayed(parts: [str]) -> Vec<EditorPoll> {
+    let toks: Vec<EditorPoll> = []
+    for p in parts {
+        let bs = std.bytes.of_str(p)
+        for b in bs {
+            toks.push(.Byte(b))
+        }
+        toks.push(.Timeout)
+    }
+    toks
+}
+
+priv fn ed_test_last_index(s: str, needle: str) -> Option<u64> {
+    try {
+        .Some(std.text.rfind(s, needle)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+priv fn ed_test_last_frame(s: str) -> str {
+    if ed_test_last_index(s, "\x1b[J") is .Some(at) {
+        let tail: view str = s[at + 3..s.len()]
+        return tail.to_owned()
+    }
+    s.clone()
+}
+
+priv fn ed_test_has_after(s: str, marker: str, needle: str) -> bool {
+    if ed_test_last_index(s, marker) is .Some(at) {
+        let tail: view str = s[at..s.len()]
+        return tail.contains(needle)
+    }
+    false
+}
+
+priv fn ed_test_read_tokens(
+    tokens: [EditorPoll],
+    prompt: str,
+    initial: str,
+    history: [str],
+    width: u64,
+    menu: [EditorMenuItem],
+    command_names: [str],
+    arg_specs: [EditorArgSpec],
+) -> (EditorResult, str) needs { std.sys.Stdio, std.sys.Fs } {
+    let sink = EditorSink.buffer()
+    let at: u64 = 0
+    let res = read_line(
+        { =>
+            if at < tokens.len() {
+                let p = tokens[at]
+                at += 1
+                p
+            } else {
+                EditorPoll.Eof
+            }
+        },
+        mut sink,
+        prompt,
+        initial,
+        history,
+        width,
+        menu,
+        command_names,
+        arg_specs,
+    )
+    (res, sink.text())
+}
+
+priv fn ed_test_read(
+    input: str,
+    prompt: str,
+    initial: str,
+    history: [str],
+    width: u64,
+) -> (EditorResult, str) needs { std.sys.Stdio, std.sys.Fs } {
+    let toks = ed_test_tokens(input)
+    ed_test_read_tokens(toks, prompt, initial, history, width, Vec.new<EditorMenuItem>(), ed_default_command_names(), Vec.new<EditorArgSpec>())
+}
+
+priv fn ed_test_read_menu(
+    input: str,
+    prompt: str,
+    history: [str],
+    menu: [EditorMenuItem],
+) -> (EditorResult, str) needs { std.sys.Stdio, std.sys.Fs } {
+    let toks = ed_test_tokens(input)
+    ed_test_read_tokens(toks, prompt, "", history, 80, menu, ed_default_command_names(), Vec.new<EditorArgSpec>())
+}
+
+priv fn ed_test_read_menu_tokens(
+    tokens: [EditorPoll],
+    history: [str],
+    menu: [EditorMenuItem],
+) -> (EditorResult, str) needs { std.sys.Stdio, std.sys.Fs } {
+    ed_test_read_tokens(tokens, "› ", "", history, 80, menu, ed_default_command_names(), Vec.new<EditorArgSpec>())
+}
+
+priv fn ed_test_read_args(
+    input: str,
+    arg_specs: [EditorArgSpec],
+) -> (EditorResult, str) needs { std.sys.Stdio, std.sys.Fs } {
+    let toks = ed_test_tokens(input)
+    ed_test_read_tokens(toks, "› ", "", Vec.new<str>(), 80, Vec.new<EditorMenuItem>(), ed_default_command_names(), arg_specs)
+}
+
+priv fn ed_test_expect_line(res: EditorResult, want: str) {
+    match res {
+        .Submit(line) => assert line == want,
+        _ => assert false,
+    }
+}
+
+priv fn ed_test_art_menu() -> Vec<EditorMenuItem> {
+    [
+        EditorMenuItem { label: "/model", note: "Select a model" },
+        EditorMenuItem { label: "/models", note: "List models" },
+        EditorMenuItem { label: "/effort", note: "Set reasoning effort" },
+    ]
+}
+
+// ============================================================================
+// Width, layout, cursor movement
+// ============================================================================
+
+test "editor TestEdWidth" {
+    let cases: Vec<(u32, u64)> = [
+        ('a', 1),
+        (' ', 1),
+        (0x2600, 1),
+        (0x6F22, 2),
+        (0x3042, 2),
+        (0x30AB, 2),
+        (0xD55C, 2),
+        (0xFF21, 2),
+        (0xFFE5, 2),
+        (0x1F600, 2),
+        (0x0301, 0),
+        (0x200D, 0),
+        (0xFE0F, 0),
+    ]
+    for c in cases {
+        assert ed_width(c.0) == c.1
+    }
+}
+
+test "editor TestLayoutWide" {
+    let (cr, cc, er, ec) = ed_layout(ed_runes("漢漢"), 2, 6)
+    assert cr == 1 && cc == 0 && er == 1 && ec == 0
+
+    let (cr, cc, er, ec) = ed_layout(ed_runes("ab漢"), 2, 5)
+    assert cr == 0 && cc == 4 && er == 1 && ec == 2
+
+    let (cr, cc, er, ec) = ed_layout(ed_runes("a\u{0301}"), 2, 80)
+    assert cr == 0 && cc == 3 && er == 0 && ec == 3
+
+    let (cr, cc, er, ec) = ed_layout_with(ed_runes("aa"), 1, 6, { _ => 2 })
+    assert cr == 0 && cc == 4 && er == 1 && ec == 0
+}
+
+test "editor TestEdPrevNext" {
+    let buf = ed_runes("e\u{0301}x")
+    assert ed_prev(buf, 3) == 2
+    assert ed_prev(buf, 2) == 0
+    assert ed_prev(buf, 0) == 0
+    assert ed_next(buf, 0) == 2
+    assert ed_next(buf, 2) == 3
+    assert ed_next(buf, 3) == 3
+
+    let lead = ed_runes("\u{0301}a")
+    assert ed_next(lead, 0) == 1
+    assert ed_prev(lead, 1) == 0
+
+    let chain = ed_runes("a\u{0301}\u{0302}b")
+    assert ed_next(chain, 0) == 3
+    assert ed_prev(chain, 3) == 0
+}
+
+test "editor TestEdSnap" {
+    let buf = ed_runes("e\u{0301}x")
+    assert ed_snap(buf, 1) == 2
+    assert ed_snap(buf, 2) == 2
+    let lead = ed_runes("\u{0301}a")
+    assert ed_snap(lead, 0) == 0
+}
+
+test "editor TestEdWordSnap" {
+    let buf = ed_runes("e\u{0301}!")
+    assert ed_word_right(buf, 0) == 2
+}
+
+test "editor TestEdMoveUpDown" {
+    let buf = ed_runes("ab\ncd")
+    let (p, ok) = ed_move_up(buf, 5)
+    assert ok && p == 2
+    let (p, ok) = ed_move_down(buf, 2)
+    assert ok && p == 5
+    let (_, ok) = ed_move_up(buf, 0)
+    assert !ok
+    let (_, ok) = ed_move_down(buf, 5)
+    assert !ok
+
+    let long = ed_runes("ab\ncde")
+    let (p, ok) = ed_move_up(long, 6)
+    assert ok && p == 2
+    let (p, ok) = ed_move_down(long, 2)
+    assert ok && p == 5
+
+    let wide = ed_runes("ab\n漢x")
+    let (p, _) = ed_move_down(wide, 1)
+    assert p == 3
+    let (p, _) = ed_move_down(wide, 2)
+    assert p == 4
+}
+
+test "editor TestEdWord" {
+    let buf = ed_runes("hello world")
+    assert ed_word_left(buf, 11) == 6
+    assert ed_word_right(buf, 0) == 5
+    let path = ed_runes("foo/bar")
+    assert ed_word_left(path, 7) == 4
+    assert ed_word_right(path, 0) == 3
+}
+
+test "editor TestEdKillLine" {
+    let buf = ed_runes("ab\ncd")
+    assert ed_runes_to_str(ed_kill_line(buf, 1)) == "a\ncd"
+    assert ed_runes_to_str(ed_kill_line(buf, 2)) == "abcd"
+    assert ed_runes_to_str(ed_kill_line(buf, 3)) == "ab\n"
+}
+
+// ============================================================================
+// Interactive readLine
+// ============================================================================
+
+test "editor TestReadLineMultiline" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let cases: Vec<(str, str, str)> = [
+            ("up keeps the column", "ab\x1b\rcd\x1b[AX\r", "abX\ncd"),
+            ("down keeps the column", "ab\x1b\rcd\x1b[D\x1b[D\x1b[A\x1b[BX\r", "ab\nXcd"),
+            ("alt-B", "hello world\x1bbX\r", "hello Xworld"),
+            ("alt-F", "hello world\x01\x1bfX\r", "helloX world"),
+            ("ctrl-left", "hello world\x1b[1;5DX\r", "hello Xworld"),
+            ("option-left", "hello world\x1b[1;3DX\r", "hello Xworld"),
+            ("option-right", "hello world\x1b[H\x1b[1;3CX\r", "helloX world"),
+            ("ctrl-K mid-line", "ab\x1b\rcd\x1b[D\x1b[D\x0bX\r", "ab\nX"),
+        ]
+        for c in cases {
+            let (res, _) = ed_test_read(c.1, "› ", "", Vec.new<str>(), 80)
+            ed_test_expect_line(res, c.2)
+        }
+        let hist: Vec<str> = ["prev"]
+        let (res, _) = ed_test_read("ab\x1b\rcd\x1b[A\x1b[A\r", "› ", "", hist, 80)
+        ed_test_expect_line(res, "prev")
+    }
+}
+
+test "editor TestReadLineCombining" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let cases: Vec<(str, str)> = [
+            ("e\u{0301}x\x1b[D_\r", "e\u{0301}_x"),
+            ("e\u{0301}x\x1b[D\x1b[D_\r", "_e\u{0301}x"),
+            ("e\u{0301}x\x1b[H\x1b[C_\r", "e\u{0301}_x"),
+            ("e\u{0301}\x7f\r", ""),
+            ("\u{2764}\u{fe0f}\x7f\r", ""),
+            ("e\u{0301}x\x1b[H\x1b[3~\r", "x"),
+            ("e\u{0301}!\x01\x1bfX\r", "e\u{0301}X!"),
+        ]
+        for c in cases {
+            let (res, _) = ed_test_read(c.0, "› ", "", Vec.new<str>(), 80)
+            ed_test_expect_line(res, c.1)
+        }
+    }
+}
+
+test "editor TestReadLineCtrlL" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let (res, out) = ed_test_read("abc\x0c\r", "› ", "", Vec.new<str>(), 80)
+        ed_test_expect_line(res, "abc")
+        assert out.contains("\x1b[2J")
+    }
+}
+
+// ============================================================================
+// Completion helpers
+// ============================================================================
+
+test "editor TestEdLCP" {
+    assert ed_lcp(Vec.new<str>()) == ""
+    let a: Vec<str> = ["main.go", "main_test.go"]
+    assert ed_lcp(a) == "main"
+    let b: Vec<str> = ["éa", "èb"]
+    assert ed_lcp(b) == ""
+    let c: Vec<str> = ["héllo", "hélio"]
+    assert ed_lcp(c) == "hél"
+}
+
+test "editor TestEdCompleteCommands" {
+    provide { std.sys.Fs.Empty } {
+        let names = ed_default_command_names()
+        let empty_args: Vec<EditorArgSpec> = []
+
+        let buf = ed_runes("/he")
+        let res = ed_complete(buf, buf.len(), names, empty_args)
+        assert ed_runes_to_str(res.buf) == "/help"
+        assert res.pos == res.buf.len()
+        assert res.cands.len() == 0
+
+        let buf = ed_runes("/c")
+        let res = ed_complete(buf, buf.len(), names, empty_args)
+        assert ed_runes_to_str(res.buf) == "/c"
+        assert res.pos == 2
+        assert res.cands.len() >= 2
+
+        let buf = ed_runes("x /he")
+        let res = ed_complete(buf, buf.len(), names, empty_args)
+        assert ed_runes_to_str(res.buf) == "x /he"
+    }
+}
+
+test "editor TestEdCompleteFiles" {
+    provide { std.sys.MemFs } {
+        let empty: Vec<u8> = []
+        std.sys.Fs.make_dir_all("/root")?
+        std.sys.Fs.make_dir_all("/root/sub")?
+        std.sys.Fs.write("/root/main.go", empty)?
+        std.sys.Fs.write("/root/main_test.go", empty)?
+        std.sys.Fs.write("/root/sub/thing.go", empty)?
+
+        let names = Vec.new<str>()
+        let args = Vec.new<EditorArgSpec>()
+
+        let buf = ed_runes("read ma")
+        let res = ed_complete_with(buf, buf.len(), names, args, { d => ed_list_dir(path_join("/root", d)) })
+        assert ed_runes_to_str(res.buf) == "read main"
+        assert res.cands.len() == 0
+
+        let buf = ed_runes("read main")
+        let res = ed_complete_with(buf, buf.len(), names, args, { d => ed_list_dir(path_join("/root", d)) })
+        assert ed_runes_to_str(res.buf) == "read main"
+        assert res.cands.len() == 2
+
+        let buf = ed_runes("read su")
+        let res = ed_complete_with(buf, buf.len(), names, args, { d => ed_list_dir(path_join("/root", d)) })
+        assert ed_runes_to_str(res.buf) == "read sub/"
+
+        let buf = ed_runes("read sub/th")
+        let res = ed_complete_with(buf, buf.len(), names, args, { d => ed_list_dir(path_join("/root", d)) })
+        assert ed_runes_to_str(res.buf) == "read sub/thing.go"
+
+        let buf = ed_runes("read zz")
+        let res = ed_complete_with(buf, buf.len(), names, args, { d => ed_list_dir(path_join("/root", d)) })
+        assert ed_runes_to_str(res.buf) == "read zz"
+        assert res.pos == 7 && res.cands.len() == 0
+    }
+}
+
+test "editor TestReadLineTab" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let (res, _) = ed_test_read("/he\t\r", "› ", "", Vec.new<str>(), 80)
+        ed_test_expect_line(res, "/help")
+
+        let (res, out) = ed_test_read("/c\t\r", "› ", "", Vec.new<str>(), 80)
+        ed_test_expect_line(res, "/c")
+        assert out.contains(ed_dim("/clear"))
+        assert out.contains(ed_dim("/code"))
+    }
+}
+
+// ============================================================================
+// Slash menu
+// ============================================================================
+
+test "editor TestReadLineSlashMenu" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let menu = ed_test_art_menu()
+        let (res, out) = ed_test_read_menu("/mo\r", "› ", Vec.new<str>(), menu)
+        ed_test_expect_line(res, "/model")
+        assert out.contains("/model")
+        assert out.contains(ed_dim("Select a model"))
+        assert out.contains("› /model")
+        assert !ed_test_has_after(out, "Select a model", "Set reasoning effort")
+
+        let menu2: Vec<EditorMenuItem> = [
+            EditorMenuItem { label: "/models", note: "List models" },
+            EditorMenuItem { label: "/model", note: "Select a model" },
+        ]
+        let (res, _) = ed_test_read_menu("/model\r", "› ", Vec.new<str>(), menu2)
+        ed_test_expect_line(res, "/model")
+
+        let (res, _) = ed_test_read_menu("/mod\r", "› ", Vec.new<str>(), menu2)
+        ed_test_expect_line(res, "/models")
+    }
+}
+
+test "editor TestReadLineSlashMenuNavigation" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let menu = ed_test_art_menu()
+        let hist: Vec<str> = ["/effort"]
+        let cases: Vec<(str, str, Vec<str>)> = [
+            ("/m\x1b[B\t\r", "/models ", hist.clone()),
+            ("/\x1b[A\t\r", "/model ", hist.clone()),
+            ("/m\x1b[B\x1b[A\t\r", "/model ", Vec.new<str>()),
+            ("/ef\t\r", "/effort ", Vec.new<str>()),
+        ]
+        for c in cases {
+            let (res, _) = ed_test_read_menu(c.0, "› ", c.2, menu)
+            ed_test_expect_line(res, c.1)
+        }
+    }
+}
+
+test "editor TestReadLineSlashMenuEsc" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let menu: Vec<EditorMenuItem> = [
+            EditorMenuItem { label: "/model", note: "Select a model" },
+            EditorMenuItem { label: "/models", note: "List models" },
+        ]
+        let parts: Vec<str> = ["/mo", "\x1b", "\r"]
+        let toks = ed_test_delayed(parts)
+        let (res, out) = ed_test_read_menu_tokens(toks, Vec.new<str>(), menu)
+        ed_test_expect_line(res, "/mo")
+        assert ed_test_has_after(out, "Select a model", "\x1b[J")
+
+        let parts2: Vec<str> = ["/mo", "\x1b", "d\r"]
+        let toks = ed_test_delayed(parts2)
+        let (res, _) = ed_test_read_menu_tokens(toks, Vec.new<str>(), menu)
+        ed_test_expect_line(res, "/mod")
+    }
+}
+
+test "editor TestReadLineSlashMenuLeavesWord" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let menu: Vec<EditorMenuItem> = [EditorMenuItem { label: "/model", note: "Select a model" }]
+        let (res, out) = ed_test_read_menu("/mo x\r", "› ", Vec.new<str>(), menu)
+        ed_test_expect_line(res, "/mo x")
+        assert !ed_test_last_frame(out).contains("Select a model")
+
+        let hist: Vec<str> = ["prev"]
+        let (res, _) = ed_test_read_menu("/mo \x1b[A\r", "› ", hist, menu)
+        ed_test_expect_line(res, "prev")
+    }
+}
+
+test "editor TestReadLineSlashMenuErasedOnReturn" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let menu: Vec<EditorMenuItem> = [EditorMenuItem { label: "/model", note: "Select a model" }]
+        let (res, out) = ed_test_read_menu("/mo\r", "› ", Vec.new<str>(), menu)
+        ed_test_expect_line(res, "/model")
+        let note = ed_test_last_index(out, "Select a model")
+        let erase = ed_test_last_index(out, "\x1b[1B\r\x1b[J")
+        match (note, erase) {
+            (.Some(n), .Some(e)) => assert e > n,
+            _ => assert false,
+        }
+
+        let toks = ed_test_tokens("/mo")
+        let (res, out) = ed_test_read_menu_tokens(toks, Vec.new<str>(), menu)
+        match res {
+            .Submit(_) => assert false,
+            _ => assert true,
+        }
+        let note = ed_test_last_index(out, "Select a model")
+        let erase = ed_test_last_index(out, "\x1b[1B\r\x1b[J")
+        match (note, erase) {
+            (.Some(n), .Some(e)) => assert e > n,
+            _ => assert false,
+        }
+    }
+}
+
+test "editor TestReadLineSlashMenuRows" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let menu: Vec<EditorMenuItem> = []
+        for i in 0..12 {
+            let label = "/cmd"
+            if i < 10 {
+                label.push("0")
+            }
+            std.text.push_u64(mut label, i)
+            menu.push(EditorMenuItem { label, note: "note $i" })
+        }
+        let (res, out) = ed_test_read_menu("/\r", "› ", Vec.new<str>(), menu)
+        ed_test_expect_line(res, "/cmd00")
+        assert out.contains("/cmd00")
+        assert out.contains("/cmd07")
+        assert !out.contains("/cmd08")
+
+        let down = std.text.repeat("\x1b[B", 9)
+        let input = "/${down}\t\r"
+        let (res, out) = ed_test_read_menu(input, "› ", Vec.new<str>(), menu)
+        ed_test_expect_line(res, "/cmd09 ")
+        assert out.contains("› /cmd09")
+    }
+}
+
+test "editor TestReadLineSlashMenuNil" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let menu = Vec.new<EditorMenuItem>()
+        let (res, _) = ed_test_read_menu("/mo\r", "› ", Vec.new<str>(), menu)
+        ed_test_expect_line(res, "/mo")
+
+        let hist: Vec<str> = ["/prev"]
+        let (res, _) = ed_test_read_menu("/mo\x1b[A\r", "› ", hist, menu)
+        ed_test_expect_line(res, "/prev")
+    }
+}
+
+test "editor TestReadLineHistoryWithSlashMenu" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let menu: Vec<EditorMenuItem> = [
+            EditorMenuItem { label: "/model", note: "Select a model" },
+            EditorMenuItem { label: "/models", note: "List models" },
+            EditorMenuItem { label: "/thinking", note: "Set thinking level" },
+        ]
+        let hist: Vec<str> = ["hello", "/model", "/thinking high", "world"]
+        let up = "\x1b[A"
+
+        let input = ed_test_cat([std.text.repeat(up, 4), "\r"])
+        let (res, _) = ed_test_read_menu(input, "› ", hist, menu)
+        ed_test_expect_line(res, "hello")
+
+        let input = ed_test_cat([std.text.repeat(up, 2), "\x1b[B\x1b[B\r"])
+        let (res, _) = ed_test_read_menu(input, "› ", hist, menu)
+        ed_test_expect_line(res, "")
+
+        let input = ed_test_cat([std.text.repeat(up, 3), "\x1b[B\r"])
+        let (res, _) = ed_test_read_menu(input, "› ", hist, menu)
+        ed_test_expect_line(res, "/thinking high")
+
+        let input = ed_test_cat([std.text.repeat(up, 3), "\r"])
+        let (res, out) = ed_test_read_menu(input, "› ", hist, menu)
+        ed_test_expect_line(res, "/model")
+        assert !out.contains("Select a model")
+        assert !out.contains("List models")
+
+        let input = ed_test_cat([std.text.repeat(up, 3), "s\r"])
+        let (res, out) = ed_test_read_menu(input, "› ", hist, menu)
+        ed_test_expect_line(res, "/models")
+        assert out.contains(ed_dim("List models"))
+
+        let hist2: Vec<str> = ["/modelsx"]
+        let input = ed_test_cat([up.clone(), "\x7f\r"])
+        let (res, out) = ed_test_read_menu(input, "› ", hist2, menu)
+        ed_test_expect_line(res, "/models")
+        assert out.contains(ed_dim("List models"))
+
+        let hist3: Vec<str> = ["/mod"]
+        let input = ed_test_cat([up.clone(), "\t\r"])
+        let (res, out) = ed_test_read_menu(input, "› ", hist3, menu)
+        ed_test_expect_line(res, "/model")
+        assert out.contains(ed_dim("Select a model"))
+
+        let menu2: Vec<EditorMenuItem> = [
+            EditorMenuItem { label: "/model", note: "Select a model" },
+            EditorMenuItem { label: "/models", note: "List models" },
+        ]
+        let parts: Vec<str> = ["/", "\x1b", "\x15/", "\r"]
+        let toks = ed_test_delayed(parts)
+        let (res, out) = ed_test_read_menu_tokens(toks, Vec.new<str>(), menu2)
+        ed_test_expect_line(res, "/model")
+        assert std.text.count(out, "Select a model") == 2
+    }
+}
+
+test "editor TestReadLineSlashPasteAndUnknown" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let menu: Vec<EditorMenuItem> = [
+            EditorMenuItem { label: "/model", note: "Select a model" },
+            EditorMenuItem { label: "/thinking", note: "Set thinking level" },
+        ]
+        let (res, _) = ed_test_read_menu("\x1b[200~/usr/local/bin\x1b[201~\r", "› ", Vec.new<str>(), menu)
+        ed_test_expect_line(res, "/usr/local/bin")
+
+        let (res, _) = ed_test_read_menu("/zzz\r", "› ", Vec.new<str>(), menu)
+        ed_test_expect_line(res, "/zzz")
+    }
+}
+
+// ============================================================================
+// Argument completion
+// ============================================================================
+
+priv fn ed_test_arg_specs() -> Vec<EditorArgSpec> {
+    let model_args: Vec<str> = ["GPT-4o", "gpt-4-turbo", "claude-opus", "llama-4o"]
+    let effort_args: Vec<str> = ["low", "medium", "high"]
+    [
+        EditorArgSpec { command: "/model", args: model_args },
+        EditorArgSpec { command: "/effort", args: effort_args },
+    ]
+}
+
+test "editor TestEdCompleteArgs" {
+    let specs = ed_test_arg_specs()
+    let names = Vec.new<str>()
+    let cases: Vec<(str, str, str, u64)> = [
+        ("single candidate filled", "/effort m", "/effort medium", 0),
+        ("case-insensitive single", "/model CLAUDE", "/model claude-opus", 0),
+        ("contains fallback single", "/model turbo", "/model gpt-4-turbo", 0),
+        ("contains fallback case-insensitive", "/model OPUS", "/model claude-opus", 0),
+        ("several fill common prefix and list", "/model gpt", "/model GPT-4", 2),
+        ("empty prefix lists all", "/effort ", "/effort ", 3),
+        ("no match keeps buffer", "/effort z", "/effort z", 0),
+    ]
+    for c in cases {
+        let buf = ed_runes(c.1)
+        let res = ed_complete_with(buf, buf.len(), names, specs, { _ => Vec.new<str>() })
+        assert ed_runes_to_str(res.buf) == c.2
+        assert res.cands.len() == c.3
+        if c.3 == 0 {
+            assert res.pos == res.buf.len()
+        }
+    }
+
+    let buf = ed_runes("/model gpt")
+    let res = ed_complete_with(buf, buf.len(), names, specs, { _ => Vec.new<str>() })
+    assert res.cands.len() == 2
+    assert res.cands[0] == "GPT-4o"
+    assert res.cands[1] == "gpt-4-turbo"
+
+    let foo_list: Vec<str> = ["foo.go"]
+    let buf = ed_runes("/other foo")
+    let res = ed_complete_with(buf, buf.len(), names, specs, { _ => foo_list.clone() })
+    assert ed_runes_to_str(res.buf) == "/other foo.go"
+
+    let empty_specs: Vec<EditorArgSpec> = [
+        EditorArgSpec { command: "/model", args: Vec.new<str>() },
+    ]
+    let buf = ed_runes("/model x")
+    let res = ed_complete_with(buf, buf.len(), names, empty_specs, { _ => Vec.new<str>() })
+    assert ed_runes_to_str(res.buf) == "/model x"
+    assert res.cands.len() == 0
+}
+
+test "editor TestReadLineArgComplete" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let specs = ed_test_arg_specs()
+        let (res, _) = ed_test_read_args("/effort l\t\r", specs)
+        ed_test_expect_line(res, "/effort low")
+
+        let (res, out) = ed_test_read_args("/model gpt\t\r", specs)
+        ed_test_expect_line(res, "/model GPT-4")
+        assert out.contains(ed_dim("GPT-4o"))
+        assert out.contains(ed_dim("gpt-4-turbo"))
+
+        let (res, out) = ed_test_read_args("/effort \t\r", specs)
+        ed_test_expect_line(res, "/effort ")
+        assert out.contains(ed_dim("low"))
+        assert out.contains(ed_dim("medium"))
+        assert out.contains(ed_dim("high"))
+    }
+}
+
+// ============================================================================
+// History persistence
+// ============================================================================
+
+test "editor TestHistAppendLoad" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/edtest")
+        assert hist_load().len() == 0
+        hist_append("one")
+        hist_append("two\nlines\\here")
+        hist_append("two\nlines\\here")
+        hist_append("three")
+        let got = hist_load()
+        let want: Vec<str> = ["one", "two\nlines\\here", "three"]
+        assert got.len() == want.len()
+        for i in 0..want.len() {
+            assert got[i] == want[i]
+        }
+        let data = std.sys.Fs.read_text(hist_path())?
+        assert std.text.count(data, "\n") == 3
+        assert data.contains(r"two\nlines\\here")
+    }
+}
+
+test "editor TestHistAppendKeepsLast" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/edtest")
+        let path = hist_path()
+        let parent = std.path.parent(path) ?? "."
+        std.sys.Fs.make_dir_all(parent)?
+        let content = ""
+        for i in 0..HIST_MAX {
+            content.push("entry")
+            std.text.push_u64(mut content, i % 10)
+            content.push("\n")
+        }
+        std.sys.write_text(path, content)?
+        hist_append("newest")
+        let got = hist_load()
+        assert got.len() == HIST_MAX
+        assert got[got.len() - 1] == "newest"
+        assert got[0] == "entry1"
+    }
+}

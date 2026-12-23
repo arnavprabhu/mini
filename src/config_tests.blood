@@ -1,0 +1,820 @@
+namespace mini
+
+// ============================================================================
+// Test helpers
+// ============================================================================
+
+priv fn cfg_test_setup() -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    let td = std.r#test.TempDir.with_prefix("mini-config")?
+    std.sys.Env.Test.set("HOME", std.r#test.TempDir.path(td))
+    td
+}
+
+priv fn cfg_test_write(content: str) -> () needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let p = cfg_path()
+    let dir = std.path.parent(p) ?? "."
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write(p, std.bytes.of_str(content))?
+}
+
+priv fn cfg_test_write_key(content: str) -> () needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let p = cfg_key_path()
+    let dir = std.path.parent(p) ?? "."
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write(p, std.bytes.of_str(content))?
+}
+
+priv fn cfg_test_read() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(cfg_path())?
+}
+
+priv fn cfg_test_mode() -> bool needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(cfg_path())?
+    (st.mode & 0o777) == 0o600
+}
+
+priv fn cfg_test_find(s: str, needle: str) -> i64 {
+    try {
+        std.text.find(s, needle)?.to_i64()
+    } catch {
+        std.NotFound { .. } => -1
+    }
+}
+
+priv fn cfg_test_is_no_key(e: MiniError) -> bool {
+    match e {
+        .NoKey { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn cfg_test_load_into(mut cfg: Config) -> Option<MiniError> needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    try {
+        load_config_into(mut cfg, .None)?
+        Option.None
+    } catch {
+        e => Option.Some(e)
+    }
+}
+
+priv fn cfg_test_select_err(mut cfg: Config, ref: str, save: bool, cached_levels: Option<Vec<str>>, allowed_levels: Vec<str>) -> Option<MiniError> needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    try {
+        select_model_with(mut cfg, ref, save, .None, cached_levels, allowed_levels)?
+        Option.None
+    } catch {
+        e => Option.Some(e)
+    }
+}
+
+priv fn cfg_test_set_thinking_err(mut cfg: Config, level: str, allowed_levels: Vec<str>) -> Option<MiniError> needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    try {
+        set_thinking_with(mut cfg, level, false, allowed_levels)?
+        Option.None
+    } catch {
+        e => Option.Some(e)
+    }
+}
+
+// ============================================================================
+// Load config precedence
+// ============================================================================
+
+test "load config precedence defaults" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let td = cfg_test_setup()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let cfg = Config {}
+        let err = cfg_test_load_into(mut cfg) ?? MiniError.Message { msg: "" }
+        assert cfg_test_is_no_key(err)
+        assert cfg.provider == "opencode"
+        assert cfg.base_url == "https://opencode.ai/inference/go/openai/v1"
+        assert cfg.model == "deepseek-v4.1-flash"
+        assert cfg.effort == "high"
+        assert cfg.key == ""
+    }
+}
+
+test "load config precedence file" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let td = cfg_test_setup()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        cfg_test_write("MINI_PROVIDER=openrouter\nMINI_BASE_URL=https://file-base/v1\nMINI_MODEL=file-model\nMINI_EFFORT=low\nMINI_API_KEY=file-top-key\n\n[openrouter]\nkey=section-key\nmodel=stored-model\n")?
+        let cfg = load_config()?
+        assert cfg.provider == "openrouter"
+        assert cfg.base_url == "https://file-base/v1"
+        assert cfg.model == "file-model"
+        assert cfg.effort == "low"
+        assert cfg.key == "section-key"
+    }
+}
+
+test "load config precedence environment" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let td = cfg_test_setup()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        cfg_test_write("MINI_PROVIDER=openrouter\nMINI_BASE_URL=https://file-base/v1\nMINI_MODEL=file-model\nMINI_EFFORT=low\nMINI_API_KEY=file-top-key\n\n[openrouter]\nkey=section-key\nmodel=stored-model\n")?
+        std.sys.Env.Test.set("MINI_PROVIDER", "clinepass")
+        std.sys.Env.Test.set("MINI_BASE_URL", "https://env-base/v1")
+        std.sys.Env.Test.set("MINI_MODEL", "env-model")
+        std.sys.Env.Test.set("MINI_EFFORT", "max")
+        std.sys.Env.Test.set("MINI_API_KEY", "env-key")
+        std.sys.Env.Test.set("CLINE_API_KEY", "cline-env-key")
+        let cfg = load_config()?
+        assert cfg.provider == "clinepass"
+        assert cfg.base_url == "https://env-base/v1"
+        assert cfg.model == "env-model"
+        assert cfg.effort == "max"
+        assert cfg.key == "cline-env-key"
+    }
+}
+
+test "load config precedence stored model and section url" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let td = cfg_test_setup()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        cfg_test_write("MINI_PROVIDER=openrouter\n\n[openrouter]\nurl=https://override.example/v1\nkey=stored-key\nmodel=stored-model\n")?
+        let cfg = load_config()?
+        assert cfg.provider == "openrouter"
+        assert cfg.base_url == "https://override.example/v1"
+        assert cfg.model == "stored-model"
+        assert cfg.key == "stored-key"
+        assert cfg.effort == "high"
+    }
+}
+
+test "load config precedence provider env key" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let td = cfg_test_setup()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        cfg_test_write("MINI_PROVIDER=clinepass\n\n[clinepass]\nmodel=cline-pass/glm-5.3\n")?
+        std.sys.Env.Test.set("CLINE_API_KEY", "sk-env-key")
+        let cfg = load_config()?
+        assert cfg.provider == "clinepass"
+        assert cfg.base_url == "https://api.cline.bot/api/v1"
+        assert cfg.model == "cline-pass/glm-5.3"
+        assert cfg.key == "sk-env-key"
+    }
+}
+
+test "load config precedence unknown provider" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let td = cfg_test_setup()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        std.sys.Env.Test.set("MINI_PROVIDER", "nope")
+        let cfg = Config {}
+        let err = cfg_test_load_into(mut cfg) ?? MiniError.Message { msg: "" }
+        assert !cfg_test_is_no_key(err)
+        assert err.text() == "unknown provider \"nope\""
+    }
+}
+
+// ============================================================================
+// Legacy config behavior
+// ============================================================================
+
+test "load config legacy base url and mini api key" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let td = cfg_test_setup()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        std.sys.Env.Test.set("MINI_BASE_URL", "https://legacy.example/v1")
+        std.sys.Env.Test.set("MINI_API_KEY", "legacy-key")
+        let cfg = load_config()?
+        assert cfg.provider == "custom"
+        assert cfg.base_url == "https://legacy.example/v1"
+        assert cfg.model == "deepseek-v4.1-flash"
+        assert cfg.effort == "high"
+        assert cfg.key == "legacy-key"
+    }
+}
+
+test "load config legacy key file" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let td = cfg_test_setup()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        cfg_test_write_key("  file-key \n")?
+        let cfg = load_config()?
+        assert cfg.provider == "opencode"
+        assert cfg.base_url == "https://opencode.ai/inference/go/openai/v1"
+        assert cfg.model == "deepseek-v4.1-flash"
+        assert cfg.key == "file-key"
+    }
+}
+
+test "load config legacy base url and legacy key file" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let td = cfg_test_setup()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        cfg_test_write_key("file-key\n")?
+        std.sys.Env.Test.set("MINI_BASE_URL", "https://legacy.example/v1")
+        let cfg = load_config()?
+        assert cfg.provider == "custom"
+        assert cfg.base_url == "https://legacy.example/v1"
+        assert cfg.model == "deepseek-v4.1-flash"
+        assert cfg.key == "file-key"
+    }
+}
+
+test "load config legacy missing key called out" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let td = cfg_test_setup()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        std.sys.Env.Test.set("MINI_PROVIDER", "clinepass")
+        let cfg = Config {}
+        let err = cfg_test_load_into(mut cfg) ?? MiniError.Message { msg: "" }
+        assert cfg_test_is_no_key(err)
+        assert err.text() == "no API key for clinepass: run mini and use /login, or set CLINE_API_KEY"
+        assert cfg.provider == "clinepass"
+        assert cfg.base_url == "https://api.cline.bot/api/v1"
+        assert cfg.key == ""
+    }
+}
+
+// ============================================================================
+// Config writers
+// ============================================================================
+
+test "save setting preserves comments and formatting" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let td = cfg_test_setup()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        cfg_test_write("# top comment\nUNKNOWN=keep me\n\nMINI_MODEL=old-model\n# trailing top comment\n[openrouter]\n# section comment\nkey=sk-or-file\nmodel=big\nextra=keep-section\n")?
+        save_setting("MINI_MODEL", "new-model")?
+        let got = cfg_test_read()?
+        for want in ["# top comment", "UNKNOWN=keep me", "# trailing top comment", "[openrouter]", "# section comment", "key=sk-or-file", "model=big", "extra=keep-section", "MINI_MODEL=new-model"] {
+            assert got.contains(want)
+        }
+        assert !got.contains("MINI_MODEL=old-model")
+        assert cfg_test_mode()?
+
+        save_setting("MINI_EFFORT", "low")?
+        let got2 = cfg_test_read()?
+        assert got2.contains("MINI_EFFORT=low")
+        assert cfg_test_find(got2, "MINI_EFFORT=low") < cfg_test_find(got2, "[openrouter]")
+
+        save_setting("MINI_MODEL", "")?
+        let got3 = cfg_test_read()?
+        assert !got3.contains("MINI_MODEL")
+        assert got3.contains("model=big")
+        assert got3.contains("UNKNOWN=keep me")
+        assert cfg_test_mode()?
+    }
+}
+
+test "save setting creates file" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let td = cfg_test_setup()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        save_setting("MINI_PROVIDER", "ollama")?
+        let got = cfg_test_read()?
+        assert got.contains("MINI_PROVIDER=ollama")
+        assert cfg_test_mode()?
+    }
+}
+
+test "save provider creates and updates sections" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let td = cfg_test_setup()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        cfg_test_write("# top comment\nUNKNOWN=keep\n\n[other]\nkey=other-key\nmodel=other-model\n")?
+        save_provider(Provider { name: "work", url: "https://work.example/v1", key: "abc", model: "big" })?
+        let got = cfg_test_read()?
+        for want in ["# top comment", "UNKNOWN=keep", "[other]", "key=other-key", "model=other-model", "[work]", "url=https://work.example/v1", "key=abc", "model=big"] {
+            assert got.contains(want)
+        }
+        assert cfg_test_mode()?
+
+        save_provider(Provider { name: "clinepass", url: "https://api.cline.bot/api/v1", key: "sk-test", model: "cline-pass/glm-5.3", builtin: true })?
+        let got2 = cfg_test_read()?
+        let start = cfg_test_find(got2, "[clinepass]")
+        assert start >= 0
+        let sec: str = got2[start.to_u64()..got2.len()]
+        assert !sec.contains("url=")
+        assert sec.contains("key=sk-test")
+        assert sec.contains("model=cline-pass/glm-5.3")
+
+        save_provider(Provider { name: "clinepass", url: "https://alt.cline/v1", key: "sk-test", model: "cline-pass/kimi-k3", builtin: true })?
+        let got3 = cfg_test_read()?
+        assert got3.contains("url=https://alt.cline/v1")
+        assert got3.contains("model=cline-pass/kimi-k3")
+
+        let err = try {
+            save_provider(Provider { name: "small" })?
+            false
+        } catch {
+            _ => true
+        }
+        assert err
+    }
+}
+
+test "save provider preserves section lines" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let td = cfg_test_setup()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        cfg_test_write("[work]\n# inside\nurl=https://old.example/v1\nkey=oldkey\nextra=stay\nmodel=old\n")?
+        save_provider(Provider { name: "work", url: "https://new.example/v1", key: "newkey", model: "newmodel" })?
+        let got = cfg_test_read()?
+        for want in ["# inside", "extra=stay", "url=https://new.example/v1", "key=newkey", "model=newmodel"] {
+            assert got.contains(want)
+        }
+        assert !got.contains("old.example")
+        assert !got.contains("oldkey")
+        assert !got.contains("model=old")
+        let found = find_provider("work")
+        assert found is .Some(_)
+        let p = found ?? Provider {}
+        assert p.key == "newkey"
+        assert p.model == "newmodel"
+        assert p.url == "https://new.example/v1"
+    }
+}
+
+test "remove provider key keeps other lines" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let td = cfg_test_setup()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        cfg_test_write("# keep\n[work]\n# inside\nurl=https://work.example/v1\nkey=secret\nmodel=big\n\n[other]\nkey=other-key\nmodel=other-model\n")?
+        remove_provider_key("work")?
+        let got = cfg_test_read()?
+        assert !got.contains("key=secret")
+        for want in ["# keep", "[work]", "# inside", "url=https://work.example/v1", "model=big", "[other]", "key=other-key", "model=other-model"] {
+            assert got.contains(want)
+        }
+        assert cfg_test_mode()?
+        remove_provider_key("absent")?
+        assert cfg_test_read()? != ""
+    }
+}
+
+// ============================================================================
+// Provider registry and key resolution
+// ============================================================================
+
+test "providers builtins order and sections" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let td = cfg_test_setup()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        assert prov_builtins().len() == 5
+        let names = ["opencode", "clinepass", "codex", "supergrok", "openrouter"]
+        let builtins = prov_builtins()
+        for i in 0..names.len() {
+            assert builtins[i].name == names[i]
+            assert builtins[i].builtin
+            assert builtins[i].needs_key
+        }
+        assert builtins[2].wire == "responses"
+        assert builtins[2].oauth
+        assert builtins[3].oauth
+        assert prov_wire("codex") == "responses"
+        assert prov_wire("opencode") == "chat"
+        assert prov_valid_name("work_1") && !prov_valid_name("bad.name") && !prov_valid_name("")
+
+        cfg_test_write("MINI_PROVIDER=openrouter\nMINI_MODEL=file-model\n\n[openrouter]\nkey=stored-or\nmodel=stored-or-model\n\n[clinepass]\nurl=https://cline.example/v1\n\n[alpha]\nurl=https://alpha.example/v1\n\n[zeta]\nurl=https://zeta.example/v1\nkey=z-key\nmodel=z-model\n\n[bad.name]\nurl=https://ignored.example/v1\n")?
+        let all = providers()
+        assert all.len() == prov_builtins().len() + 2
+        for i in 0..names.len() {
+            assert all[i].name == names[i]
+        }
+        assert all[all.len() - 2].name == "alpha"
+        assert all[all.len() - 1].name == "zeta"
+
+        let p = find_provider("openrouter") ?? Provider {}
+        assert p.key == "stored-or"
+        assert p.model == "stored-or-model"
+        assert p.url == OPENROUTER_URL
+        assert p.key_env == "OPENROUTER_API_KEY"
+        assert p.needs_key && p.builtin
+
+        let cp = find_provider("clinepass") ?? Provider {}
+        assert cp.url == "https://cline.example/v1"
+        assert cp.key_env == "CLINE_API_KEY"
+        assert cp.builtin
+
+        let codex = find_provider("codex") ?? Provider {}
+        assert codex.url == CODEX_URL
+        assert codex.oauth && codex.needs_key && codex.builtin
+        assert codex.wire == "responses"
+
+        let grok = find_provider("supergrok") ?? Provider {}
+        assert grok.url == SUPERGROK_URL
+        assert grok.oauth && grok.needs_key && grok.builtin
+
+        let z = find_provider("zeta") ?? Provider {}
+        assert z.url == "https://zeta.example/v1"
+        assert z.key == "z-key"
+        assert z.model == "z-model"
+        assert z.key_env == ""
+        assert !z.needs_key && !z.builtin
+
+        assert find_provider("bad.name").is_none()
+        assert find_provider("nope").is_none()
+    }
+}
+
+test "provider key opencode precedence" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let td = cfg_test_setup()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        cfg_test_write("MINI_API_KEY=top-key\n\n[opencode]\nkey=section-key\n")?
+        cfg_test_write_key("file-key\n")?
+        let oc = find_provider("opencode") ?? Provider {}
+        assert provider_key(oc) == "section-key"
+        std.sys.Env.Test.set("MINI_API_KEY", "env-key")
+        assert provider_key(oc) == "env-key"
+        std.sys.Env.Test.unset("MINI_API_KEY")
+        remove_provider_key("opencode")?
+        let oc2 = find_provider("opencode") ?? Provider {}
+        assert provider_key(oc2) == "top-key"
+        save_setting("MINI_API_KEY", "")?
+        assert provider_key(oc2) == "file-key"
+        std.sys.Fs.remove(cfg_key_path())?
+        assert provider_key(oc2) == ""
+    }
+}
+
+test "provider key legacy custom" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let td = cfg_test_setup()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        cfg_test_write("MINI_BASE_URL=https://legacy.example/v1\nMINI_API_KEY=top-key\n")?
+        cfg_test_write_key("file-key\n")?
+        let p = Provider { name: "custom", key: "section-key" }
+        assert provider_key(p) == "section-key"
+        std.sys.Env.Test.set("MINI_API_KEY", "env-key")
+        let cfg = load_config()?
+        assert cfg.key == "env-key"
+        assert provider_key(p) == "env-key"
+        std.sys.Env.Test.unset("MINI_API_KEY")
+        let cfg2 = load_config()?
+        assert cfg2.key == "top-key"
+        save_setting("MINI_API_KEY", "")?
+        let cfg3 = load_config()?
+        assert cfg3.key == "file-key"
+    }
+}
+
+test "provider key other providers" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let td = cfg_test_setup()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        cfg_test_write("MINI_PROVIDER=openrouter\nMINI_API_KEY=top-key\n\n[openrouter]\nkey=section-key\n")?
+        std.sys.Env.Test.set("MINI_API_KEY", "mini-env-key")
+        std.sys.Env.Test.set("OPENROUTER_API_KEY", "or-env-key")
+        let p = find_provider("openrouter") ?? Provider {}
+        assert provider_key(p) == "section-key"
+        remove_provider_key("openrouter")?
+        let p2 = find_provider("openrouter") ?? Provider {}
+        assert provider_key(p2) == "or-env-key"
+        std.sys.Env.Test.unset("OPENROUTER_API_KEY")
+        assert provider_key(p2) == ""
+        let cfg = Config {}
+        let err = cfg_test_load_into(mut cfg) ?? MiniError.Message { msg: "" }
+        assert cfg_test_is_no_key(err)
+        assert cfg.key == ""
+        assert cfg.provider == "openrouter"
+        std.sys.Env.Test.set("OPENROUTER_API_KEY", "or-env-key")
+        let cfg2 = load_config()?
+        assert cfg2.key == "or-env-key"
+    }
+}
+
+test "provider key oauth and workos token" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let td = cfg_test_setup()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let codex = Provider { name: "codex", oauth: true, needs_key: true, builtin: true }
+        let tok = AuthToken { access_token: "tok-123" }
+        assert provider_key_with(codex, .Some(tok)) == "tok-123"
+        assert provider_key(codex) == ""
+        let cp = find_provider("clinepass") ?? Provider {}
+        assert provider_key_with(cp, .Some(AuthToken { access_token: "plain" })) == "workos:plain"
+        assert provider_key_with(cp, .Some(AuthToken { access_token: "workos:kept" })) == "workos:kept"
+        assert provider_has_saved_auth_with(Provider { name: "codex", oauth: true }, true)
+        assert !provider_has_saved_auth_with(Provider { name: "codex", oauth: true }, false)
+        assert provider_has_saved_auth_with(Provider { name: "x", key: "stored" }, false)
+        assert !provider_has_saved_auth_with(Provider { name: "openrouter" }, true)
+        assert !provider_has_saved_auth(Provider { name: "codex", oauth: true })
+    }
+}
+
+// ============================================================================
+// Env overrides
+// ============================================================================
+
+test "env overrides order" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let td = cfg_test_setup()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        assert env_overrides() == []
+        std.sys.Env.Test.set("MINI_PROVIDER", "openai")
+        assert env_overrides() == ["MINI_PROVIDER"]
+        std.sys.Env.Test.set("MINI_BASE_URL", "https://x/v1")
+        assert env_overrides() == ["MINI_PROVIDER", "MINI_BASE_URL"]
+        std.sys.Env.Test.set("MINI_MODEL", "m")
+        assert env_overrides() == ["MINI_MODEL", "MINI_PROVIDER", "MINI_BASE_URL"]
+    }
+}
+
+// ============================================================================
+// Select model and thinking
+// ============================================================================
+
+test "select model keeps mini api key for opencode" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let td = cfg_test_setup()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        std.sys.Env.Test.set("MINI_API_KEY", "env-key")
+        let cfg = load_config()?
+        assert cfg.key == "env-key"
+        select_model(mut cfg, "opencode/some-model", false)?
+        assert cfg.provider == "opencode"
+        assert cfg.model == "some-model"
+        assert cfg.key == "env-key"
+    }
+}
+
+test "select model does not send mini api key to other provider" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let td = cfg_test_setup()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        std.sys.Env.Test.set("MINI_API_KEY", "open-secret")
+        let cfg = load_config()?
+        assert cfg.key == "open-secret"
+        let err = cfg_test_select_err(mut cfg, "openrouter/some-model", true, .None, think_levels_vec()) ?? MiniError.Message { msg: "" }
+        assert cfg_test_is_no_key(err)
+        assert cfg.provider == "openrouter"
+        assert cfg.model == "some-model"
+        assert cfg.key == ""
+        let got = cfg_test_read()?
+        assert !got.contains("open-secret")
+        let cfg2 = Config {}
+        let err2 = cfg_test_load_into(mut cfg2) ?? MiniError.Message { msg: "" }
+        assert cfg_test_is_no_key(err2)
+        assert cfg2.provider == "openrouter"
+        assert cfg2.key == ""
+    }
+}
+
+test "custom providers need no key legacy" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let td = cfg_test_setup()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        std.sys.Env.Test.set("MINI_BASE_URL", "https://legacy.example/v1")
+        let cfg = load_config()?
+        assert cfg.provider == "custom"
+        assert cfg.key == ""
+        assert cfg_key_error(cfg).is_none()
+    }
+}
+
+test "custom providers need no key section" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let td = cfg_test_setup()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        cfg_test_write("MINI_PROVIDER=work\n\n[work]\nurl=https://llm.example.com/v1\nmodel=big\n")?
+        let cfg = load_config()?
+        assert cfg.provider == "work"
+        assert cfg.key == ""
+        assert cfg_key_error(cfg).is_none()
+        let cfg2 = Config { provider: "opencode", base_url: "u", model: "m", effort: "high", key: "k" }
+        select_model(mut cfg2, "work/big", false)?
+        assert cfg2.key == ""
+    }
+}
+
+test "select model all or nothing" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let td = cfg_test_setup()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        cfg_test_write("# keep\nMINI_MODEL=old\n")?
+        std.sys.Env.Test.set("CLINE_API_KEY", "cp-key")
+        let before = Config { provider: "opencode", base_url: OPENCODE_URL, model: "old", effort: "xhigh", key: "k" }
+        let cfg = before.clone()
+        let file_before = cfg_test_read()?
+        let failed = cfg_test_select_err(mut cfg, "clinepass/gpt-x:max", true, .Some(["low", "high"]), ["off", "low", "high"]).is_some()
+        assert failed
+        assert cfg == before
+        assert cfg_test_read()? == file_before
+    }
+}
+
+test "select model clamps and saves level" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let td = cfg_test_setup()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        std.sys.Env.Test.set("CLINE_API_KEY", "cp-key")
+        let cfg = Config { provider: "opencode", base_url: "u", model: "old", effort: "xhigh", key: "k" }
+        select_model_with(mut cfg, "clinepass/gpt-x", true, .None, .Some(["low", "high", "max"]), ["off", "low", "high", "max"])?
+        assert cfg.provider == "clinepass"
+        assert cfg.model == "gpt-x"
+        assert cfg.effort == "high"
+        let got = cfg_test_read()?
+        for want in ["MINI_PROVIDER=clinepass", "MINI_MODEL=gpt-x", "MINI_EFFORT=high", "model=gpt-x"] {
+            assert got.contains(want)
+        }
+        assert cfg_test_mode()?
+    }
+}
+
+test "select model parsing and provider only" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let td = cfg_test_setup()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        cfg_test_write("[work]\nurl=https://work.example/v1\nkey=abc\nmodel=big-model\n\n[openrouter]\nkey=or-key\nmodel=stored-or\n\n[local]\nurl=http://localhost:11434/v1\n")?
+        std.sys.Env.Test.set("CLINE_API_KEY", "cp-key")
+
+        // bare model
+        let cfg = Config { provider: "opencode", base_url: "u", model: "old", effort: "high", key: "k" }
+        select_model_with(mut cfg, "new-model", false, .None, .None, think_levels_vec())?
+        assert cfg.provider == "opencode"
+        assert cfg.base_url == "u"
+        assert cfg.model == "new-model"
+        assert cfg.effort == "high"
+        assert cfg.key == "k"
+
+        // provider/model
+        let cfg2 = Config { provider: "opencode", base_url: "u", model: "old", effort: "high", key: "k" }
+        select_model_with(mut cfg2, "work/big-model", false, .None, .None, think_levels_vec())?
+        assert cfg2.provider == "work"
+        assert cfg2.base_url == "https://work.example/v1"
+        assert cfg2.model == "big-model"
+        assert cfg2.key == "abc"
+
+        // provider/model:level
+        select_model_with(mut cfg2, "work/big-model:low", false, .None, .None, think_levels_vec())?
+        assert cfg2.model == "big-model"
+        assert cfg2.effort == "low"
+
+        // slash-containing id with colon that is not a level
+        let cfg3 = Config { provider: "opencode", base_url: "u", model: "old", effort: "medium", key: "k" }
+        select_model_with(mut cfg3, "openrouter/deepseek/deepseek-chat:free", false, .None, .None, think_levels_vec())?
+        assert cfg3.provider == "openrouter"
+        assert cfg3.base_url == OPENROUTER_URL
+        assert cfg3.model == "deepseek/deepseek-chat:free"
+        assert cfg3.key == "or-key"
+        assert cfg3.effort == "medium"
+
+        // unknown provider prefix keeps slashes and colon
+        let cfg4 = Config { provider: "opencode", base_url: "u", model: "old", effort: "low", key: "k" }
+        select_model_with(mut cfg4, "meta/llama-3:free", false, .None, .None, think_levels_vec())?
+        assert cfg4.model == "meta/llama-3:free"
+        assert cfg4.provider == "opencode"
+
+        // unknown provider prefix with level
+        select_model_with(mut cfg4, "meta/llama-3:max", false, .None, .None, think_levels_vec())?
+        assert cfg4.model == "meta/llama-3"
+        assert cfg4.effort == "max"
+
+        // none level normalizes to off
+        let cfg5 = Config { provider: "opencode", base_url: "u", model: "old", effort: "high", key: "k" }
+        select_model_with(mut cfg5, "m:none", false, .None, .None, think_levels_vec())?
+        assert cfg5.model == "m"
+        assert cfg5.effort == "off"
+
+        // provider-only uses stored model
+        let cfg6 = Config { provider: "opencode", base_url: "u", model: "old", effort: "high", key: "k" }
+        select_model_with(mut cfg6, "openrouter/", false, .None, .None, think_levels_vec())?
+        assert cfg6.provider == "openrouter"
+        assert cfg6.model == "stored-or"
+        assert cfg6.key == "or-key"
+
+        // provider-only uses default model, legacy key file supplies opencode key
+        cfg_test_write_key("oc-key\n")?
+        let cfg7 = Config { provider: "openai", base_url: "u", model: "old", effort: "high", key: "k" }
+        select_model_with(mut cfg7, "opencode/", false, .None, .None, think_levels_vec())?
+        assert cfg7.provider == "opencode"
+        assert cfg7.model == "deepseek-v4.1-flash"
+        assert cfg7.key == "oc-key"
+
+        // provider-only custom section model
+        let cfg8 = Config { provider: "opencode", base_url: "u", model: "old", effort: "high", key: "k" }
+        select_model_with(mut cfg8, "work/", false, .None, .None, think_levels_vec())?
+        assert cfg8.provider == "work"
+        assert cfg8.model == "big-model"
+
+        // clinepass stored model id with level
+        let cfg9 = Config { provider: "opencode", base_url: "u", model: "old", effort: "low", key: "k" }
+        select_model_with(mut cfg9, "clinepass/cline-pass/glm-5.3:high", false, .None, .None, think_levels_vec())?
+        assert cfg9.provider == "clinepass"
+        assert cfg9.model == "cline-pass/glm-5.3"
+        assert cfg9.effort == "high"
+        assert cfg9.key == "cp-key"
+
+        // provider-only without a stored/default model fails and leaves cfg intact
+        let before = Config { provider: "opencode", base_url: "u", model: "old", effort: "high", key: "k" }
+        let bad = before.clone()
+        let err = cfg_test_select_err(mut bad, "local/", false, .None, think_levels_vec()) ?? MiniError.Message { msg: "" }
+        assert err.text().contains("pick a model")
+        assert bad == before
+
+        // empty model fails
+        let empty = before.clone()
+        let err2 = cfg_test_select_err(mut empty, "   ", false, .None, think_levels_vec())
+        assert err2.is_some()
+        assert empty == before
+    }
+}
+
+test "select model save keeps comments and builtin url omitted" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let td = cfg_test_setup()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        cfg_test_write("# keep\nMINI_PROVIDER=opencode\nMINI_MODEL=old\nMINI_EFFORT=low\n\n[openrouter]\n# section note\nkey=or-key\nmodel=old-model\n")?
+        let cfg = Config { provider: "opencode", base_url: OPENCODE_URL, model: "old", effort: "low", key: "k" }
+        select_model_with(mut cfg, "openrouter/new-model:high", true, .None, .None, think_levels_vec())?
+        assert cfg.provider == "openrouter"
+        assert cfg.model == "new-model"
+        assert cfg.effort == "high"
+        assert cfg.key == "or-key"
+        let got = cfg_test_read()?
+        for want in ["# keep", "# section note", "MINI_PROVIDER=openrouter", "MINI_MODEL=new-model", "MINI_EFFORT=high", "key=or-key", "model=new-model"] {
+            assert got.contains(want)
+        }
+        assert !got.contains("url=")
+        assert cfg_test_mode()?
+    }
+}
+
+test "set thinking validates saves and preserves on failure" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let td = cfg_test_setup()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let cfg = Config { provider: "opencode", base_url: "http://unused", model: "deepseek-v4.1-flash", effort: "high" }
+        for level in THINK_LEVELS {
+            set_thinking_with(mut cfg, level, false, think_levels_vec())?
+            assert cfg.effort == level
+        }
+        set_thinking_with(mut cfg, "none", false, think_levels_vec())?
+        assert cfg.effort == "off"
+
+        cfg.effort = "low"
+        let err = cfg_test_set_thinking_err(mut cfg, "turbo", think_levels_vec()) ?? MiniError.Message { msg: "" }
+        assert err.text() != ""
+        for level in THINK_LEVELS {
+            assert err.text().contains(level)
+        }
+        assert cfg.effort == "low"
+
+        set_thinking_with(mut cfg, "medium", true, think_levels_vec())?
+        assert cfg.effort == "medium"
+        let got = cfg_test_read()?
+        assert got.contains("MINI_EFFORT=medium")
+        assert cfg_test_mode()?
+    }
+}
+
+test "thinking levels model cache helpers and clamping" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let td = cfg_test_setup()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        assert model_levels_with(.Some(["none", "low", "high"])) == ["off", "low", "high"]
+        assert model_levels_with(.None) == think_levels_vec()
+        assert think_is_level("none") && think_is_level("off") && !think_is_level("turbo")
+
+        let cfg = Config { provider: "opencode", base_url: "u", model: "m", effort: "xhigh" }
+        assert think_clamp_with(mut cfg, .Some(["low", "high", "max"]))
+        assert cfg.effort == "high"
+
+        let cfg2 = Config { provider: "opencode", base_url: "u", model: "m", effort: "off" }
+        assert !think_clamp_with(mut cfg2, .Some(["low"]))
+        assert cfg2.effort == "off"
+
+        let cfg3 = Config { provider: "opencode", base_url: "u", model: "m", effort: "xhigh" }
+        assert !think_clamp_with(mut cfg3, .None)
+        assert cfg3.effort == "xhigh"
+    }
+}
+
+test "setting reads env file and default with cache" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let td = cfg_test_setup()?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        cfg_test_write("MINI_MODEL=from-file\nMINI_BASE_URL=file-url\n")?
+        let cache: Option<Map<str, str>> = .None
+        assert setting(mut cache, "MINI_MODEL", "def") == "from-file"
+        assert setting(mut cache, "MINI_BASE_URL", "def") == "file-url"
+        assert setting(mut cache, "MINI_EFFORT", "high") == "high"
+        assert cache is .Some(_)
+        assert setting_env_or_file("MINI_MODEL", "def") == "from-file"
+        std.sys.Env.Test.set("MINI_MODEL", "from-env")
+        assert setting(mut cache, "MINI_MODEL", "def") == "from-env"
+        assert setting_env_or_file("MINI_MODEL", "def") == "from-env"
+    }
+}
+
+test "parse helpers" {
+    assert cfg_header_name("  [provider]  ") is .Some("provider")
+    assert cfg_header_name("[bad.name]") is .Some("bad.name")
+    assert cfg_header_name("not a header") is .None
+    assert cfg_top_kv("  A = b ") is .Some(("A", "b"))
+    assert cfg_top_kv("# comment") is .None
+    assert cfg_top_kv("no equals") is .None
+    assert cfg_section_kv("  URL = https://x/v1 ") is .Some(("url", "https://x/v1"))
+    assert model_default("opencode") == "deepseek-v4.1-flash"
+    assert model_default("clinepass") == "cline-pass/deepseek-v4.1-flash"
+    assert model_default("codex") == "gpt-6.3-astra"
+    assert model_default("supergrok") == "grok-4.7"
+    assert model_default("openrouter") == ""
+    assert think_normalize("none") == "off"
+    assert think_normalize("high") == "high"
+}

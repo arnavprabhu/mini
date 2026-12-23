@@ -1,0 +1,1597 @@
+namespace mini
+
+// ============================================================================
+// LLM API client port of api.go
+// ============================================================================
+
+@derive(Eq)
+pub struct StreamResult {
+    pub text: str = "",
+    pub reason: str = "",
+    pub reason_field: str = "",
+    pub calls: Vec<Call> = [],
+    pub usage: Usage = Usage {},
+}
+
+priv const API_CLINEPASS_URL: str = "https://api.cline.bot/api/v1"
+priv const API_CODEX_URL: str = "https://chatgpt.com/backend-api/codex"
+priv const API_SUPERGROK_URL: str = "https://cli-chat-proxy.grok.com/v1"
+
+priv const API_CODEX_ORIGINATOR: str = "codex_cli_rs"
+priv const API_CODEX_CLIENT_VERSION: str = "0.177.4"
+priv const API_GROK_CLIENT_VERSION: str = "1.0.106"
+
+priv fn api_think_levels() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("off".clone())
+    out.push("minimal".clone())
+    out.push("low".clone())
+    out.push("medium".clone())
+    out.push("high".clone())
+    out.push("xhigh".clone())
+    out.push("max".clone())
+    out.push("ultra".clone())
+    out.push("persistent".clone())
+    out
+}
+
+priv fn api_think_normalize(level: str) -> str {
+    if level == "none" {
+        "off"
+    } else {
+        level.clone()
+    }
+}
+
+// ============================================================================
+// JSON helpers
+// ============================================================================
+
+priv fn api_opt_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(sub) {
+        .Some(sub.to_owned())
+    } else {
+        .None
+    }
+}
+
+priv fn api_get_str(v: std.json.Value, key: str) -> str {
+    j_get_str(v, key)
+}
+
+priv fn api_parse_json_payload(payload: str) -> std.json.Value fails { MiniError } {
+    try {
+        std.json.Value.parse(payload)?
+    } catch {
+        std.json.Bad { .. } => fail err_msg("invalid JSON"),
+    }
+}
+
+priv fn api_find_char(s: str, needle: str, from: u64) -> Option<u64> {
+    try {
+        .Some(s.find_from(needle, from)?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+}
+
+priv fn api_clip(s: str, max: u64) -> str {
+    if s.len() <= max {
+        return s.clone()
+    }
+    let half: u64 = max / 2
+    let bs: [u8] = s
+    let n: u64 = bs.len
+    let head: str = std.text.from_utf8_lossy(bs[0..half])
+    let tail: str = std.text.from_utf8_lossy(bs[n - half..n])
+    let skipped: u64 = n - max
+    let out: str = head
+    out.push("\n…[")
+    out.push_u64(skipped)
+    out.push(" bytes clipped]…\n")
+    out.push(tail)
+    out
+}
+
+// ============================================================================
+// OpenAI Chat Completions SSE parser
+// ============================================================================
+
+pub struct ChatSseState {
+    priv buf: str = "",
+    priv result: StreamResult = StreamResult {},
+    priv done: bool = false,
+}
+
+pub fn chat_sse_new() -> ChatSseState {
+    ChatSseState {
+        buf: "",
+        result: StreamResult { text: "", reason: "", reason_field: "", calls: [], usage: Usage {} },
+        done: false,
+    }
+}
+
+pub fn chat_sse_done(st: ChatSseState) -> bool {
+    st.done
+}
+
+priv fn chat_sse_process_line(
+    mut st: ChatSseState,
+    line: str,
+    on_text: str -> (),
+    on_reason: str -> (),
+) -> () fails { MiniError } {
+    if st.done {
+        return
+    }
+    if !line.starts_with("data:") {
+        return
+    }
+    let payload: str = line[5..line.len()].trim()
+    if payload == "[DONE]" {
+        st.done = true
+        return
+    }
+    let root: std.json.Value = api_parse_json_payload(payload)?
+    if !root.is_object() {
+        fail err_msg("invalid JSON")
+    }
+    if root.get_view("error") is .Some(ev) {
+        if ev.is_object() {
+            let evv: std.json.Value = ev.to_owned()
+            let msg: str = api_get_str(evv, "message")
+            fail MiniError.Message { msg }
+        }
+    }
+    if root.get_view("usage") is .Some(uv) {
+        if uv.is_object() {
+            let uval: std.json.Value = uv.to_owned()
+            st.result.usage.input = j_get_i64(uval, "prompt_tokens")
+            st.result.usage.output = j_get_i64(uval, "completion_tokens")
+            st.result.usage.last_input = j_get_i64(uval, "prompt_tokens")
+            if uval.get_view("prompt_tokens_details") is .Some(pdv) {
+                if pdv.is_object() {
+                    let pd: std.json.Value = pdv.to_owned()
+                    st.result.usage.cached = j_get_i64(pd, "cached_tokens")
+                }
+            }
+        }
+    }
+    if root.get_view("choices") is .Some(cv) {
+        let choices: std.json.Value = cv.to_owned()
+        if choices.is_array() {
+            for i in 0..choices.len() {
+                if choices.at_view(i) is .Some(chv) {
+                    let ch: std.json.Value = chv.to_owned()
+                    if !ch.is_object() {
+                        continue
+                    }
+                    if ch.get_view("delta") is .Some(dv) {
+                        let delta: std.json.Value = dv.to_owned()
+                        if delta.is_object() {
+                            let content: str = api_get_str(delta, "content")
+                            if !content.is_empty() {
+                                st.result.text.push(content)
+                                on_text(content)
+                            }
+                            let rc: str = api_get_str(delta, "reasoning")
+                            if !rc.is_empty() {
+                                st.result.reason.push(rc)
+                                st.result.reason_field = "reasoning"
+                                on_reason(rc)
+                            }
+                            let rcc: str = api_get_str(delta, "reasoning_content")
+                            if !rcc.is_empty() {
+                                st.result.reason.push(rcc)
+                                st.result.reason_field = "reasoning_content"
+                                on_reason(rcc)
+                            }
+                            if delta.get_view("tool_calls") is .Some(tcv) {
+                                let tool_calls: std.json.Value = tcv.to_owned()
+                                if tool_calls.is_array() {
+                                    for j in 0..tool_calls.len() {
+                                        if tool_calls.at_view(j) is .Some(tcvv) {
+                                            let tc: std.json.Value = tcvv.to_owned()
+                                            if !tc.is_object() {
+                                                continue
+                                            }
+                                            let idx_i: i64 = j_get_i64(tc, "index")
+                                            if idx_i < 0 {
+                                                continue
+                                            }
+                                            let idx: u64 = idx_i.to_u64()
+                                            while st.result.calls.len() <= idx {
+                                                st.result.calls.push(Call { id: "", name: "", args: "" })
+                                            }
+                                            let id: str = api_get_str(tc, "id")
+                                            if !id.is_empty() {
+                                                st.result.calls[idx].id = id
+                                            }
+                                            if tc.get_view("function") is .Some(fv) {
+                                                let fnv: std.json.Value = fv.to_owned()
+                                                if fnv.is_object() {
+                                                    let name: str = api_get_str(fnv, "name")
+                                                    if !name.is_empty() {
+                                                        st.result.calls[idx].name = name
+                                                    }
+                                                    let args: str = api_get_str(fnv, "arguments")
+                                                    st.result.calls[idx].args.push(args)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn chat_sse_feed(
+    mut st: ChatSseState,
+    chunk: str,
+    on_text: str -> (),
+    on_reason: str -> (),
+) -> () fails { MiniError } {
+    if st.done || chunk.is_empty() {
+        return
+    }
+    let data: str = st.buf.clone()
+    data.push(chunk)
+    let start: u64 = 0
+    loop {
+        if st.done {
+            break
+        }
+        let nl_opt: Option<u64> = api_find_char(data, "\n", start)
+        if nl_opt is .Some(idx) {
+            let line: str = data[start..idx]
+            chat_sse_process_line(mut st, line, on_text, on_reason)?
+            start = idx + 1
+        } else {
+            break
+        }
+    }
+    if st.done {
+        st.buf = ""
+    } else {
+        let rest: view str = data[start..data.len()]
+        st.buf = rest.to_owned()
+    }
+}
+
+pub fn chat_sse_finish(move st: ChatSseState) -> StreamResult {
+    let ChatSseState { result, .. } = move st
+    result
+}
+
+pub fn parse_stream_sse(
+    data: str,
+    on_text: str -> (),
+    on_reason: str -> (),
+) -> StreamResult fails { MiniError } {
+    let st: ChatSseState = chat_sse_new()
+    chat_sse_feed(mut st, data, on_text, on_reason)?
+    chat_sse_feed(mut st, "\n", on_text, on_reason)?
+    chat_sse_finish(move st)
+}
+
+// ============================================================================
+// Codex Responses API SSE parser
+// ============================================================================
+
+pub struct ResponsesSseState {
+    priv buf: str = "",
+    priv result: StreamResult = StreamResult {},
+    priv by_item: Map<str, u64> = Map.new(),
+    priv by_idx: Map<i64, u64> = Map.new(),
+    priv done: bool = false,
+}
+
+pub fn responses_sse_new() -> ResponsesSseState {
+    ResponsesSseState {
+        buf: "",
+        result: StreamResult { text: "", reason: "", reason_field: "", calls: [], usage: Usage {} },
+        by_item: Map.new(),
+        by_idx: Map.new(),
+        done: false,
+    }
+}
+
+pub fn responses_sse_done(st: ResponsesSseState) -> bool {
+    st.done
+}
+
+priv fn responses_ensure_call(mut st: ResponsesSseState, item_id: str, out_idx: i64) -> u64 {
+    if !item_id.is_empty() {
+        if st.by_item.lookup(item_id) is .Some(i) {
+            return i
+        }
+    }
+    if out_idx >= 0 {
+        if st.by_idx.lookup(out_idx) is .Some(i) {
+            if !item_id.is_empty() {
+                st.by_item.insert(item_id.clone(), i)
+            }
+            return i
+        }
+    }
+    let i: u64 = st.result.calls.len()
+    st.result.calls.push(Call { id: "", name: "", args: "" })
+    if !item_id.is_empty() {
+        st.by_item.insert(item_id.clone(), i)
+    }
+    if out_idx >= 0 {
+        st.by_idx.insert(out_idx, i)
+    }
+    i
+}
+
+priv fn responses_update_call(mut st: ResponsesSseState, item: std.json.Value, out_idx: i64) {
+    let item_id: str = api_get_str(item, "id")
+    let idx: u64 = responses_ensure_call(mut st, item_id, out_idx)
+    let call_id: str = api_get_str(item, "call_id")
+    if !call_id.is_empty() {
+        st.result.calls[idx].id = call_id
+    } else if st.result.calls[idx].id.is_empty() {
+        st.result.calls[idx].id = item_id.clone()
+    }
+    let name: str = api_get_str(item, "name")
+    if !name.is_empty() {
+        st.result.calls[idx].name = name
+    }
+    let args: str = api_get_str(item, "arguments")
+    if !args.is_empty() && st.result.calls[idx].args.is_empty() {
+        st.result.calls[idx].args = args
+    }
+}
+
+priv fn responses_sse_process_line(
+    mut st: ResponsesSseState,
+    line: str,
+    on_text: str -> (),
+    on_reason: str -> (),
+) -> () fails { MiniError } {
+    if st.done {
+        return
+    }
+    if !line.starts_with("data:") {
+        return
+    }
+    let payload: str = line[5..line.len()].trim()
+    if payload.is_empty() {
+        return
+    }
+    if payload == "[DONE]" {
+        st.done = true
+        return
+    }
+    let root: std.json.Value = api_parse_json_payload(payload)?
+    if !root.is_object() {
+        fail err_msg("invalid JSON")
+    }
+    let typ: str = api_get_str(root, "type")
+    let delta: str = api_get_str(root, "delta")
+    let item_id: str = api_get_str(root, "item_id")
+    let out_idx: i64 = if root.get_view("output_index") is .Some(ov) {
+        let oi: std.json.Value = ov.to_owned()
+        if oi.as_i64() is .Some(n) {
+            n
+        } else if oi.as_f64() is .Some(f) {
+            f.to_i64()
+        } else {
+            -1
+        }
+    } else {
+        -1
+    }
+    if typ == "response.output_text.delta" {
+        if !delta.is_empty() {
+            st.result.text.push(delta)
+            on_text(delta)
+        }
+    } else if typ == "response.reasoning_summary_text.delta" || typ == "response.reasoning_text.delta" {
+        if !delta.is_empty() {
+            st.result.reason.push(delta)
+            st.result.reason_field = "reasoning"
+            on_reason(delta)
+        }
+    } else if typ == "response.output_item.added" {
+        if root.get_view("item") is .Some(iv) {
+            let item: std.json.Value = iv.to_owned()
+            if item.is_object() && api_get_str(item, "type") == "function_call" {
+                responses_update_call(mut st, item, out_idx)
+            }
+        }
+    } else if typ == "response.function_call_arguments.delta" {
+        if !delta.is_empty() {
+            let idx: u64 = responses_ensure_call(mut st, item_id, out_idx)
+            st.result.calls[idx].args.push(delta)
+        }
+    } else if typ == "response.function_call_arguments.done" {
+        let args: str = api_get_str(root, "arguments")
+        if !args.is_empty() {
+            let idx: u64 = responses_ensure_call(mut st, item_id, out_idx)
+            if st.result.calls[idx].args.is_empty() {
+                st.result.calls[idx].args = args
+            }
+        }
+    } else if typ == "response.output_item.done" {
+        if root.get_view("item") is .Some(iv) {
+            let item: std.json.Value = iv.to_owned()
+            if item.is_object() && api_get_str(item, "type") == "function_call" {
+                responses_update_call(mut st, item, out_idx)
+            }
+        }
+    } else if typ == "response.completed" || typ == "response.incomplete" {
+        if root.get_view("response") is .Some(rv) {
+            let resp: std.json.Value = rv.to_owned()
+            if resp.is_object() {
+                if resp.get_view("usage") is .Some(uv) {
+                    if uv.is_object() {
+                        let uval: std.json.Value = uv.to_owned()
+                        let input_tokens: i64 = j_get_i64(uval, "input_tokens")
+                        st.result.usage.input = input_tokens
+                        st.result.usage.output = j_get_i64(uval, "output_tokens")
+                        st.result.usage.last_input = input_tokens
+                        if uval.get_view("input_tokens_details") is .Some(dv) {
+                            if dv.is_object() {
+                                let details: std.json.Value = dv.to_owned()
+                                st.result.usage.cached = j_get_i64(details, "cached_tokens")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if typ == "response.failed" {
+        let msg: str = "response failed"
+        if root.get_view("response") is .Some(rv) {
+            let resp: std.json.Value = rv.to_owned()
+            if resp.is_object() {
+                if resp.get_view("error") is .Some(ev) {
+                    let errv: std.json.Value = ev.to_owned()
+                    if errv.is_object() {
+                        let m: str = api_get_str(errv, "message")
+                        if !m.is_empty() {
+                            msg = m
+                        }
+                    }
+                }
+            }
+        }
+        fail MiniError.Message { msg }
+    } else if typ == "error" {
+        let msg: str = api_get_str(root, "message")
+        if msg.is_empty() {
+            if root.get_view("error") is .Some(ev) {
+                let errv: std.json.Value = ev.to_owned()
+                if errv.is_object() {
+                    let m: str = api_get_str(errv, "message")
+                    if !m.is_empty() {
+                        msg = m
+                    }
+                }
+            }
+        }
+        if msg.is_empty() {
+            msg = "stream error"
+        }
+        fail MiniError.Message { msg }
+    }
+}
+
+pub fn responses_sse_feed(
+    mut st: ResponsesSseState,
+    chunk: str,
+    on_text: str -> (),
+    on_reason: str -> (),
+) -> () fails { MiniError } {
+    if st.done || chunk.is_empty() {
+        return
+    }
+    let data: str = st.buf.clone()
+    data.push(chunk)
+    let start: u64 = 0
+    loop {
+        if st.done {
+            break
+        }
+        let nl_opt: Option<u64> = api_find_char(data, "\n", start)
+        if nl_opt is .Some(idx) {
+            let line: str = data[start..idx]
+            responses_sse_process_line(mut st, line, on_text, on_reason)?
+            start = idx + 1
+        } else {
+            break
+        }
+    }
+    if st.done {
+        st.buf = ""
+    } else {
+        let rest: view str = data[start..data.len()]
+        st.buf = rest.to_owned()
+    }
+}
+
+pub fn responses_sse_finish(move st: ResponsesSseState) -> StreamResult {
+    let ResponsesSseState { result, .. } = move st
+    result
+}
+
+pub fn parse_responses_stream_sse(
+    data: str,
+    on_text: str -> (),
+    on_reason: str -> (),
+) -> StreamResult fails { MiniError } {
+    let st: ResponsesSseState = responses_sse_new()
+    responses_sse_feed(mut st, data, on_text, on_reason)?
+    responses_sse_feed(mut st, "\n", on_text, on_reason)?
+    responses_sse_finish(move st)
+}
+
+// ============================================================================
+// Model catalogs and caching
+// ============================================================================
+
+pub fn clinepass_default_models() -> Vec<ModelInfo> {
+    [
+        ModelInfo { id: "cline-pass/deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash", levels: [] },
+        ModelInfo { id: "cline-pass/deepseek-v4-pro", name: "DeepSeek V4 Pro", levels: [] },
+        ModelInfo { id: "cline-pass/glm-5.3", name: "GLM-5.3", levels: [] },
+        ModelInfo { id: "cline-pass/glm-5.3-flash", name: "GLM-5.3 Flash", levels: [] },
+        ModelInfo { id: "cline-pass/kimi-k3.1-pro", name: "Kimi K3.1 Pro", levels: [] },
+        ModelInfo { id: "cline-pass/kimi-k3", name: "Kimi K3", levels: [] },
+        ModelInfo { id: "cline-pass/minimax-m3", name: "MiniMax-M3", levels: [] },
+        ModelInfo { id: "cline-pass/minimax-m3.1-flash", name: "MiniMax-M3.1-Flash", levels: [] },
+        ModelInfo { id: "cline-pass/mimo-v2.6-pro", name: "MiMo-V2.6-Pro", levels: [] },
+        ModelInfo { id: "cline-pass/mimo-v2.6-flash", name: "MiMo-V2.6-Flash", levels: [] },
+        ModelInfo { id: "cline-pass/qwen3.8-max", name: "Qwen3.8 Max", levels: [] },
+        ModelInfo { id: "cline-pass/qwen3.7-max", name: "Qwen3.7 Max", levels: [] },
+        ModelInfo { id: "cline-pass/qwen3.7-plus", name: "Qwen3.7 Plus", levels: [] },
+        ModelInfo { id: "cline-pass/muse-spark-1.3-contributor", name: "Muse Spark 1.3 Contributor", levels: [] },
+    ]
+}
+
+pub fn codex_default_models() -> Vec<ModelInfo> {
+    [
+        ModelInfo { id: "gpt-6.3-astra", name: "GPT-6.3 Astra", levels: ["low", "medium", "high", "xhigh", "max"] },
+        ModelInfo { id: "gpt-6.2-sol", name: "GPT-6.2 Sol", levels: ["low", "medium", "high", "xhigh", "max"] },
+        ModelInfo { id: "gpt-6.1-terra", name: "GPT-6.1 Terra", levels: ["low", "medium", "high", "xhigh", "max"] },
+        ModelInfo { id: "gpt-6-luna", name: "GPT-6 Luna", levels: ["low", "medium", "high", "max"] },
+        ModelInfo { id: "gpt-5.4", name: "GPT-5.4", levels: ["low", "medium", "high", "xhigh"] },
+        ModelInfo { id: "gpt-5.3-codex", name: "GPT-5.3 Codex", levels: ["low", "medium", "high", "xhigh"] },
+    ]
+}
+
+pub fn supergrok_default_models() -> Vec<ModelInfo> {
+    [
+        ModelInfo { id: "grok-4.7", name: "Grok 4.7", levels: [] },
+        ModelInfo { id: "grok-4.6", name: "Grok 4.6", levels: [] },
+        ModelInfo { id: "grok-4.5", name: "Grok 4.5", levels: [] },
+        ModelInfo { id: "grok-4.3", name: "Grok 4.3", levels: [] },
+    ]
+}
+
+pub fn fallback_models(cfg: Config) -> Vec<ModelInfo> {
+    if cfg.provider == "clinepass" && cfg.base_url == API_CLINEPASS_URL {
+        clinepass_default_models()
+    } else if cfg.provider == "codex" && cfg.base_url == API_CODEX_URL {
+        codex_default_models()
+    } else if cfg.provider == "supergrok" && cfg.base_url == API_SUPERGROK_URL {
+        supergrok_default_models()
+    } else {
+        []
+    }
+}
+
+pub fn parse_reasoning_levels(raw: Vec<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in raw {
+        if item.is_str() {
+            let s: str = (item.as_str() ?? "").trim()
+            if !s.is_empty() {
+                out.push(s)
+            }
+        } else if item.is_object() {
+            let s: str = api_get_str(item, "effort").trim()
+            if !s.is_empty() {
+                out.push(s)
+            }
+        }
+    }
+    out
+}
+
+pub fn model_cache_key(cfg: Config) -> str {
+    let key: str = cfg.provider.clone()
+    key.push("|")
+    key.push(cfg.base_url)
+    key
+}
+
+priv fn api_cache_models(cfg: Config, cache: Map<str, Vec<ModelInfo>>) -> Option<Vec<ModelInfo>> {
+    let key: str = model_cache_key(cfg)
+    if cache.lookup(key) is .Some(models) {
+        return .Some(models)
+    }
+    // Also accept a cache populated directly under the base URL.
+    if cache.lookup(cfg.base_url.clone()) is .Some(models) {
+        return .Some(models)
+    }
+    .None
+}
+
+pub fn model_cached_ids(cfg: Config, cache: Map<str, Vec<ModelInfo>>) -> Vec<str> {
+    let ids: Vec<str> = []
+    if api_cache_models(cfg, cache) is .Some(models) {
+        for i in 0..models.len() {
+            ids.push(models[i].id.clone())
+        }
+    }
+    ids
+}
+
+pub fn model_cached_levels(cfg: Config, cache: Map<str, Vec<ModelInfo>>) -> Option<Vec<str>> {
+    if api_cache_models(cfg, cache) is .Some(models) {
+        for i in 0..models.len() {
+            if models[i].id == cfg.model && !models[i].levels.is_empty() {
+                return .Some(models[i].levels.clone())
+            }
+        }
+    }
+    .None
+}
+
+pub fn model_levels(cfg: Config, cache: Map<str, Vec<ModelInfo>>) -> Vec<str> {
+    if model_cached_levels(cfg, cache) is .Some(levels) {
+        let out: Vec<str> = []
+        out.push("off".clone())
+        for l in levels {
+            if api_think_normalize(l) != "off" {
+                out.push(l.clone())
+            }
+        }
+        out
+    } else {
+        api_think_levels()
+    }
+}
+
+priv fn api_env_value(name: str) -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var(name)
+}
+
+priv fn api_read_all_body(mut body: http.BodyHandle, max_bytes: u64) -> Vec<u8> needs { http.Client } fails { MiniError } {
+    let out: Vec<u8> = []
+    loop {
+        let remaining: u64 = if out.len() >= max_bytes { 0 } else { max_bytes - out.len() }
+        if remaining == 0 {
+            break
+        }
+        let chunk_res: Result<http.ClientBodyChunk, http.ClientError> = try {
+            .Ok(http.Client.read_body(mut body, remaining)?)
+        } catch {
+            err => .Err(err)
+        }
+        match chunk_res {
+            .Ok(chunk) => {
+                if !chunk.data.is_empty() {
+                    out.push_bytes(chunk.data.view_of())
+                }
+                if chunk.done || chunk.data.is_empty() {
+                    break
+                }
+            },
+            .Err(err) => fail err_msg(http.ClientError.describe(err)),
+        }
+    }
+    out
+}
+
+pub fn list_models(
+    cfg: Config,
+    account_id: str,
+    mut cache: Map<str, Vec<ModelInfo>>,
+) -> Vec<ModelInfo> needs { http.Client, std.sys.Env } fails { MiniError } {
+    let endpoint: str = cfg.base_url.clone()
+    endpoint.push("/models")
+    if cfg.provider == "codex" {
+        let ver: str = API_CODEX_CLIENT_VERSION.clone()
+        if api_env_value("MINI_CODEX_VERSION") is .Some(v) {
+            if !v.is_empty() {
+                ver = v
+            }
+        }
+        endpoint.push("?client_version=")
+        endpoint.push(ver)
+    }
+    let req0: http.ClientRequest = http.ClientRequest.get(endpoint)
+    let req1: http.ClientRequest = apply_provider_headers(req0, cfg, cfg.key, account_id)?
+    let req: http.ClientRequest = req1
+        .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 15_000, total_ms: 15_000, idle_ms: 15_000 })
+
+    let open_res: Result<http.OpenedResponse, http.ClientError> = try {
+        .Ok(http.Client.open(req)?)
+    } catch {
+        err => .Err(err)
+    }
+    let opened: http.OpenedResponse = match open_res {
+        .Ok(o) => o,
+        .Err(err) => fail err_msg(http.ClientError.describe(err)),
+    }
+    let (status, _headers, body): (u16, http.ClientHeaders, http.BodyHandle) =
+        http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+
+    if status == 404u16 {
+        let fb: Vec<ModelInfo> = fallback_models(cfg)
+        if !fb.is_empty() {
+            cache.insert(model_cache_key(cfg), fb.clone())
+            return fb
+        }
+    }
+    if status != 200u16 {
+        let raw: Vec<u8> = try { api_read_all_body(mut body, 200u64)? } catch {
+            _ => [],
+        }
+        let body_text: str = std.text.from_utf8_lossy(raw.view_of())
+        let msg: str = "HTTP "
+        msg.push_u64(status.to_u64())
+        msg.push(": ")
+        msg.push(body_text)
+        fail err_msg(msg)
+    }
+
+    let raw_body: Vec<u8> = api_read_all_body(mut body, 16_777_216u64)?
+    let text: str = try {
+        std.text.from_utf8_slice(raw_body.view_of())?
+    } catch {
+        std.Malformed { .. } => fail err_msg("invalid JSON"),
+    }
+    let root: std.json.Value = api_parse_json_payload(text)?
+    if !root.is_object() {
+        fail err_msg("invalid JSON")
+    }
+
+    let models: Vec<ModelInfo> = []
+
+    if root.get_view("data") is .Some(dv) {
+        let data: std.json.Value = dv.to_owned()
+        if data.is_array() {
+            for i in 0..data.len() {
+                if data.at_view(i) is .Some(itemv) {
+                    let item: std.json.Value = itemv.to_owned()
+                    if !item.is_object() {
+                        continue
+                    }
+                    let id: str = api_get_str(item, "id")
+                    if id.is_empty() {
+                        continue
+                    }
+                    let name: str = api_get_str(item, "name")
+                    let levels: Vec<str> = []
+                    if item.get_view("capabilities") is .Some(capv) {
+                        let caps: std.json.Value = capv.to_owned()
+                        if caps.is_object() {
+                            if caps.get_view("reasoning") is .Some(rv) {
+                                let reasoning: std.json.Value = rv.to_owned()
+                                if reasoning.is_object() {
+                                    if reasoning.get_view("effort") is .Some(ev) {
+                                        let effort: std.json.Value = ev.to_owned()
+                                        if effort.is_array() {
+                                            for j in 0..effort.len() {
+                                                if effort.at_view(j) is .Some(lv) {
+                                                    let lstr: str = (lv.as_str() ?? "").trim()
+                                                    if !lstr.is_empty() {
+                                                        levels.push(lstr)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    models.push(ModelInfo { id, name, levels })
+                }
+            }
+        }
+    }
+
+    let codex_visible: Vec<ModelInfo> = []
+    let codex_all: Vec<ModelInfo> = []
+    if root.get_view("models") is .Some(mv) {
+        let codex_models: std.json.Value = mv.to_owned()
+        if codex_models.is_array() {
+            for i in 0..codex_models.len() {
+                if codex_models.at_view(i) is .Some(miv) {
+                    let m: std.json.Value = miv.to_owned()
+                    if !m.is_object() {
+                        continue
+                    }
+                    let id: str = api_get_str(m, "slug")
+                    if id.is_empty() {
+                        id = api_get_str(m, "id")
+                    }
+                    if id.is_empty() {
+                        continue
+                    }
+                    let name: str = api_get_str(m, "display_name")
+                    if name.is_empty() {
+                        name = api_get_str(m, "name")
+                    }
+                    let levels: Vec<str> = if m.get_view("supported_reasoning_levels") is .Some(slv) {
+                        let raw_levels: std.json.Value = slv.to_owned()
+                        let levels_vec: Vec<std.json.Value> = []
+                        if raw_levels.is_array() {
+                            for j in 0..raw_levels.len() {
+                                if raw_levels.at_view(j) is .Some(lv) {
+                                    levels_vec.push(lv.to_owned())
+                                }
+                            }
+                        }
+                        parse_reasoning_levels(levels_vec)
+                    } else {
+                        []
+                    };
+                    let info: ModelInfo = ModelInfo { id, name, levels }
+                    let visibility: str = api_get_str(m, "visibility")
+                    codex_all.push(info.clone())
+                    if visibility != "hide" {
+                        codex_visible.push(info)
+                    }
+                }
+            }
+        }
+    }
+    if !codex_visible.is_empty() {
+        for m in codex_visible {
+            models.push(m.clone())
+        }
+    } else {
+        for m in codex_all {
+            models.push(m.clone())
+        }
+    }
+
+    if cfg.provider == "clinepass" {
+        let cp: Vec<ModelInfo> = []
+        for m in models {
+            if m.id.starts_with("cline-pass/") {
+                cp.push(m.clone())
+            }
+        }
+        if !cp.is_empty() {
+            let out = cp
+            cache.insert(model_cache_key(cfg), out.clone())
+            return out
+        } else {
+            let fb: Vec<ModelInfo> = fallback_models(cfg)
+            if !fb.is_empty() {
+                cache.insert(model_cache_key(cfg), fb.clone())
+                return fb
+            }
+        }
+    } else if models.is_empty() {
+        let fb: Vec<ModelInfo> = fallback_models(cfg)
+        if !fb.is_empty() {
+            cache.insert(model_cache_key(cfg), fb.clone())
+            return fb
+        }
+    }
+
+    cache.insert(model_cache_key(cfg), models.clone())
+    models
+}
+
+// ============================================================================
+// Tool schemas
+// ============================================================================
+
+pub fn tool_params_schema(t: ToolDef) -> std.json.Value {
+    if t.raw_schema is .Some(schema) {
+        return schema.clone()
+    }
+    let props: Vec<(str, std.json.Value)> = []
+    let req: Vec<std.json.Value> = []
+    for p in t.params {
+        let prop: std.json.Value = j_obj([
+            ("type", j_str(p.typ)),
+            ("description", j_str(p.desc)),
+        ])
+        props.push((p.name.clone(), prop))
+        if p.req {
+            req.push(j_str(p.name))
+        }
+    }
+    let req_val: std.json.Value = if req.is_empty() {
+        j_null()
+    } else {
+        j_list(move req)
+    }
+    j_obj([
+        ("type", j_str("object")),
+        ("properties", j_obj(move props)),
+        ("required", req_val),
+    ])
+}
+
+pub fn tool_schemas_for(list: Vec<ToolDef>) -> Vec<std.json.Value> {
+    let schemas: Vec<std.json.Value> = []
+    for t in list {
+        let fn_obj: std.json.Value = j_obj([
+            ("name", j_str(t.name)),
+            ("description", j_str(t.desc)),
+            ("parameters", tool_params_schema(t)),
+        ])
+        schemas.push(j_obj([
+            ("type", j_str("function")),
+            ("function", fn_obj),
+        ]))
+    }
+    schemas
+}
+
+pub fn responses_tool_schemas_for(list: Vec<ToolDef>) -> Vec<std.json.Value> {
+    let schemas: Vec<std.json.Value> = []
+    for t in list {
+        schemas.push(j_obj([
+            ("type", j_str("function")),
+            ("name", j_str(t.name)),
+            ("description", j_str(t.desc)),
+            ("parameters", tool_params_schema(t)),
+        ]))
+    }
+    schemas
+}
+
+// ============================================================================
+// Prompt caching hints
+// ============================================================================
+
+pub fn needs_cache_control(cfg: Config) -> bool {
+    let m: str = ascii_lower(cfg.model)
+    if m.contains("claude") || m.contains("anthropic") {
+        return true
+    }
+    cfg.provider == "openrouter" && m.contains("gemini")
+}
+
+pub fn with_cache_breakpoint(msg: std.json.Value) -> (std.json.Value, bool) {
+    let cc: std.json.Value = j_obj([("type", j_str("ephemeral"))])
+    if msg.get_view("content") is .Some(cv) {
+        let content: std.json.Value = cv.to_owned()
+        if content.is_str() {
+            let v: str = content.as_str() ?? ""
+            if v.is_empty() {
+                return (msg.clone(), false)
+            }
+            let part: std.json.Value = j_obj([
+                ("type", j_str("text")),
+                ("text", j_str(v)),
+                ("cache_control", cc.clone()),
+            ])
+            let parts: Vec<std.json.Value> = [part]
+            return (j_set(msg.clone(), "content", j_list(move parts)), true)
+        } else if content.is_array() {
+            if content.len() == 0 {
+                return (msg.clone(), false)
+            }
+            let last_idx: u64 = content.len() - 1
+            if content.at_view(last_idx) is .Some(lastv) {
+                if !lastv.is_object() {
+                    return (msg.clone(), false)
+                }
+                let parts: Vec<std.json.Value> = []
+                for i in 0..content.len() {
+                    if content.at_view(i) is .Some(iv) {
+                        if i == last_idx {
+                            let updated: std.json.Value = j_set(iv.to_owned(), "cache_control", cc.clone())
+                            parts.push(updated)
+                        } else {
+                            parts.push(iv.to_owned())
+                        }
+                    }
+                }
+                return (j_set(msg.clone(), "content", j_list(move parts)), true)
+            }
+        }
+    }
+    (msg.clone(), false)
+}
+
+pub fn apply_cache_control(cfg: Config, msgs: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    if !needs_cache_control(cfg) || msgs.is_empty() {
+        return msgs.clone()
+    }
+    let out: Vec<std.json.Value> = msgs.clone()
+    if j_get_str(out[0], "role") == "system" {
+        let (cp, ok): (std.json.Value, bool) = with_cache_breakpoint(out[0].clone())
+        if ok {
+            out[0] = cp
+        }
+    }
+    if out.len() >= 3u64 {
+        let i: u64 = out.len() - 2
+        loop {
+            if i < 1u64 {
+                break
+            }
+            let (cp, ok): (std.json.Value, bool) = with_cache_breakpoint(out[i].clone())
+            if ok {
+                out[i] = cp
+                break
+            }
+            if i == 1u64 {
+                break
+            }
+            i -= 1
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Request body builders
+// ============================================================================
+
+pub fn messages_for(history: Vec<std.json.Value>, system_prompt: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    out.push(j_obj([
+        ("role", j_str("system")),
+        ("content", j_str(system_prompt)),
+    ]))
+    for h in history {
+        out.push(h.clone())
+    }
+    out
+}
+
+pub fn chat_body(
+    cfg: Config,
+    msgs: Vec<std.json.Value>,
+    schemas: Vec<std.json.Value>,
+    tool_choice: str,
+) -> std.json.Value {
+    let body: std.json.Value = j_obj([
+        ("model", j_str(cfg.model)),
+        ("messages", j_list(apply_cache_control(cfg, msgs))),
+        ("stream", j_bool(true)),
+        ("stream_options", j_obj([("include_usage", j_bool(true))])),
+    ])
+    if !schemas.is_empty() {
+        body = j_set(body, "tools", j_list(schemas.clone()))
+    }
+    if !tool_choice.is_empty() {
+        body = j_set(body, "tool_choice", j_str(tool_choice))
+    }
+    if cfg.effort != "none" && cfg.effort != "off" {
+        body = j_set(body, "reasoning_effort", j_str(cfg.effort))
+    }
+    body
+}
+
+pub fn responses_extract_calls(v: std.json.Value) -> Vec<Call> {
+    let out: Vec<Call> = []
+    if v.is_array() {
+        for i in 0..v.len() {
+            if v.at_view(i) is .Some(itemv) {
+                let item: std.json.Value = itemv.to_owned()
+                if !item.is_object() {
+                    continue
+                }
+                let id: str = api_get_str(item, "id")
+                let name: str = if item.get_view("function") is .Some(fv) {
+                    let fnv: std.json.Value = fv.to_owned()
+                    if fnv.is_object() {
+                        api_get_str(fnv, "name")
+                    } else {
+                        ""
+                    }
+                } else {
+                    ""
+                };
+                let args: str = if item.get_view("function") is .Some(fv) {
+                    let fnv: std.json.Value = fv.to_owned()
+                    if fnv.is_object() {
+                        api_get_str(fnv, "arguments")
+                    } else {
+                        ""
+                    }
+                } else {
+                    ""
+                };
+                if !name.is_empty() {
+                    out.push(Call { id, name, args })
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn responses_input(msgs: Vec<std.json.Value>) -> (str, Vec<std.json.Value>) {
+    let inst: Vec<str> = []
+    let input: Vec<std.json.Value> = []
+    for m in msgs {
+        let role: str = api_get_str(m, "role")
+        let content: str = api_get_str(m, "content")
+        if role == "system" {
+            if !content.is_empty() {
+                inst.push(content.clone())
+            }
+        } else if role == "user" {
+            let parts: Vec<std.json.Value> = []
+            if m.get_view("content") is .Some(cv) {
+                let content_val: std.json.Value = cv.to_owned()
+                if content_val.is_str() {
+                    let text: str = content_val.as_str() ?? ""
+                    parts.push(j_obj([
+                        ("type", j_str("input_text")),
+                        ("text", j_str(text)),
+                    ]))
+                } else if content_val.is_array() {
+                    for j in 0..content_val.len() {
+                        if content_val.at_view(j) is .Some(pv) {
+                            let pm: std.json.Value = pv.to_owned()
+                            if !pm.is_object() {
+                                continue
+                            }
+                            let ptype: str = api_get_str(pm, "type")
+                            if ptype == "text" {
+                                parts.push(j_obj([
+                                    ("type", j_str("input_text")),
+                                    ("text", j_str(api_get_str(pm, "text"))),
+                                ]))
+                            } else if ptype == "image_url" {
+                                if pm.get_view("image_url") is .Some(iuv) {
+                                    let iu: std.json.Value = iuv.to_owned()
+                                    if iu.is_object() {
+                                        let url: str = api_get_str(iu, "url")
+                                        if !url.is_empty() {
+                                            parts.push(j_obj([
+                                                ("type", j_str("input_image")),
+                                                ("image_url", j_str(url)),
+                                            ]))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if parts.is_empty() {
+                parts.push(j_obj([
+                    ("type", j_str("input_text")),
+                    ("text", j_str(content)),
+                ]))
+            }
+            input.push(j_obj([
+                ("role", j_str("user")),
+                ("content", j_list(move parts)),
+            ]))
+        } else if role == "assistant" {
+            if !content.is_empty() {
+                let text_part: std.json.Value = j_obj([
+                    ("type", j_str("output_text")),
+                    ("text", j_str(content)),
+                ])
+                let content_list: Vec<std.json.Value> = [text_part]
+                input.push(j_obj([
+                    ("type", j_str("message")),
+                    ("role", j_str("assistant")),
+                    ("content", j_list(move content_list)),
+                ]))
+            }
+            if m.get_view("tool_calls") is .Some(tcv) {
+                let tcv_owned: std.json.Value = tcv.to_owned()
+                let calls: Vec<Call> = responses_extract_calls(tcv_owned)
+                for tc in calls {
+                    input.push(j_obj([
+                        ("type", j_str("function_call")),
+                        ("call_id", j_str(tc.id)),
+                        ("name", j_str(tc.name)),
+                        ("arguments", j_str(tc.args)),
+                    ]))
+                }
+            }
+        } else if role == "tool" {
+            let call_id: str = api_get_str(m, "tool_call_id")
+            input.push(j_obj([
+                ("type", j_str("function_call_output")),
+                ("call_id", j_str(call_id)),
+                ("output", j_str(content)),
+            ]))
+        }
+    }
+    (std.text.join(inst, "\n\n"), input)
+}
+
+priv fn responses_body_with_instructions(
+    cfg: Config,
+    msgs: Vec<std.json.Value>,
+    schemas: Vec<std.json.Value>,
+    tool_choice: str,
+    fallback_instructions: str,
+) -> std.json.Value {
+    let (raw_instructions, input): (str, Vec<std.json.Value>) = responses_input(msgs)
+    let instructions: str = if raw_instructions.is_empty() {
+        fallback_instructions.clone()
+    } else {
+        raw_instructions
+    }
+    let body: std.json.Value = j_obj([
+        ("model", j_str(cfg.model)),
+        ("instructions", j_str(instructions)),
+        ("input", j_list(input)),
+        ("stream", j_bool(true)),
+        ("store", j_bool(false)),
+        ("parallel_tool_calls", j_bool(true)),
+    ])
+    if !schemas.is_empty() {
+        body = j_set(body, "tools", j_list(schemas.clone()))
+    }
+    if !tool_choice.is_empty() {
+        body = j_set(body, "tool_choice", j_str(tool_choice))
+    } else if !schemas.is_empty() {
+        body = j_set(body, "tool_choice", j_str("auto"))
+    }
+    if cfg.effort != "none" && cfg.effort != "off" {
+        body = j_set(body, "reasoning", j_obj([
+            ("effort", j_str(cfg.effort)),
+            ("summary", j_str("auto")),
+        ]))
+        let include: Vec<std.json.Value> = [j_str("reasoning.encrypted_content")]
+        body = j_set(body, "include", j_list(move include))
+    }
+    body
+}
+
+pub fn responses_body(
+    cfg: Config,
+    msgs: Vec<std.json.Value>,
+    schemas: Vec<std.json.Value>,
+    tool_choice: str,
+) -> std.json.Value {
+    responses_body_with_instructions(cfg, msgs, schemas, tool_choice, "")
+}
+
+// ============================================================================
+// Provider headers
+// ============================================================================
+
+priv fn api_req_header(
+    move req: http.ClientRequest,
+    name: str,
+    value: str,
+) -> http.ClientRequest fails { MiniError } {
+    try {
+        req.with_header(name, value)?
+    } catch {
+        _ => fail err_msg("invalid header: $name"),
+    }
+}
+
+pub fn apply_provider_headers(
+    move req: http.ClientRequest,
+    cfg: Config,
+    key: str,
+    account_id: str,
+) -> http.ClientRequest needs { std.sys.Env } fails { MiniError } {
+    let r: http.ClientRequest = move req
+    if !key.is_empty() {
+        r = api_req_header(move r, "Authorization", "Bearer $key")?
+    }
+    r = api_req_header(move r, "User-Agent", "mini/$VERSION")?
+    if cfg.provider == "opencode" {
+        r = api_req_header(move r, "X-Title", "mini")?
+        if !cfg.session.is_empty() {
+            r = api_req_header(move r, "x-opencode-session", cfg.session)?
+        }
+    } else if cfg.provider == "clinepass" {
+        r = api_req_header(move r, "X-Title", "mini")?
+        r = api_req_header(move r, "X-Response-Format", "openai")?
+    } else if cfg.provider == "codex" {
+        if !account_id.is_empty() {
+            r = api_req_header(move r, "ChatGPT-Account-Id", account_id)?
+        }
+        r = api_req_header(move r, "OpenAI-Beta", "responses=experimental")?
+        r = api_req_header(move r, "originator", API_CODEX_ORIGINATOR)?
+        if !cfg.session.is_empty() {
+            r = api_req_header(move r, "session_id", cfg.session)?
+        }
+    } else if cfg.provider == "supergrok" {
+        let ver: str = API_GROK_CLIENT_VERSION.clone()
+        if api_env_value("MINI_GROK_VERSION") is .Some(v) {
+            if !v.is_empty() {
+                ver = v
+            }
+        }
+        r = api_req_header(move r, "x-grok-client-identifier", "grok-shell")?
+        r = api_req_header(move r, "x-grok-client-version", ver)?
+        r = api_req_header(move r, "User-Agent", "xai-grok-cli")?
+    } else if cfg.provider == "openrouter" {
+        r = api_req_header(move r, "X-Title", "mini")?
+        r = api_req_header(move r, "HTTP-Referer", "https://github.com/arnavprabhu/mini")?
+    } else {
+        r = api_req_header(move r, "X-Title", "mini")?
+    }
+    r
+}
+
+// ============================================================================
+// Live HTTP streaming
+// ============================================================================
+
+priv enum ApiStreamAttempt {
+    Done { result: StreamResult },
+    Retry { err: MiniError },
+    FastFail { err: MiniError },
+}
+
+priv fn api_utf8_take(pending: Vec<u8>) -> (str, Vec<u8>) {
+    let n: u64 = pending.len()
+    for tail in 0..=3u64 {
+        if tail > n {
+            break
+        }
+        let upto: u64 = n - tail
+        let decoded: Option<str> = try {
+            .Some(std.text.from_utf8_slice(pending.view_of()[0..upto])?)
+        } catch {
+            std.Malformed { .. } => .None
+        }
+        if decoded is .Some(s) {
+            let rest: Vec<u8> = pending.slice(upto, n)
+            return (s, rest)
+        }
+    }
+    let lossy: str = std.text.from_utf8_lossy(pending.view_of())
+    (lossy, [])
+}
+
+priv fn api_stream_success_body(
+    mut body: http.BodyHandle,
+    responses_wire: bool,
+    on_text: str -> (),
+    on_reason: str -> (),
+) -> StreamResult needs { http.Client } fails { MiniError } {
+    let pending: Vec<u8> = []
+    if responses_wire {
+        let st: ResponsesSseState = responses_sse_new()
+        loop {
+            let chunk_res: Result<http.ClientBodyChunk, http.ClientError> = try {
+                .Ok(http.Client.read_body(mut body, 65_536u64)?)
+            } catch {
+                err => .Err(err)
+            }
+            let chunk: http.ClientBodyChunk = match chunk_res {
+                .Ok(c) => c,
+                .Err(err) => fail err_msg(http.ClientError.describe(err)),
+            }
+            if !chunk.data.is_empty() {
+                pending.push_bytes(chunk.data.view_of())
+                let (decoded, rest): (str, Vec<u8>) = api_utf8_take(pending)
+                pending = rest
+                if !decoded.is_empty() {
+                    responses_sse_feed(mut st, decoded, on_text, on_reason)?
+                }
+                if responses_sse_done(st) {
+                    break
+                }
+            }
+            if chunk.done {
+                if !pending.is_empty() {
+                    let (decoded, rest): (str, Vec<u8>) = api_utf8_take(pending)
+                    pending = rest
+                    if !decoded.is_empty() {
+                        responses_sse_feed(mut st, decoded, on_text, on_reason)?
+                    }
+                }
+                break
+            }
+        }
+        if !responses_sse_done(st) {
+            responses_sse_feed(mut st, "\n", on_text, on_reason)?
+        }
+        responses_sse_finish(move st)
+    } else {
+        let st: ChatSseState = chat_sse_new()
+        loop {
+            let chunk_res: Result<http.ClientBodyChunk, http.ClientError> = try {
+                .Ok(http.Client.read_body(mut body, 65_536u64)?)
+            } catch {
+                err => .Err(err)
+            }
+            let chunk: http.ClientBodyChunk = match chunk_res {
+                .Ok(c) => c,
+                .Err(err) => fail err_msg(http.ClientError.describe(err)),
+            }
+            if !chunk.data.is_empty() {
+                pending.push_bytes(chunk.data.view_of())
+                let (decoded, rest): (str, Vec<u8>) = api_utf8_take(pending)
+                pending = rest
+                if !decoded.is_empty() {
+                    chat_sse_feed(mut st, decoded, on_text, on_reason)?
+                }
+                if chat_sse_done(st) {
+                    break
+                }
+            }
+            if chunk.done {
+                if !pending.is_empty() {
+                    let (decoded, rest): (str, Vec<u8>) = api_utf8_take(pending)
+                    pending = rest
+                    if !decoded.is_empty() {
+                        chat_sse_feed(mut st, decoded, on_text, on_reason)?
+                    }
+                }
+                break
+            }
+        }
+        if !chat_sse_done(st) {
+            chat_sse_feed(mut st, "\n", on_text, on_reason)?
+        }
+        chat_sse_finish(move st)
+    }
+}
+
+priv fn api_post_stream_attempt(
+    cfg: Config,
+    account_id: str,
+    endpoint: str,
+    body_text: str,
+    responses_wire: bool,
+    on_text: str -> (),
+    on_reason: str -> (),
+) -> ApiStreamAttempt needs { http.Client, std.sys.Env } fails { MiniError } {
+    let req0: http.ClientRequest = http.ClientRequest.post(endpoint)
+    let req1: http.ClientRequest = apply_provider_headers(req0, cfg, cfg.key, account_id)?
+    let req: http.ClientRequest = req1.with_json_body(body_text)
+    req = api_req_header(move req, "Content-Type", "application/json")?
+    if responses_wire {
+        req = api_req_header(move req, "Accept", "text/event-stream")?
+    }
+    req = req.with_timeout(http.ClientTimeout.streaming())
+
+    let open_res: Result<http.OpenedResponse, http.ClientError> = try {
+        .Ok(http.Client.open(req)?)
+    } catch {
+        err => .Err(err)
+    }
+    let opened: http.OpenedResponse = match open_res {
+        .Ok(o) => o,
+        .Err(err) => return ApiStreamAttempt.Retry { err: err_msg(http.ClientError.describe(err)) },
+    }
+    let (status, _headers, body): (u16, http.ClientHeaders, http.BodyHandle) =
+        http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+
+    if status == 200u16 {
+        let result: StreamResult = api_stream_success_body(mut body, responses_wire, on_text, on_reason)?
+        return ApiStreamAttempt.Done { result }
+    }
+
+    let raw: Vec<u8> = try { api_read_all_body(mut body, 1_048_576u64)? } catch {
+        _ => [],
+    }
+    let sbody: str = std.text.from_utf8_lossy(raw.view_of())
+    let clipped: str = api_clip(sbody, 500u64)
+    let msg: str = "HTTP "
+    msg.push_u64(status.to_u64())
+    msg.push(": ")
+    msg.push(clipped)
+    let fast_fail: bool = (status != 429u16 && status < 500u16)
+        || sbody.contains("usage_limit_reached")
+        || sbody.contains("insufficient_quota")
+        || sbody.contains("INFERENCE_CAP_ERROR")
+    if fast_fail {
+        return ApiStreamAttempt.FastFail { err: err_msg(msg) }
+    }
+    ApiStreamAttempt.Retry { err: err_msg(msg) }
+}
+
+priv fn api_post_stream_at(
+    cfg: Config,
+    account_id: str,
+    endpoint: str,
+    body_text: str,
+    responses_wire: bool,
+    on_text: str -> (),
+    on_reason: str -> (),
+) -> StreamResult needs { http.Client, std.sys.Env, std.sys.Clock } fails { MiniError } {
+    let attempt: u64 = 0
+    loop {
+        let outcome: ApiStreamAttempt = api_post_stream_attempt(
+            cfg, account_id, endpoint, body_text, responses_wire, on_text, on_reason,
+        )?
+        match outcome {
+            .Done { result } => return result,
+            .FastFail { err } => fail err,
+            .Retry { err } => {
+                if attempt >= 3u64 {
+                    fail err
+                }
+                let secs: u64 = if attempt == 0u64 {
+                    1u64
+                } else if attempt == 1u64 {
+                    2u64
+                } else {
+                    4u64
+                }
+                std.sys.Clock.sleep(std.time.nanos(secs * 1_000_000_000u64))
+                attempt += 1u64
+            },
+        }
+    }
+}
+
+pub fn stream_chat_with_tools(
+    cfg: Config,
+    account_id: str,
+    system_prompt: str,
+    history: Vec<std.json.Value>,
+    tools: Vec<ToolDef>,
+    on_text: str -> (),
+    on_reason: str -> (),
+) -> StreamResult needs { http.Client, std.sys.Env, std.sys.Clock } fails { MiniError } {
+    let msgs: Vec<std.json.Value> = messages_for(history, system_prompt)
+    if cfg.provider == "codex" {
+        let body: std.json.Value = responses_body(cfg, msgs, responses_tool_schemas_for(tools), "")
+        let body_text: str = j_encode(body)
+        let endpoint: str = cfg.base_url.clone()
+        endpoint.push("/responses")
+        api_post_stream_at(cfg, account_id, endpoint, body_text, true, on_text, on_reason)?
+    } else {
+        let body: std.json.Value = chat_body(cfg, msgs, tool_schemas_for(tools), "")
+        let body_text: str = j_encode(body)
+        let endpoint: str = cfg.base_url.clone()
+        endpoint.push("/chat/completions")
+        api_post_stream_at(cfg, account_id, endpoint, body_text, false, on_text, on_reason)?
+    }
+}
+
+pub fn complete_chat_with_tools(
+    cfg: Config,
+    account_id: str,
+    msgs: Vec<std.json.Value>,
+    tools: Vec<ToolDef>,
+) -> (str, Usage) needs { http.Client, std.sys.Env, std.sys.Clock } fails { MiniError } {
+    let result: StreamResult = StreamResult { text: "", reason: "", reason_field: "", calls: [], usage: Usage {} }
+    if cfg.provider == "codex" {
+        let body: std.json.Value = responses_body(cfg, msgs, responses_tool_schemas_for(tools), "none")
+        let body_text: str = j_encode(body)
+        let endpoint: str = cfg.base_url.clone()
+        endpoint.push("/responses")
+        result = api_post_stream_at(
+            cfg, account_id, endpoint, body_text, true,
+            |s: str| { let _ = s },
+            |s: str| { let _ = s },
+        )?
+    } else {
+        let body: std.json.Value = chat_body(cfg, msgs, tool_schemas_for(tools), "none")
+        let body_text: str = j_encode(body)
+        let endpoint: str = cfg.base_url.clone()
+        endpoint.push("/chat/completions")
+        result = api_post_stream_at(
+            cfg, account_id, endpoint, body_text, false,
+            |s: str| { let _ = s },
+            |s: str| { let _ = s },
+        )?
+    }
+    (result.text, result.usage)
+}
+
+pub fn complete_chat(
+    cfg: Config,
+    account_id: str,
+    msgs: Vec<std.json.Value>,
+) -> (str, Usage) needs { http.Client, std.sys.Env, std.sys.Clock } fails { MiniError } {
+    complete_chat_with_tools(cfg, account_id, msgs, [])?
+}

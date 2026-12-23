@@ -1,0 +1,1058 @@
+namespace mini
+
+// ============================================================================
+// Config file paths and parsing
+// ============================================================================
+
+// cfg_path is the config file path (~/.config/mini/config).
+pub fn cfg_path() -> str needs { std.sys.Env } {
+    path_join(path_join(path_join(home_dir(), ".config"), "mini"), "config")
+}
+
+// cfg_key_path is the legacy opencode key file path (~/.config/mini/key).
+pub fn cfg_key_path() -> str needs { std.sys.Env } {
+    path_join(path_join(path_join(home_dir(), ".config"), "mini"), "key")
+}
+
+// cfg_header_name returns the name of a [section] header line, if it is one.
+pub fn cfg_header_name(line: str) -> Option<str> {
+    let t = std.text.trim(line)
+    if t.len() >= 2 && t.byte(0) == '[' && t.byte(t.len() - 1) == ']' {
+        let inner: str = t[1..t.len() - 1]
+        return .Some(std.text.trim(inner))
+    }
+    .None
+}
+
+priv fn cfg_find_byte(s: str, needle: u8) -> Option<u64> {
+    for i in 0..s.len() {
+        if s.byte(i) == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// cfg_top_kv splits a NAME=value line into its trimmed key and value.
+pub fn cfg_top_kv(line: str) -> Option<(str, str)> {
+    let t = std.text.trim(line)
+    if t == "" || t.starts_with("#") {
+        return .None
+    }
+    if cfg_find_byte(t, '=') is .Some(idx) {
+        let k: str = t[0..idx]
+        let v: str = t[idx + 1..t.len()]
+        return .Some((std.text.trim(k), std.text.trim(v)))
+    }
+    .None
+}
+
+// cfg_section_kv splits a lower-case section field line into its key and value.
+pub fn cfg_section_kv(line: str) -> Option<(str, str)> {
+    if cfg_top_kv(line) is .Some(pair) {
+        return .Some((std.text.lower(pair.0), pair.1))
+    }
+    .None
+}
+
+// cfg_read_file parses the config file; a missing file is an empty config.
+pub fn cfg_read_file() -> CfgData needs { std.sys.Env, std.sys.Fs } {
+    let d = CfgData {}
+    let raw: str = try { std.sys.Fs.read_text(cfg_path())? } catch {
+        std.sys.IoError { .. } => return d,
+        std.Malformed { .. } => return d,
+    }
+    if raw == "" {
+        return d
+    }
+    let in_sec = false
+    let cur = ""
+    for line in std.text.split(raw, "\n") {
+        if cfg_header_name(line) is .Some(name) {
+            in_sec = true
+            cur = ""
+            if prov_valid_name(name) {
+                cur = name.clone()
+                if !d.sections.contains(name) {
+                    d.sections.insert(name, CfgSection {})
+                }
+            }
+            continue
+        }
+        if !in_sec {
+            if cfg_top_kv(line) is .Some(kv) {
+                d.settings.insert(kv.0, kv.1)
+            }
+        } else if cur != "" {
+            if cfg_section_kv(line) is .Some(kv) {
+                let sec: CfgSection = d.sections.get_cloned(cur) ?? CfgSection {}
+                if kv.0 == "url" {
+                    sec.url = kv.1
+                } else if kv.0 == "key" {
+                    sec.key = kv.1
+                } else if kv.0 == "model" {
+                    sec.model = kv.1
+                }
+                d.sections.insert(cur.clone(), sec)
+            }
+        }
+    }
+    d
+}
+
+// read_settings parses the NAME=value lines before the first section of the config.
+pub fn read_settings() -> Map<str, str> needs { std.sys.Env, std.sys.Fs } {
+    cfg_read_file().settings
+}
+
+// setting looks a setting up in the environment, then the config file, then def.
+pub fn setting(mut app_settings: Option<Map<str, str>>, name: str, def: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var(name) is .Some(v) {
+        if !v.is_empty() {
+            return v
+        }
+    }
+    if app_settings is .None {
+        let d = cfg_read_file()
+        app_settings = .Some(d.settings)
+    }
+    if app_settings is .Some(m) {
+        if m.get_cloned(name) is .Some(v) {
+            if !v.is_empty() {
+                return v
+            }
+        }
+    }
+    def.clone()
+}
+
+// setting_env_or_file looks up a setting with env, file, default precedence (no shared cache).
+pub fn setting_env_or_file(name: str, def: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let cache: Option<Map<str, str>> = .None
+    setting(mut cache, name, def)
+}
+
+// cfg_read_lines reads the config file as lines without the final newline.
+pub fn cfg_read_lines() -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { MiniError } {
+    let content: str = try {
+        std.sys.Fs.read_text(cfg_path())?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                return []
+            } else {
+                fail err_msg("read config failed")
+            }
+        },
+        std.Malformed { .. } => fail err_msg("read config is not valid UTF-8"),
+    }
+    if content == "" {
+        return []
+    }
+    let trimmed = trim_suffix(content, "\n")
+    std.text.split(trimmed, "\n")
+}
+
+// cfg_write_lines writes lines to the config file atomically with mode 0600.
+pub fn cfg_write_lines(lines: Vec<str>) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { MiniError } {
+    if lines.len() == 0 {
+        cfg_write_data("")?
+        return
+    }
+    let joined = std.text.join(lines.clone(), "\n")
+    cfg_write_data("${joined}\n")?
+}
+
+// cfg_write_data replaces the config file through a temp file in the same directory.
+pub fn cfg_write_data(data: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { MiniError } {
+    let bytes = std.bytes.of_str(data)
+    write_file_atomic_mode(cfg_path(), bytes.view_of(), 0o600)?
+}
+
+// cfg_key_file returns the trimmed contents of ~/.config/mini/key, or "".
+pub fn cfg_key_file() -> str needs { std.sys.Env, std.sys.Fs } {
+    let content: str = try {
+        std.sys.Fs.read_text(cfg_key_path())?
+    } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    std.text.trim(content)
+}
+
+// ============================================================================
+// Built-in provider URLs and registry
+// ============================================================================
+
+// Built-in provider base URLs.
+pub const OPENCODE_URL: str = "https://opencode.ai/inference/go/openai/v1"
+pub const CLINEPASS_URL: str = "https://api.cline.bot/api/v1"
+pub const CODEX_URL: str = "https://chatgpt.com/backend-api/codex"
+pub const SUPERGROK_URL: str = "https://cli-chat-proxy.grok.com/v1"
+pub const OPENROUTER_URL: str = "https://openrouter.ai/api/v1"
+
+// prov_builtins lists the built-in first-class providers in their display order.
+pub fn prov_builtins() -> Vec<Provider> {
+    let out: Vec<Provider> = []
+    out.push(Provider {
+        name: "opencode",
+        label: "OpenCode Go",
+        url: OPENCODE_URL,
+        extra_key_env: "OPENCODE_API_KEY",
+        needs_key: true,
+        builtin: true,
+    })
+    out.push(Provider {
+        name: "clinepass",
+        label: "ClinePass",
+        url: CLINEPASS_URL,
+        key_env: "CLINE_API_KEY",
+        extra_key_env: "CLINEPASS_API_KEY",
+        needs_key: true,
+        builtin: true,
+    })
+    out.push(Provider {
+        name: "codex",
+        label: "ChatGPT Sub",
+        url: CODEX_URL,
+        wire: "responses",
+        oauth: true,
+        needs_key: true,
+        builtin: true,
+    })
+    out.push(Provider {
+        name: "supergrok",
+        label: "SuperGrok",
+        url: SUPERGROK_URL,
+        oauth: true,
+        needs_key: true,
+        builtin: true,
+    })
+    out.push(Provider {
+        name: "openrouter",
+        label: "OpenRouter",
+        url: OPENROUTER_URL,
+        key_env: "OPENROUTER_API_KEY",
+        needs_key: true,
+        builtin: true,
+    })
+    out
+}
+
+// prov_wire returns the wire protocol of prov_name: "responses" for Codex, else "chat".
+pub fn prov_wire(prov_name: str) -> str {
+    if prov_builtin(prov_name) is .Some(p) {
+        if p.wire != "" {
+            return p.wire
+        }
+    }
+    "chat"
+}
+
+// prov_valid_name reports whether name is a valid lower-case provider section name.
+pub fn prov_valid_name(name: str) -> bool {
+    if name == "" {
+        return false
+    }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+            return false
+        }
+    }
+    true
+}
+
+// prov_builtin returns the built-in provider with the given name.
+pub fn prov_builtin(name: str) -> Option<Provider> {
+    for p in prov_builtins() {
+        if p.name == name {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+// providers lists built-ins in order, then configured custom providers by name.
+pub fn providers() -> Vec<Provider> needs { std.sys.Env, std.sys.Fs } {
+    let d = cfg_read_file()
+    let builtins = prov_builtins()
+    let out: Vec<Provider> = Vec.with_capacity(builtins.len() + d.sections.len())
+    for i in 0..builtins.len() {
+        let p = builtins.get_cloned(i) ?? Provider {}
+        if d.sections.get_cloned(p.name) is .Some(s) {
+            if s.url != "" {
+                p.url = s.url.clone()
+            }
+            p.key = s.key.clone()
+            p.model = s.model.clone()
+        }
+        out.push(p)
+    }
+    let names: Vec<str> = []
+    let keys = d.sections.keys_view()
+    for i in 0..keys.len() {
+        let name: str = keys[i].clone()
+        if d.sections.get_cloned(name) is .Some(s) {
+            if s.url != "" && prov_builtin(name).is_none() {
+                names.push(name)
+            }
+        }
+    }
+    names.sort()
+    for i in 0..names.len() {
+        let name = names[i].clone()
+        let s: CfgSection = d.sections.get_cloned(name) ?? CfgSection {}
+        out.push(Provider {
+            name: name,
+            url: s.url,
+            key: s.key,
+            model: s.model,
+        })
+    }
+    out
+}
+
+// find_provider looks up a provider by name.
+pub fn find_provider(name: str) -> Option<Provider> needs { std.sys.Env, std.sys.Fs } {
+    let all = providers()
+    for p in all {
+        if p.name == name {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// API key resolution
+// ============================================================================
+
+priv fn cline_workos_prefix(tok: str) -> str {
+    if tok == "" || tok.starts_with("workos:") {
+        return tok.clone()
+    }
+    "workos:${tok}"
+}
+
+// provider_key_with resolves a provider's API key or OAuth access token.
+pub fn provider_key_with(p: Provider, oauth_token: Option<AuthToken>) -> str needs { std.sys.Env, std.sys.Fs } {
+    if p.oauth {
+        if p.key != "" {
+            return p.key.clone()
+        }
+        if oauth_token is .Some(tok) {
+            if tok.access_token != "" {
+                return tok.access_token.clone()
+            }
+        }
+        return ""
+    }
+    if p.name == "opencode" || p.name == "custom" {
+        if std.sys.Env.var("MINI_API_KEY") is .Some(v) {
+            if !v.is_empty() {
+                return v
+            }
+        }
+        if p.key != "" {
+            return p.key.clone()
+        }
+        if p.extra_key_env != "" {
+            if std.sys.Env.var(p.extra_key_env) is .Some(v) {
+                if !v.is_empty() {
+                    return v
+                }
+            }
+        }
+        if cfg_read_file().settings.get_cloned("MINI_API_KEY") is .Some(v) {
+            if !v.is_empty() {
+                return v
+            }
+        }
+        return cfg_key_file()
+    }
+    if p.key != "" {
+        return p.key.clone()
+    }
+    if p.key_env != "" {
+        if std.sys.Env.var(p.key_env) is .Some(v) {
+            if !v.is_empty() {
+                return v
+            }
+        }
+    }
+    if p.extra_key_env != "" {
+        if std.sys.Env.var(p.extra_key_env) is .Some(v) {
+            if !v.is_empty() {
+                return v
+            }
+        }
+    }
+    if p.name == "clinepass" {
+        if oauth_token is .Some(tok) {
+            if tok.access_token != "" {
+                return cline_workos_prefix(tok.access_token)
+            }
+        }
+    }
+    ""
+}
+
+// provider_key resolves a provider key with no OAuth token provided (Wave 1 wrapper).
+pub fn provider_key(p: Provider) -> str needs { std.sys.Env, std.sys.Fs } {
+    provider_key_with(p, .None)
+}
+
+// provider_has_saved_auth_with reports whether p has credentials stored by mini.
+pub fn provider_has_saved_auth_with(p: Provider, oauth_has_saved: bool) -> bool {
+    p.key != "" || ((p.oauth || p.name == "clinepass") && oauth_has_saved)
+}
+
+// provider_has_saved_auth reports whether p has credentials stored by mini (Wave 1 wrapper).
+pub fn provider_has_saved_auth(p: Provider) -> bool {
+    provider_has_saved_auth_with(p, false)
+}
+
+// prov_no_key_err builds the missing-key/sign-in error, wrapping NoKey.
+pub fn prov_no_key_err(p: Provider) -> MiniError {
+    if p.oauth {
+        return err_no_key("no API key for ${p.name}: run mini and use /login ${p.name} to sign in")
+    }
+    let name = p.key_env
+    if name == "" {
+        name = "MINI_API_KEY"
+    }
+    err_no_key("no API key for ${p.name}: run mini and use /login, or set ${name}")
+}
+
+// ============================================================================
+// Config writers
+// ============================================================================
+
+// save_setting writes or updates a NAME=value line in the top part; empty removes it.
+pub fn save_setting(name: str, value: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { MiniError } {
+    let lines = cfg_read_lines()?
+    let end = lines.len()
+    for i in 0..lines.len() {
+        if cfg_header_name(lines[i]) is .Some(_) {
+            end = i
+            break
+        }
+    }
+    let new_top: Vec<str> = Vec.with_capacity(end + 1)
+    let written = false
+    for i in 0..end {
+        let line = lines[i].clone()
+        if cfg_top_kv(line) is .Some(kv) && kv.0 == name {
+            if value != "" && !written {
+                new_top.push("${name}=${value}")
+                written = true
+            }
+            continue
+        }
+        new_top.push(line)
+    }
+    let out_top: Vec<str> = []
+    if value != "" && !written {
+        let pos = new_top.len()
+        while pos > 0 && std.text.trim(new_top[pos - 1]).is_empty() {
+            pos -= 1
+        }
+        for i in 0..pos {
+            out_top.push(new_top[i].clone())
+        }
+        out_top.push("${name}=${value}")
+        for i in pos..new_top.len() {
+            out_top.push(new_top[i].clone())
+        }
+    } else {
+        for i in 0..new_top.len() {
+            out_top.push(new_top[i].clone())
+        }
+    }
+    let out: Vec<str> = Vec.with_capacity(out_top.len() + lines.len() - end)
+    for i in 0..out_top.len() {
+        out.push(out_top[i].clone())
+    }
+    if end < lines.len() {
+        for i in end..lines.len() {
+            out.push(lines[i].clone())
+        }
+    }
+    cfg_write_lines(out)?
+}
+
+// cfg_section_bounds finds a section header and the index just past its lines.
+pub fn cfg_section_bounds(lines: Vec<str>, name: str) -> Option<(u64, u64)> {
+    let start: i64 = -1
+    for i in 0..lines.len() {
+        if cfg_header_name(lines[i]) is .Some(n) && n == name {
+            start = i.to_i64()
+            break
+        }
+    }
+    if start < 0 {
+        return .None
+    }
+    let s = start.to_u64()
+    let end = lines.len()
+    for i in (s + 1)..lines.len() {
+        if cfg_header_name(lines[i]) is .Some(_) {
+            end = i
+            break
+        }
+    }
+    .Some((s, end))
+}
+
+// save_provider writes or updates a provider section, keeping all other lines.
+pub fn save_provider(p: Provider) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { MiniError } {
+    if !prov_valid_name(p.name) {
+        fail err_msg("invalid provider name \"${p.name}\"")
+    }
+    let base = prov_builtin(p.name) ?? Provider {}
+    let builtin = prov_builtin(p.name).is_some()
+    if !builtin && p.url == "" {
+        fail err_msg("provider ${p.name} needs a url")
+    }
+    let write_url = p.url != "" && (!builtin || p.url != base.url)
+    let drop_url = builtin && p.url == base.url
+    let lines = cfg_read_lines()?
+    if cfg_section_bounds(lines, p.name) is .None {
+        if lines.len() > 0 && !std.text.trim(lines[lines.len() - 1]).is_empty() {
+            lines.push("")
+        }
+        lines.push("[${p.name}]")
+        if write_url {
+            lines.push("url=${p.url}")
+        }
+        if p.key != "" {
+            lines.push("key=${p.key}")
+        }
+        if p.model != "" {
+            lines.push("model=${p.model}")
+        }
+        cfg_write_lines(lines)?
+        return
+    }
+    let bounds = cfg_section_bounds(lines, p.name) ?? (0u64, 0u64)
+    let start = bounds.0
+    let end = bounds.1
+    let sec: Vec<str> = []
+    let has_url = false
+    let has_key = false
+    let has_model = false
+    for i in (start + 1)..end {
+        let line = lines[i].clone()
+        if cfg_section_kv(line) is .Some(kv) {
+            if kv.0 == "url" && write_url {
+                line = "url=${p.url}"
+                has_url = true
+            } else if kv.0 == "url" && drop_url {
+                continue
+            } else if kv.0 == "url" {
+                has_url = true
+            } else if kv.0 == "key" {
+                has_key = true
+                if p.key != "" {
+                    line = "key=${p.key}"
+                }
+            } else if kv.0 == "model" {
+                has_model = true
+                if p.model != "" {
+                    line = "model=${p.model}"
+                }
+            }
+        }
+        sec.push(line)
+    }
+    let pos = sec.len()
+    while pos > 0 && std.text.trim(sec[pos - 1]).is_empty() {
+        pos -= 1
+    }
+    let add: Vec<str> = []
+    if write_url && !has_url {
+        add.push("url=${p.url}")
+    }
+    if p.key != "" && !has_key {
+        add.push("key=${p.key}")
+    }
+    if p.model != "" && !has_model {
+        add.push("model=${p.model}")
+    }
+    let new_sec: Vec<str> = []
+    if add.len() > 0 {
+        for i in 0..pos {
+            new_sec.push(sec[i].clone())
+        }
+        for x in add {
+            new_sec.push(x.clone())
+        }
+        for i in pos..sec.len() {
+            new_sec.push(sec[i].clone())
+        }
+    } else {
+        for i in 0..sec.len() {
+            new_sec.push(sec[i].clone())
+        }
+    }
+    let out: Vec<str> = []
+    for i in 0..(start + 1) {
+        out.push(lines[i].clone())
+    }
+    for x in new_sec {
+        out.push(x.clone())
+    }
+    for i in end..lines.len() {
+        out.push(lines[i].clone())
+    }
+    cfg_write_lines(out)?
+}
+
+// remove_provider_key deletes the key line of a provider section, keeping its other fields.
+pub fn remove_provider_key(name: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { MiniError } {
+    let lines = cfg_read_lines()?
+    if cfg_section_bounds(lines, name) is .None {
+        return
+    }
+    let bounds = cfg_section_bounds(lines, name) ?? (0u64, 0u64)
+    let start = bounds.0
+    let end = bounds.1
+    let out: Vec<str> = []
+    for i in 0..(start + 1) {
+        out.push(lines[i].clone())
+    }
+    for i in (start + 1)..end {
+        if cfg_section_kv(lines[i]) is .Some(kv) && kv.0 == "key" {
+            continue
+        }
+        out.push(lines[i].clone())
+    }
+    for i in end..lines.len() {
+        out.push(lines[i].clone())
+    }
+    cfg_write_lines(out)?
+}
+
+// ============================================================================
+// Config loading
+// ============================================================================
+
+// cfg_get resolves one setting from env, then parsed file settings, then def.
+pub fn cfg_get(d: CfgData, name: str, def: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) {
+        if !v.is_empty() {
+            return v
+        }
+    }
+    if d.settings.get_cloned(name) is .Some(v) {
+        if !v.is_empty() {
+            return v
+        }
+    }
+    def.clone()
+}
+
+// cfg_key_error reports a missing key for the config's current provider.
+pub fn cfg_key_error(cfg: Config) -> Option<MiniError> needs { std.sys.Env, std.sys.Fs } {
+    if find_provider(cfg.provider) is .Some(p) {
+        if p.needs_key && cfg.key == "" {
+            return .Some(prov_no_key_err(p))
+        }
+    }
+    .None
+}
+
+// load_config_into reads env/config and fills cfg, preserving partial cfg on error.
+pub fn load_config_into(mut cfg: Config, oauth_token: Option<AuthToken>) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { MiniError } {
+    let d = cfg_read_file()
+    let prov_name = cfg_get(d, "MINI_PROVIDER", "")
+    let explicit_prov = prov_name != ""
+    let prov = prov_name
+    if prov == "" {
+        prov = "opencode"
+    }
+    let base = cfg_get(d, "MINI_BASE_URL", "")
+    let legacy = !explicit_prov && base != ""
+    if legacy {
+        prov = "custom"
+    }
+    cfg.provider = prov.clone()
+    cfg.effort = cfg_get(d, "MINI_EFFORT", "high")
+    cfg.session = random_hex(8)
+    let p: Provider = Provider {}
+    if find_provider(prov) is .Some(found) {
+        p = found
+    } else {
+        if base == "" {
+            fail err_msg("unknown provider \"${prov}\"")
+        }
+        p = Provider { name: prov.clone(), url: base.clone() }
+    }
+    cfg.base_url = p.url.clone()
+    if base != "" {
+        cfg.base_url = base.clone()
+    }
+    let model = cfg_get(d, "MINI_MODEL", "")
+    let picked_model = model
+    if picked_model == "" {
+        picked_model = p.model.clone()
+    }
+    if picked_model == "" {
+        picked_model = model_default(prov)
+        if picked_model == "" && legacy {
+            picked_model = model_default("opencode")
+        }
+    }
+    cfg.model = picked_model
+    cfg.key = provider_key_with(p.clone(), oauth_token)
+    if p.needs_key && cfg.key == "" {
+        fail prov_no_key_err(p)
+    }
+}
+
+// load_config_with reads env/config, using an optional OAuth token for provider keys.
+pub fn load_config_with(oauth_token: Option<AuthToken>) -> Config needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { MiniError } {
+    let cfg = Config {}
+    load_config_into(mut cfg, oauth_token)?
+    cfg
+}
+
+// load_config reads env/config with no OAuth token provided (Wave 1 wrapper).
+pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { MiniError } {
+    load_config_with(.None)?
+}
+
+// ============================================================================
+// Thinking levels
+// ============================================================================
+
+// think_levels lists the thinking levels mini understands.
+pub const THINK_LEVELS: [str; 9] = ["off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
+
+// think_levels_vec returns a fresh owned list of thinking levels.
+pub fn think_levels_vec() -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(THINK_LEVELS.len())
+    for i in 0..THINK_LEVELS.len() {
+        out.push(THINK_LEVELS[i].clone())
+    }
+    out
+}
+
+// think_normalize treats none as another word for off.
+pub fn think_normalize(level: str) -> str {
+    if level == "none" {
+        return "off"
+    }
+    level.clone()
+}
+
+// think_is_level reports whether s is a known thinking level word.
+pub fn think_is_level(s: str) -> bool {
+    let n = think_normalize(s)
+    for level in THINK_LEVELS {
+        if level == n {
+            return true
+        }
+    }
+    false
+}
+
+// model_default is the default model of a built-in provider.
+pub fn model_default(prov_name: str) -> str {
+    if prov_name == "opencode" {
+        return "deepseek-v4.1-flash"
+    }
+    if prov_name == "clinepass" {
+        return "cline-pass/deepseek-v4.1-flash"
+    }
+    if prov_name == "codex" {
+        return "gpt-6.3-astra"
+    }
+    if prov_name == "supergrok" {
+        return "grok-4.7"
+    }
+    ""
+}
+
+// model_levels_with returns off then cached levels, else think levels.
+pub fn model_levels_with(cached_levels: Option<Vec<str>>) -> Vec<str> {
+    let cache = cached_levels.clone()
+    if cache is .Some(levels) {
+        if levels.len() > 0 {
+            let out: Vec<str> = ["off"]
+            for l in levels {
+                if think_normalize(l.clone()) != "off" {
+                    out.push(l.clone())
+                }
+            }
+            return out
+        }
+    }
+    think_levels_vec()
+}
+
+// think_clamp_with moves effort to the nearest cached model level when it is not allowed.
+pub fn think_clamp_with(mut cfg: Config, cached_levels: Option<Vec<str>>) -> bool {
+    if think_normalize(cfg.effort) == "off" {
+        return false
+    }
+    let cache = cached_levels.clone()
+    if cache is .None {
+        return false
+    }
+    let levels = cache.unwrap_or([])
+    if levels.len() == 0 {
+        return false
+    }
+    let allowed: Map<str, bool> = Map.new()
+    for l in levels {
+        allowed.insert(think_normalize(l.clone()), true)
+    }
+    let want = think_normalize(cfg.effort)
+    if allowed.contains(want) {
+        return false
+    }
+    let cur: i64 = -1
+    for i in 0..THINK_LEVELS.len() {
+        if THINK_LEVELS[i] == want {
+            cur = i.to_i64()
+            break
+        }
+    }
+    loop (i: i64 = cur - 1) {
+        if i < 1 {
+            break
+        }
+        let idx = i.to_u64()
+        if allowed.contains(THINK_LEVELS[idx].clone()) {
+            cfg.effort = THINK_LEVELS[idx].clone()
+            return true
+        }
+        continue(i - 1)
+    }
+    loop (j: i64 = cur + 1) {
+        if j >= THINK_LEVELS.len().to_i64() {
+            break false
+        }
+        if j > 0 {
+            let idx = j.to_u64()
+            if allowed.contains(THINK_LEVELS[idx].clone()) {
+                cfg.effort = THINK_LEVELS[idx].clone()
+                return true
+            }
+        }
+        continue(j + 1)
+    }
+}
+
+// set_thinking_with sets the thinking level using allowed_levels, saving when asked.
+pub fn set_thinking_with(mut cfg: Config, level: str, save: bool, allowed_levels: Vec<str>) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { MiniError } {
+    let want = think_normalize(level)
+    let ok = false
+    for l in allowed_levels {
+        if think_normalize(l.clone()) == want {
+            ok = true
+            break
+        }
+    }
+    if !ok {
+        let opts = std.text.join(allowed_levels.clone(), ", ")
+        fail err_msg("thinking level \"${level}\" not available; choose one of ${opts}")
+    }
+    cfg.effort = want
+    if save {
+        save_setting("MINI_EFFORT", cfg.effort)?
+    }
+}
+
+// set_thinking sets the thinking level using the full think level list (Wave 1 wrapper).
+pub fn set_thinking(mut cfg: Config, level: str, save: bool) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { MiniError } {
+    set_thinking_with(mut cfg, level, save, think_levels_vec())?
+}
+
+// think_clamp clamps effort with no cached model levels available (Wave 1 wrapper).
+pub fn think_clamp(mut cfg: Config) -> bool {
+    think_clamp_with(mut cfg, .None)
+}
+
+// select_model_with applies a model or provider/model[:level] reference atomically.
+pub fn select_model_with(mut cfg: Config, ref: str, save: bool, oauth_token: Option<AuthToken>, cached_levels: Option<Vec<str>>, allowed_levels: Vec<str>) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { MiniError } {
+    let trimmed = std.text.trim(ref)
+    if trimmed == "" {
+        fail err_msg("model is empty")
+    }
+    let next = cfg.clone()
+    let p: Provider = Provider {}
+    let has_prov = false
+    let rest: str = trimmed.clone()
+    if cfg_find_byte(trimmed, '/') is .Some(i) {
+        let prefix: str = trimmed[0..i]
+        if find_provider(prefix) is .Some(found) {
+            p = found
+            has_prov = true
+            let tail: str = trimmed[i + 1..trimmed.len()]
+            rest = tail.clone()
+        }
+    }
+    let level = ""
+    let model_rest: str = rest.clone()
+    if rfind_byte(model_rest, ':') is .Some(j) {
+        let tail_level: str = model_rest[j + 1..model_rest.len()]
+        if think_is_level(tail_level) {
+            level = tail_level.clone()
+            let head: str = model_rest[0..j]
+            rest = head.clone()
+        }
+    }
+    if !has_prov && rest == "" {
+        fail err_msg("model is empty")
+    }
+    let provider_only = has_prov && rest == ""
+    if has_prov {
+        next.provider = p.name.clone()
+        next.base_url = p.url.clone()
+        next.key = provider_key_with(p.clone(), oauth_token.clone())
+    }
+    if provider_only {
+        let picked = p.model.clone()
+        if picked == "" {
+            picked = model_default(p.name)
+        }
+        if picked == "" {
+            fail err_msg("provider ${p.name} has no default model: pick a model as ${p.name}/<model>")
+        }
+        next.model = picked
+    } else {
+        next.model = rest
+    }
+    let save_effort = false
+    if level != "" {
+        let allowed = allowed_levels.clone()
+        set_thinking_with(mut next, level, false, allowed)?
+        save_effort = true
+    } else if think_clamp_with(mut next, cached_levels.clone()) {
+        save_effort = true
+    }
+    if save {
+        save_setting("MINI_PROVIDER", next.provider.clone())?
+        save_setting("MINI_MODEL", next.model.clone())?
+        if save_effort {
+            save_setting("MINI_EFFORT", next.effort.clone())?
+        }
+        let sp = find_provider(next.provider) ?? Provider { name: next.provider.clone(), url: next.base_url.clone() }
+        sp.model = next.model.clone()
+        save_provider(sp)?
+    }
+    let missing_key = has_prov && p.needs_key && next.key == ""
+    cfg = next
+    if missing_key {
+        fail prov_no_key_err(p)
+    }
+}
+
+// select_model applies a model reference with no OAuth token or cached levels (Wave 1 wrapper).
+pub fn select_model(mut cfg: Config, ref: str, save: bool) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { MiniError } {
+    select_model_with(mut cfg, ref, save, .None, .None, think_levels_vec())?
+}
+
+// env_overrides lists the environment variables that override a saved model choice.
+pub fn env_overrides() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let names: [str; 3] = ["MINI_MODEL", "MINI_PROVIDER", "MINI_BASE_URL"]
+    for name in names {
+        if std.sys.Env.var(name) is .Some(v) {
+            if !v.is_empty() {
+                out.push(name.clone())
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Live cross-module helpers wired to auth.blood and api.blood
+// ============================================================================
+
+pub fn oauth_token_to_auth(t: OAuthToken) -> AuthToken {
+    AuthToken {
+        access_token: t.access_token.clone(),
+        refresh_token: t.refresh_token.clone(),
+        expires_at: t.expires_at,
+        account_id: t.account_id.clone(),
+    }
+}
+
+pub fn provider_key_live(p: Provider) -> str needs { std.sys.Env, std.sys.Fs } {
+    let tok: Option<AuthToken> = if p.oauth || p.name == "clinepass" {
+        if oauth_get_token(p.name) is .Some(ot) {
+            .Some(oauth_token_to_auth(ot))
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    provider_key_with(p, tok)
+}
+
+pub fn provider_has_saved_auth_live(p: Provider) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let saved = if p.oauth || p.name == "clinepass" {
+        oauth_has_saved_token(p.name)
+    } else {
+        false
+    }
+    provider_has_saved_auth_with(p, saved)
+}
+
+pub fn load_config_into_live(mut cfg: Config) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { MiniError } {
+    let d = cfg_read_file()
+    let prov_name = cfg_get(d, "MINI_PROVIDER", "")
+    let explicit_prov = prov_name != ""
+    let prov = prov_name
+    if prov == "" {
+        prov = "opencode"
+    }
+    let base = cfg_get(d, "MINI_BASE_URL", "")
+    if !explicit_prov && base != "" {
+        prov = "custom"
+    }
+    let tok: Option<AuthToken> = if oauth_get_token(prov) is .Some(ot) {
+        .Some(oauth_token_to_auth(ot))
+    } else {
+        .None
+    }
+    load_config_into(mut cfg, tok)?
+}
+
+pub fn load_config_live() -> Config needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { MiniError } {
+    let cfg = Config {}
+    load_config_into_live(mut cfg)?
+    cfg
+}
+
+pub fn set_thinking_live(mut cfg: Config, level: str, save: bool, cache: Map<str, Vec<ModelInfo>>) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { MiniError } {
+    let allowed = model_levels(cfg.clone(), cache)
+    set_thinking_with(mut cfg, level, save, allowed)?
+}
+
+pub fn select_model_live(mut cfg: Config, ref: str, save: bool, cache: Map<str, Vec<ModelInfo>>) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { MiniError } {
+    let trimmed = std.text.trim(ref)
+    let prov_name = cfg.provider.clone()
+    if cfg_find_byte(trimmed, '/') is .Some(i) {
+        let prefix: str = trimmed[0..i]
+        if find_provider(prefix) is .Some(found) {
+            prov_name = found.name.clone()
+        }
+    }
+    let tok: Option<AuthToken> = if oauth_get_token(prov_name) is .Some(ot) {
+        .Some(oauth_token_to_auth(ot))
+    } else {
+        .None
+    }
+    let next_preview = cfg.clone()
+    next_preview.provider = prov_name
+    let cached = model_cached_levels(next_preview.clone(), cache.clone())
+    let allowed = model_levels(next_preview, cache)
+    select_model_with(mut cfg, ref, save, tok, cached, allowed)?
+}

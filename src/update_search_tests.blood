@@ -1,0 +1,286 @@
+namespace mini
+
+const SAMPLE_SEARCH: str = r#"<h2 class="result__title">
+  <a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fpkg.go.dev%2Fbufio&amp;rut=112884ca">bufio package - bufio - Go Packages</a>
+</h2>
+<div class="result__extras"> ... </div>
+<a class="result__snippet" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fpkg.go.dev%2Fbufio&amp;rut=112884ca">If <b>max</b> &lt;= cap (buf), <b>Scanner</b>.Scan will use this buffer only.</a>
+"#
+
+const SAMPLE_HTML: str = r#"<html><head><title>T</title><style>b{}</style></head><body><script>var x=1;</script><div>Hello <b>world</b></div><p>A &amp; B<br>next</p><ul><li>one</li><li>two</li></ul><!--c--></body></html>"#
+
+const WANT_SEARCH: str = "1. bufio package - bufio - Go Packages\n   https://pkg.go.dev/bufio\n   If max <= cap (buf), Scanner.Scan will use this buffer only.\n"
+
+priv fn api_route() -> http.StubRoute {
+    http.StubRoute.text(http.Method.Get, http.StubMatch.Exact { path: "/api" }, 200u16, r#"{"tag_name":"v0.5.0"}"#)
+}
+
+priv fn update_routes(checksum: str, asset: str, body: str) -> http.ClientStubConfig {
+    let p_checksums = "/releases/download/v0.5.0/checksums.txt"
+    let p_asset = "/releases/download/v0.5.0/$asset"
+    http.ClientStubConfig.empty()
+        .with_route(api_route())
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Exact { path: p_checksums }, 200u16, checksum))
+        .with_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Exact { path: p_asset }, 200u16, http.ClientHeaders.new(), std.bytes.of_str(body)))
+}
+
+priv fn test_update_config(cache_path: str, version: str) -> UpdateConfig {
+    UpdateConfig {
+        api_url: "https://example.test/api",
+        download_url: "https://example.test/releases",
+        version: version.clone(),
+        cache_path: cache_path.clone(),
+        now_unix: 1_700_000_000i64,
+        check_wait_ms: 2_000u64,
+    }
+}
+
+test "semver parsing and comparison" {
+    let (a, b, c, pre, ok) = parse_semver("v1.2.3-rc1+build")
+    assert ok && a == 1i64 && b == 2i64 && c == 3i64 && pre == "rc1"
+    let (a2, b2, c2, pre2, ok2) = parse_semver("  v0.5.0  ")
+    assert ok2 && a2 == 0i64 && b2 == 5i64 && c2 == 0i64 && pre2 == ""
+    let (_, _, _, _, ok3) = parse_semver("dev")
+    assert !ok3
+    let (_, _, _, _, ok4) = parse_semver("v1.2")
+    assert !ok4
+    let (_, _, _, _, ok5) = parse_semver("v1.2.3.4")
+    assert !ok5
+    assert !parse_semver("v1.2.-3").4
+
+    assert version_newer("v0.5.0", "v0.4.0")
+    assert version_newer("v1.0.0", "v0.9.9")
+    assert version_newer("v0.4.1", "v0.4.0")
+    assert version_newer("0.5.0", "0.4.0")
+    assert !version_newer("v0.5.0", "v0.5.0")
+    assert !version_newer("v0.4.0", "v0.5.0")
+    assert version_newer("v0.5.0", "v0.5.0-rc1")
+    assert !version_newer("v0.5.0-rc1", "v0.5.0")
+    assert !version_newer("v0.5.0", "dev")
+    assert !version_newer("dev", "v0.4.0")
+    assert !version_newer("", "v0.4.0")
+}
+
+test "asset naming by platform" {
+    assert update_asset_name("darwin", "arm64")? == "mini-darwin-arm64"
+    assert update_asset_name("darwin", "amd64")? == "mini-darwin-amd64"
+    assert update_asset_name("linux", "arm64")? == "mini-linux-arm64"
+    assert update_asset_name("linux", "amd64")? == "mini-linux-amd64"
+    assert update_asset_name("windows", "arm64")? == "mini-windows-arm64.exe"
+    assert update_asset_name("windows", "amd64")? == "mini-windows-amd64.exe"
+    let err = try {
+        let _ = update_asset_name("freebsd", "amd64")?
+        ""
+    } catch {
+        e => e.text()
+    }
+    assert err.contains("unsupported platform freebsd/amd64")
+}
+
+test "checksum line parsing" {
+    let data = "AABBCC  mini-linux-amd64\r\n112233  mini-darwin-arm64\r\n"
+    assert parse_checksum(data, "mini-linux-amd64")? == "aabbcc"
+    let err = try {
+        let _ = parse_checksum(data, "missing")?
+        ""
+    } catch {
+        e => e.text()
+    }
+    assert err.contains("checksums.txt has no entry for missing")
+}
+
+test "fetch_latest_version via API" {
+    provide {
+        std.sys.Env.Test,
+        http.Client.Stub(http.ClientStubConfig.empty().with_route(api_route())),
+    } {
+        let cfg = UpdateConfig {
+            api_url: "https://example.test/api",
+            download_url: "https://example.test/releases",
+            cache_path: "",
+            now_unix: 1_700_000_000i64,
+        }
+        assert fetch_latest_version(cfg)? == "v0.5.0"
+    }
+}
+
+test "fetch_latest_version redirect fallback with Location header" {
+    provide {
+        std.sys.Env.Test,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let h = http.ClientHeaders.new()
+        h.set("Location", "https://github.com/arnavprabhu/mini/releases/tag/v0.6.0") ?? ()
+        http.ClientStubCtrl.add_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Exact { path: "/api" }, 403u16, "rate limit"))
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Exact { path: "/releases/latest" }, 302u16, move h, std.bytes.of_str("")))
+        let cfg = UpdateConfig {
+            api_url: "https://example.test/api",
+            download_url: "https://example.test/releases",
+            now_unix: 1_700_000_000i64,
+        }
+        assert fetch_latest_version(cfg)? == "v0.6.0"
+    }
+}
+
+test "updater up-to-date bad checksum and install" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Random.Fixed,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+    } {
+        let td = std.r#test.TempDir.with_prefix("mini-update-test")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let asset = update_asset_name(host_os_name(), host_arch_name())?
+        let script = "#!/bin/sh\necho updated-v0.5.0\n"
+        let new_bin = std.bytes.of_str(script)
+        let good_sum = sha256_hex(new_bin.view_of())
+        let good_checksum = "$good_sum  $asset\n"
+        let bad_checksum = "${std.text.repeat("0", 64u64)}  $asset\n"
+        let target = td.join("mini")?
+        let cache_path = td.join("update-check.json")?
+        std.sys.Fs.write(target, std.bytes.of_str("old-binary"))?
+        let old_text = std.sys.Fs.read_text(target)?
+        assert old_text == "old-binary"
+
+        // Already up to date skips download.
+        provide {
+            http.Client.Stub(update_routes(good_checksum, asset, script)),
+        } {
+            let cfg = test_update_config(cache_path, "v0.5.0")
+            let out = ""
+            run_update(cfg, "", target, mut out)?
+            assert out.contains("already up to date")
+            assert std.sys.Fs.read_text(target)? == "old-binary"
+        }
+
+        // Checksum mismatch fails without touching target.
+        provide {
+            http.Client.Stub(update_routes(bad_checksum, asset, script)),
+        } {
+            let cfg = test_update_config(cache_path, "v0.4.0")
+            let out = ""
+            let err = try {
+                run_update(cfg, "", target, mut out)?
+                ""
+            } catch {
+                e => e.text()
+            }
+            assert err.contains("checksum mismatch")
+            assert std.sys.Fs.read_text(target)? == "old-binary"
+        }
+
+        // Successful update verifies checksum and replaces target atomically.
+        provide {
+            http.Client.Stub(update_routes(good_checksum, asset, script)),
+        } {
+            let cfg = test_update_config(cache_path, "v0.4.0")
+            let out = ""
+            run_update(cfg, "", target, mut out)?
+            assert out.contains("downloading mini v0.5.0 ($asset)...")
+            assert out.contains("updated mini: v0.4.0 -> v0.5.0")
+            let got = std.sys.Fs.read(target)?
+            assert std.text.from_utf8_lossy(got.view_of()) == script
+            let st_show = std.text.show(std.sys.Fs.stat(target)?)
+            if !std.os.windows() {
+                assert st_show.contains("mode: 33261")
+            }
+            let cache = update_read_cache_at(cfg)
+            assert cache.latest == "v0.5.0"
+            assert cache.checked_at == 1_700_000_000i64
+        }
+    }
+}
+
+test "update notice behavior" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Random.Fixed,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        http.Client.Stub(http.ClientStubConfig.empty().with_route(api_route())),
+    } {
+        let td = std.r#test.TempDir.with_prefix("mini-notice-test")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let cache_path = td.join("update-check.json")?
+        let cfg = test_update_config(cache_path, "v0.4.0")
+
+        // Dev build never notifies.
+        assert update_notice_with(cfg, "dev") == ""
+        assert http.ClientStubCtrl.request_count() == 0u64
+
+        // Opt-out via env var skips check.
+        std.sys.Env.Test.set("MINI_NO_UPDATE_CHECK", "1")
+        assert update_notice_with(cfg, "v0.4.0") == ""
+        assert http.ClientStubCtrl.request_count() == 0u64
+        std.sys.Env.Test.unset("MINI_NO_UPDATE_CHECK")
+
+        // Cold cache fetches latest and shows notice.
+        let want = "update available: v0.4.0 → v0.5.0 · run 'mini update'"
+        assert update_notice_with(cfg, "v0.4.0") == want
+        assert http.ClientStubCtrl.request_count() == 1u64
+
+        // Fresh cache serves immediately without hitting network again.
+        assert update_notice_with(cfg, "v0.4.0") == want
+        assert http.ClientStubCtrl.request_count() == 1u64
+
+        // Up-to-date version produces no notice.
+        assert update_notice_with(cfg, "v0.5.0") == ""
+    }
+}
+
+test "duckduckgo result parsing" {
+    assert parse_search(SAMPLE_SEARCH) == WANT_SEARCH
+    assert parse_search("<html>nothing here</html>") == ""
+}
+
+test "html text conversion" {
+    let want = "T\n\nHello world\n\nA & B\nnext\n\none\n\ntwo"
+    assert html2text(SAMPLE_HTML) == want
+    assert html2text("<html><body>plain</body></html>") == "plain"
+    assert html2text("<title></title><body>x</body>") == "x"
+}
+
+test "entity decoding and search url" {
+    assert html_unescape("A &amp; B &lt;x&gt; &quot;q&quot; &#39;s&#39; &#x27;t&#x27;") == "A & B <x> \"q\" 's' 't'"
+    assert html_unescape("no entities &amp") == "no entities &amp"
+    assert html_unescape("&copy; &mdash; &hellip; &nbsp; &#x1F600;") == "© — … \u{00A0} 😀"
+    assert html_unescape("&#0;") == "\u{FFFD}"
+    assert search_url("//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fa%3Fb%3D1&amp;rut=x") == "https://example.com/a?b=1"
+    assert search_url("https://direct.example/x?a=1&b=2") == "https://direct.example/x?a=1&b=2"
+}
+
+test "http text redirect and limit" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let h = http.ClientHeaders.new()
+        h.set("Location", "/final") ?? ()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Exact { path: "/start" }, 302u16, move h, std.bytes.of_str("")))
+        let h2 = http.ClientHeaders.new()
+        h2.set("Content-Type", "text/plain") ?? ()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Exact { path: "/final" }, 200u16, move h2, std.bytes.of_str("abcdefghij")))
+        let got = http_get_text("https://example.test/start", 1000u64, 4u64)?
+        assert got.status == 200u16
+        assert got.content_type == "text/plain"
+        assert got.body == "abcd"
+    }
+}
+
+test "search and fetch tools" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        http.ClientStubCtrl.add_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Exact { path: "/html/" }, 200u16, SAMPLE_SEARCH))
+        let h = http.ClientHeaders.new()
+        h.set("Content-Type", "text/html; charset=utf-8") ?? ()
+        let page = "<html><head><title>Page</title></head><body><h1>Hello</h1><p>World</p></body></html>"
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Exact { path: "/page" }, 200u16, move h, std.bytes.of_str(page)))
+        let search_args = j_obj([("query", j_str("bufio"))])
+        assert tool_search(search_args) == WANT_SEARCH
+        let fetch_args = j_obj([("url", j_str("https://example.test/page"))])
+        assert tool_fetch(fetch_args) == "Page\n\nHello\n\nWorld"
+        let not_found = j_obj([("url", j_str("https://example.test/missing"))])
+        assert tool_fetch(not_found).contains("error:")
+    }
+}

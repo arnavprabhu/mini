@@ -1,0 +1,1357 @@
+namespace mini
+
+// ============================================================================
+// Streaming Markdown renderer (port of md.go)
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum MdState {
+    Start,
+    Line,
+    Heading,
+    FenceOpen,
+    FenceStart,
+    FenceBody,
+    FenceClose,
+    Table,
+}
+
+@derive(Copy, Eq)
+priv enum TableAlign {
+    Left,
+    Center,
+    Right,
+}
+
+pub struct MdRenderer {
+    priv buf: str = "",
+    priv state: MdState = .Start,
+    priv indented: bool = false,
+    priv bold: bool = false,
+    priv italic: bool = false,
+    priv strike: bool = false,
+    priv code: bool = false,
+    priv prev_word: bool = false,
+    priv fence_char: u8 = 0,
+    priv fence_cyan: bool = false,
+
+    priv width: u64 = 0,
+    priv base: str = "",
+    priv base_open: bool = false,
+    priv col: u64 = 0,
+    priv line_indent: str = "",
+    priv cont: str = "",
+    priv cont_w: u64 = 0,
+    priv hold: str = "",
+    priv hold_w: u64 = 0,
+    priv spaces: str = "",
+    priv line_words: u64 = 0,
+    priv min_words: u64 = 0,
+    priv no_wrap: bool = false,
+    priv table_lines: Vec<str> = [],
+    priv table_nl: bool = false,
+    priv is_tty: bool = true,
+}
+
+pub fn md_new(width: u64, is_tty: bool, dim_mode: bool) -> MdRenderer {
+    let m = MdRenderer {}
+    m.width = width
+    m.is_tty = is_tty
+    if dim_mode {
+        m.base = "\x1b[2m"
+    }
+    m
+}
+
+// Write adds a chunk and returns the text that can be printed now.
+// When is_tty is false, the renderer passes chunks through raw.
+pub fn MdRenderer.write(mut m: MdRenderer, chunk: str) -> str {
+    if !m.is_tty {
+        return chunk.clone()
+    }
+    m.buf.push(chunk)
+    m.run(false)
+}
+
+// Flush ends the answer: it returns what is still held back and resets all styles.
+pub fn MdRenderer.flush(mut m: MdRenderer) -> str {
+    if !m.is_tty {
+        return ""
+    }
+    let b = std.text.Builder.new()
+    let rest = m.run(true)
+    b.push_str(rest)
+    if m.width > 0 {
+        m.end_word(mut b)
+        b.push_str(m.spaces)
+    }
+    if m.bold || m.italic || m.strike || m.code || m.fence_cyan || m.base_open {
+        b.push_str("\x1b[0m")
+    }
+    let out = b.finish()
+    m.reset()
+    out
+}
+
+priv fn MdRenderer.reset(mut m: MdRenderer) {
+    m.buf = ""
+    m.state = .Start
+    m.indented = false
+    m.bold = false
+    m.italic = false
+    m.strike = false
+    m.code = false
+    m.prev_word = false
+    m.fence_char = 0
+    m.fence_cyan = false
+    m.width = 0
+    m.base = ""
+    m.base_open = false
+    m.col = 0
+    m.line_indent = ""
+    m.cont = ""
+    m.cont_w = 0
+    m.hold = ""
+    m.hold_w = 0
+    m.spaces = ""
+    m.line_words = 0
+    m.min_words = 0
+    m.no_wrap = false
+    m.table_lines.clear()
+    m.table_nl = false
+}
+
+// ============================================================================
+// Width and UTF-8 helpers
+// ============================================================================
+
+priv fn md_rune_width(r: u32) -> u64 {
+    // Go's edWidth returns 1 for control bytes (including tab and invalid
+    // byte values), 0 for combining/zero-width marks, and 2 for wide CJK and
+    // emoji ranges. std.text.char_width provides the Unicode character tables.
+    if r < 32u32 || r == 127u32 || (r >= 128u32 && r <= 159u32) {
+        return 1
+    }
+    if r == 0x200Du32 || (r >= 0xFE00u32 && r <= 0xFE0Fu32) {
+        return 0
+    }
+    if r < 1114112u32 && (r < 55296u32 || r > 57343u32) {
+        std.text.char_width(std.text.Char(r))
+    } else {
+        1
+    }
+}
+
+// textWidth is the display width of plain text.
+priv fn text_width(s: str) -> u64 {
+    let n = s.len()
+    let w: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let (r, sz, _full) = decode_utf8(s, i)
+        w += md_rune_width(r)
+        i += sz
+    }
+    w
+}
+
+// isWordByte reports whether b is an ASCII letter or digit.
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+// decode_utf8 decodes one UTF-8 scalar from s at byte at.
+// Returns (code point, byte length, full). full is false only when the
+// available bytes are a valid prefix of a multi-byte scalar that is cut off.
+priv fn decode_utf8(s: str, at: u64) -> (u32, u64, bool) {
+    let n = s.len()
+    let b0 = s.byte(at)
+    if b0 < 128 {
+        return (b0.to_u32(), 1, true)
+    }
+    if b0 >= 0xC2 && b0 <= 0xDF {
+        if at + 1 >= n {
+            return (0xFFFDu32, 1, false)
+        }
+        let b1 = s.byte(at + 1)
+        if b1 < 0x80 || b1 > 0xBF {
+            return (0xFFFDu32, 1, true)
+        }
+        let c = ((b0.to_u32() - 0xC0u32) << 6) | (b1.to_u32() - 0x80u32)
+        return (c, 2, true)
+    }
+    if b0 >= 0xE0 && b0 <= 0xEF {
+        if at + 1 >= n {
+            return (0xFFFDu32, 1, false)
+        }
+        let b1 = s.byte(at + 1)
+        let lo = if b0 == 0xE0 { 0xA0u8 } else if b0 == 0xED { 0x80u8 } else { 0x80u8 }
+        let hi = if b0 == 0xED { 0x9Fu8 } else { 0xBFu8 }
+        if b1 < lo || b1 > hi {
+            return (0xFFFDu32, 1, true)
+        }
+        if at + 2 >= n {
+            return (0xFFFDu32, 1, false)
+        }
+        let b2 = s.byte(at + 2)
+        if b2 < 0x80 || b2 > 0xBF {
+            return (0xFFFDu32, 1, true)
+        }
+        let c = ((b0.to_u32() - 0xE0u32) << 12)
+            | ((b1.to_u32() - 0x80u32) << 6)
+            | (b2.to_u32() - 0x80u32)
+        return (c, 3, true)
+    }
+    if b0 >= 0xF0 && b0 <= 0xF4 {
+        if at + 1 >= n {
+            return (0xFFFDu32, 1, false)
+        }
+        let b1 = s.byte(at + 1)
+        let lo = if b0 == 0xF0 { 0x90u8 } else if b0 == 0xF4 { 0x80u8 } else { 0x80u8 }
+        let hi = if b0 == 0xF4 { 0x8Fu8 } else { 0xBFu8 }
+        if b1 < lo || b1 > hi {
+            return (0xFFFDu32, 1, true)
+        }
+        if at + 2 >= n {
+            return (0xFFFDu32, 1, false)
+        }
+        let b2 = s.byte(at + 2)
+        if b2 < 0x80 || b2 > 0xBF {
+            return (0xFFFDu32, 1, true)
+        }
+        if at + 3 >= n {
+            return (0xFFFDu32, 1, false)
+        }
+        let b3 = s.byte(at + 3)
+        if b3 < 0x80 || b3 > 0xBF {
+            return (0xFFFDu32, 1, true)
+        }
+        let c = ((b0.to_u32() - 0xF0u32) << 18)
+            | ((b1.to_u32() - 0x80u32) << 12)
+            | ((b2.to_u32() - 0x80u32) << 6)
+            | (b3.to_u32() - 0x80u32)
+        return (c, 4, true)
+    }
+    (0xFFFDu32, 1, true)
+}
+
+priv fn slice_owned(s: str, from: u64, to: u64) -> str {
+    let v: view str = s[from..to]
+    v.to_owned()
+}
+
+priv fn tail_from(s: str, from: u64) -> str {
+    slice_owned(s, from, s.len())
+}
+
+priv fn find_byte_or_len(s: str, needle: u8) -> u64 {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == needle {
+            return i
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn find_byte_from(s: str, from: u64, needle: u8) -> u64 {
+    let n = s.len()
+    let i: u64 = from
+    while i < n {
+        if s.byte(i) == needle {
+            return i
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn contains_byte(s: str, needle: u8) -> bool {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == needle {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+// ============================================================================
+// Markdown detection helpers
+// ============================================================================
+
+// isRuleLine checks whether s (a complete line without \n) is a horizontal rule
+// of ch (3+ of ch, only ch/spaces/tabs).
+priv fn is_rule_line(s: str, ch: u8) -> bool {
+    let count: u64 = 0
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == ch {
+            count += 1
+        } else if b == ' ' || b == '\t' {
+        } else {
+            return false
+        }
+        i += 1
+    }
+    count >= 3
+}
+
+priv fn only_rule_chars(s: str, ch: u8) -> bool {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b != ch && b != ' ' && b != '\t' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+// onlyChars reports whether every byte in s is one of allowed.
+priv fn only_chars(s: str, allowed: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        if !contains_byte(allowed, s.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+// isTableSepLine reports whether line is a Markdown table separator like |---|---|.
+priv fn is_table_sep_line(line: str) -> bool {
+    let trimmed = line.trim()
+    if trimmed.len() < 3 || !only_chars(trimmed, "|-: \t") {
+        return false
+    }
+    trimmed.contains("-") && trimmed.contains("|")
+}
+
+// splitTableRow splits a Markdown table row into trimmed cell strings,
+// honoring escaped \|.
+priv fn split_table_row(line: str) -> Vec<str> {
+    let s = line.trim()
+    s = trim_prefix(s, "|")
+    if s.ends_with("|") && !s.ends_with("\\|") {
+        s = slice_owned(s, 0, s.len() - 1)
+    }
+    let cells: Vec<str> = []
+    let cur = ""
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == '\\' && i + 1 < n && s.byte(i + 1) == '|' {
+            cur.push("|")
+            i += 2
+            continue
+        }
+        if b == '|' {
+            cells.push(cur.trim())
+            cur = ""
+            i += 1
+            continue
+        }
+        let (r, sz, _full) = decode_utf8(s, i)
+        if sz == 0 {
+            sz = 1
+        }
+        let piece = if r == 0xFFFDu32 && sz == 1 {
+            // Preserve a literal backslash or other single byte as decoded.
+            slice_owned(s, i, i + 1)
+        } else {
+            slice_owned(s, i, i + sz)
+        }
+        cur.push(piece)
+        i += sz
+    }
+    cells.push(cur.trim())
+    cells
+}
+
+// parseTableAligns reads left/center/right alignment per column from the
+// separator row.
+priv fn parse_table_aligns(sep_line: str) -> Vec<TableAlign> {
+    let cells = split_table_row(sep_line)
+    let aligns: Vec<TableAlign> = Vec.with_capacity(cells.len())
+    for c in cells {
+        let t = c.trim()
+        let left = t.starts_with(":")
+        let right = t.ends_with(":")
+        if left && right {
+            aligns.push(TableAlign.Center)
+        } else if right {
+            aligns.push(TableAlign.Right)
+        } else {
+            aligns.push(TableAlign.Left)
+        }
+    }
+    aligns
+}
+
+// ansiDisplayWidth returns the visible terminal column width of s, skipping
+// ANSI CSI sequences.
+priv fn ansi_display_width(s: str) -> u64 {
+    let w: u64 = 0
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == 0x1b && i + 1 < n && s.byte(i + 1) == '[' {
+            let j = i + 2
+            while j < n && !(s.byte(j) >= 0x40 && s.byte(j) <= 0x7e) {
+                j += 1
+            }
+            if j < n {
+                i = j + 1
+                continue
+            }
+        }
+        let (r, sz, _full) = decode_utf8(s, i)
+        w += md_rune_width(r)
+        i += sz
+    }
+    w
+}
+
+// ============================================================================
+// Inline rendering and table rendering
+// ============================================================================
+
+// renderInlineText renders a single line of inline Markdown without wrapping,
+// preserving base style.
+priv fn render_inline_text(s: str, base: str, bold: bool) -> str {
+    let r = md_new(0, true, false)
+    r.state = .Line
+    r.base = base.clone()
+    let wrap_bold = bold && !s.contains("**") && !s.contains("__")
+    if wrap_bold {
+        r.bold = true
+    }
+    let first = r.write(s)
+    let rest = r.flush()
+    let out = std.text.concat(first, rest)
+    if !base.is_empty() {
+        let trimmed = trim_suffix(out, "\x1b[0m")
+        if wrap_bold {
+            let b = std.text.Builder.new()
+            b.push_str("\x1b[1m")
+            b.push_str(trimmed)
+            b.push_str("\x1b[0m")
+            b.push_str(base)
+            b.finish()
+        } else {
+            let b = std.text.Builder.new()
+            b.push_str(trimmed)
+            b.push_str(base)
+            b.finish()
+        }
+    } else if wrap_bold {
+        let trimmed = trim_suffix(out, "\x1b[0m")
+        let b = std.text.Builder.new()
+        b.push_str("\x1b[1m")
+        b.push_str(trimmed)
+        b.push_str("\x1b[0m")
+        b.finish()
+    } else {
+        out
+    }
+}
+
+// padCell pads rendered cell text of visible width vis_w to col_w according to align.
+priv fn pad_cell(rendered: str, vis_w: u64, col_w: u64, align: TableAlign) -> str {
+    if vis_w >= col_w {
+        return rendered.clone()
+    }
+    let pad = col_w - vis_w
+    let sb = std.text.Builder.new()
+    if align == TableAlign.Right {
+        sb.push_str(std.text.repeat(" ", pad))
+        sb.push_str(rendered)
+    } else if align == TableAlign.Center {
+        let left = pad / 2
+        let right = pad - left
+        sb.push_str(std.text.repeat(" ", left))
+        sb.push_str(rendered)
+        sb.push_str(std.text.repeat(" ", right))
+    } else {
+        sb.push_str(rendered)
+        sb.push_str(std.text.repeat(" ", pad))
+    }
+    sb.finish()
+}
+
+priv fn table_border(col_w: Vec<u64>, left: str, mid: str, right: str, base: str) -> str {
+    let sb = std.text.Builder.new()
+    sb.push_str("\x1b[2m")
+    sb.push_str(left)
+    for c in 0..col_w.len() {
+        if c > 0 {
+            sb.push_str(mid)
+        }
+        sb.push_str(std.text.repeat("─", col_w[c] + 2))
+    }
+    sb.push_str(right)
+    sb.push_str("\x1b[0m")
+    if !base.is_empty() {
+        sb.push_str(base)
+    }
+    sb.finish()
+}
+
+// renderTable renders a buffered Markdown table (header + separator + body
+// rows) as a box-drawn table.
+priv fn render_table(lines: Vec<str>, base: str) -> str {
+    if lines.len() < 2 {
+        return std.text.join(lines, "\n")
+    }
+    let aligns = parse_table_aligns(lines[1])
+    let rows: Vec<Vec<str>> = []
+    rows.push(split_table_row(lines[0]))
+    for i in 2..lines.len() {
+        rows.push(split_table_row(lines[i]))
+    }
+    let cols = aligns.len()
+    for row in rows {
+        if row.len() > cols {
+            cols = row.len()
+        }
+    }
+    while aligns.len() < cols {
+        aligns.push(TableAlign.Left)
+    }
+    let rendered: Vec<Vec<str>> = Vec.with_capacity(rows.len())
+    let widths: Vec<Vec<u64>> = Vec.with_capacity(rows.len())
+    let col_w: Vec<u64> = []
+    for _c in 0..cols {
+        col_w.push(1)
+    }
+    for r_idx in 0..rows.len() {
+        let rendered_row: Vec<str> = Vec.with_capacity(cols)
+        let widths_row: Vec<u64> = Vec.with_capacity(cols)
+        for c in 0..cols {
+            let raw: str = if c < rows[r_idx].len() {
+                rows[r_idx][c].clone()
+            } else {
+                ""
+            }
+            let cell: str = if !raw.is_empty() {
+                render_inline_text(raw, base, r_idx == 0)
+            } else {
+                ""
+            }
+            let w = ansi_display_width(cell)
+            rendered_row.push(cell)
+            widths_row.push(w)
+            if w > col_w[c] {
+                col_w[c] = w
+            }
+        }
+        rendered.push(rendered_row)
+        widths.push(widths_row)
+    }
+
+    let bar = std.text.concat("\x1b[2m│\x1b[0m", base)
+    let out: Vec<str> = []
+    out.push(table_border(col_w, "┌", "┬", "┐", base))
+    for r_idx in 0..rows.len() {
+        let sb = std.text.Builder.new()
+        sb.push_str(bar)
+        for c in 0..cols {
+            sb.push_str(" ")
+            sb.push_str(pad_cell(rendered[r_idx][c], widths[r_idx][c], col_w[c], aligns[c]))
+            sb.push_str(" ")
+            sb.push_str(bar)
+        }
+        out.push(sb.finish())
+        if r_idx == 0 {
+            out.push(table_border(col_w, "├", "┼", "┤", base))
+        }
+    }
+    out.push(table_border(col_w, "└", "┴", "┘", base))
+    std.text.join(out, "\n")
+}
+
+// ============================================================================
+// Renderer internals
+// ============================================================================
+
+// raw writes an escape sequence now, or holds it with the current word so the
+// order of text and styles stays the same.
+priv fn MdRenderer.raw(mut m: MdRenderer, mut b: std.text.Builder, s: str) {
+    if m.width > 0 && !m.no_wrap && (!m.hold.is_empty() || !m.spaces.is_empty()) {
+        m.hold.push(s)
+        return
+    }
+    b.push_str(s)
+}
+
+// text takes one visible scalar: spaces wait for the next word, and a word is
+// held until it ends so a wrap can be decided before it is written.
+priv fn MdRenderer.text(mut m: MdRenderer, mut b: std.text.Builder, s: str, r: u32) {
+    m.prev_word = s.len() == 1 && is_word_byte(s.byte(0))
+    if m.width == 0 || m.no_wrap {
+        b.push_str(s)
+        return
+    }
+    if r == ' ' || r == '\t' {
+        m.end_word(mut b)
+        m.spaces.push(s)
+        return
+    }
+    m.hold.push(s)
+    m.hold_w += md_rune_width(r)
+}
+
+// writePlain feeds plain text string s through m.text scalar by scalar.
+priv fn MdRenderer.write_plain(mut m: MdRenderer, mut b: std.text.Builder, s: str) {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let (r, sz, _full) = decode_utf8(s, i)
+        let piece = slice_owned(s, i, i + sz)
+        m.text(mut b, piece, r)
+        i += sz
+    }
+}
+
+// endWord writes the held word, first wrapping to a new line when it does not fit.
+priv fn MdRenderer.end_word(mut m: MdRenderer, mut b: std.text.Builder) {
+    if m.hold.is_empty() {
+        return
+    }
+    let spaces_w = text_width(m.spaces)
+    let w: u64 = spaces_w
+    if m.line_words >= m.min_words && m.col + spaces_w + m.hold_w > m.width {
+        m.spaces = ""
+        w = 0
+        b.push_str("\n")
+        b.push_str(m.cont)
+        m.col = m.cont_w
+        m.line_words = 0
+        m.min_words = 1
+    }
+    b.push_str(m.spaces)
+    b.push_str(m.hold)
+    m.col += w + m.hold_w
+    m.spaces = ""
+    m.hold = ""
+    m.hold_w = 0
+    m.line_words += 1
+}
+
+// lineEnd ends an input line: it writes the held word and spaces, closes the
+// inline styles and writes the newline.
+priv fn MdRenderer.line_end(mut m: MdRenderer, mut b: std.text.Builder) {
+    if m.width > 0 {
+        m.end_word(mut b)
+        b.push_str(m.spaces)
+        m.spaces = ""
+    }
+    if m.bold || m.italic || m.strike || m.code {
+        b.push_str("\x1b[0m")
+        if !m.base.is_empty() {
+            b.push_str(m.base)
+            m.base_open = true
+        }
+        m.bold = false
+        m.italic = false
+        m.strike = false
+        m.code = false
+    }
+    b.push_str("\n")
+    m.col = 0
+    m.line_words = 0
+    m.line_indent = ""
+    m.cont = ""
+    m.cont_w = 0
+    m.indented = false
+    m.no_wrap = false
+    m.prev_word = false
+}
+
+// textRune takes one scalar from the buffer as text. It returns false when the
+// scalar is not complete yet and must be held for the next chunk.
+priv fn MdRenderer.text_rune(mut m: MdRenderer, mut b: std.text.Builder, eof: bool) -> bool {
+    let (r, size, full) = decode_utf8(m.buf, 0)
+    if r == 0xFFFDu32 && size == 1 && !full && !eof {
+        return false
+    }
+    if r == 0xFFFDu32 && size == 1 {
+        let s = std.text.from_scalar(0xFFFDu32)
+        m.text(mut b, s, 0xFFFDu32)
+        m.buf = tail_from(m.buf, 1)
+        return true
+    }
+    let s = slice_owned(m.buf, 0, size)
+    m.text(mut b, s, r)
+    m.buf = tail_from(m.buf, size)
+    true
+}
+
+priv fn MdRenderer.toggle_bold(mut m: MdRenderer, mut b: std.text.Builder) {
+    m.bold = !m.bold
+    if m.bold {
+        m.raw(mut b, "\x1b[1m")
+    } else {
+        m.restyle(mut b)
+    }
+}
+
+priv fn MdRenderer.toggle_italic(mut m: MdRenderer, mut b: std.text.Builder) {
+    m.italic = !m.italic
+    if m.italic {
+        m.raw(mut b, "\x1b[3m")
+    } else {
+        m.restyle(mut b)
+    }
+}
+
+priv fn MdRenderer.toggle_strike(mut m: MdRenderer, mut b: std.text.Builder) {
+    m.strike = !m.strike
+    if m.strike {
+        m.raw(mut b, "\x1b[9m")
+    } else {
+        m.restyle(mut b)
+    }
+}
+
+priv fn MdRenderer.toggle_code(mut m: MdRenderer, mut b: std.text.Builder) {
+    m.code = !m.code
+    if m.code {
+        m.raw(mut b, "\x1b[36m")
+    } else {
+        m.restyle(mut b)
+    }
+}
+
+// restyle resets ANSI and re-emits every currently active inline style.
+priv fn MdRenderer.restyle(mut m: MdRenderer, mut b: std.text.Builder) {
+    m.raw(mut b, "\x1b[0m")
+    if !m.base.is_empty() {
+        let base = m.base.clone()
+        m.raw(mut b, base)
+    }
+    if m.bold {
+        m.raw(mut b, "\x1b[1m")
+    }
+    if m.italic {
+        m.raw(mut b, "\x1b[3m")
+    }
+    if m.strike {
+        m.raw(mut b, "\x1b[9m")
+    }
+    if m.code {
+        m.raw(mut b, "\x1b[36m")
+    }
+}
+
+// tryLink tries to parse a Markdown link [label](url) at the start of m.buf.
+// Returns (handled, needMore).
+priv fn MdRenderer.try_link(mut m: MdRenderer, mut b: std.text.Builder, eof: bool) -> (bool, bool) {
+    let nl = find_byte_or_len(m.buf, '\n')
+    let limit = if nl < m.buf.len() { nl } else { m.buf.len() }
+    let line = slice_owned(m.buf, 0, limit)
+    let close_br = find_byte_or_len(line, ']')
+    if close_br == line.len() {
+        if nl == m.buf.len() && !eof && line.len() < 512 {
+            return (false, true)
+        }
+        return (false, false)
+    }
+    if close_br + 1 >= line.len() {
+        if nl == m.buf.len() && !eof {
+            return (false, true)
+        }
+        return (false, false)
+    }
+    if line.byte(close_br + 1) != '(' {
+        return (false, false)
+    }
+    let close_par_pos = find_byte_from(line, close_br + 2, ')')
+    if close_par_pos == line.len() {
+        if nl == m.buf.len() && !eof && line.len() < 512 {
+            return (false, true)
+        }
+        return (false, false)
+    }
+    let close_par = close_par_pos - (close_br + 2)
+    let label = slice_owned(line, 1, close_br)
+    let href = slice_owned(line, close_br + 2, close_br + 2 + close_par)
+    if label.is_empty() || href.is_empty() || href.contains(" ") || href.contains("\t") {
+        return (false, false)
+    }
+    m.raw(mut b, "\x1b[4m")
+    m.write_plain(mut b, label)
+    m.restyle(mut b)
+    m.text(mut b, " ", ' ')
+    m.raw(mut b, "\x1b[2m")
+    let paren = std.text.concat(std.text.concat("(", href), ")")
+    m.write_plain(mut b, paren)
+    m.restyle(mut b)
+    let adv = close_br + 2 + close_par + 1
+    m.buf = tail_from(m.buf, adv)
+    (true, false)
+}
+
+priv fn MdRenderer.flush_table(mut m: MdRenderer, mut b: std.text.Builder) {
+    if m.table_lines.len() >= 2 {
+        let rendered = render_table(m.table_lines, m.base)
+        b.push_str(rendered)
+    } else if m.table_lines.len() == 1 {
+        let line = m.table_lines[0].clone()
+        let rendered = render_inline_text(line, m.base, false)
+        b.push_str(rendered)
+    }
+    if m.table_nl {
+        b.push_str("\n")
+    }
+    m.table_lines.clear()
+    m.table_nl = false
+    m.col = 0
+    m.line_words = 0
+    m.line_indent = ""
+    m.cont = ""
+    m.cont_w = 0
+    m.indented = false
+    m.no_wrap = false
+    m.prev_word = false
+    m.state = .Start
+}
+
+// run renders as much of the buffer as is unambiguous; eof means the input ends.
+priv fn MdRenderer.run(mut m: MdRenderer, eof: bool) -> str {
+    let b = std.text.Builder.new()
+    if !m.base.is_empty() && !m.base_open && !m.buf.is_empty() {
+        let base = m.base.clone()
+        b.push_str(base)
+        m.base_open = true
+    }
+    loop {
+        match m.state {
+            .Start => {
+                while !m.buf.is_empty() {
+                    let bc = m.buf.byte(0)
+                    if bc != ' ' && bc != '\t' {
+                        break
+                    }
+                    let piece = slice_owned(m.buf, 0, 1)
+                    b.push_str(piece)
+                    m.line_indent.push(piece)
+                    m.col += md_rune_width(bc.to_u32())
+                    m.buf = tail_from(m.buf, 1)
+                    m.indented = true
+                }
+                m.cont = m.line_indent.clone()
+                m.cont_w = text_width(m.cont)
+                m.min_words = 1
+                if m.buf.is_empty() {
+                    return b.finish()
+                }
+                let c = m.buf.byte(0)
+                if c == '|' {
+                    m.table_lines.clear()
+                    m.table_nl = false
+                    m.state = .Table
+                    continue
+                }
+                if m.width > 0 && c >= '0' && c <= '9' {
+                    // Hold a run of digits: it may be the marker of a numbered item.
+                    let n: u64 = 0
+                    while n < m.buf.len() && m.buf.byte(n) >= '0' && m.buf.byte(n) <= '9' {
+                        n += 1
+                    }
+                    if n == m.buf.len() {
+                        if !eof {
+                            return b.finish()
+                        }
+                    } else if m.buf.byte(n) == '.' {
+                        if n + 1 == m.buf.len() && !eof {
+                            return b.finish()
+                        }
+                        if n + 1 < m.buf.len() && m.buf.byte(n + 1) == ' ' {
+                            let cb = std.text.Builder.new()
+                            cb.push_str(m.line_indent)
+                            cb.push_str(std.text.repeat(" ", n + 2))
+                            m.cont = cb.finish()
+                            m.cont_w = text_width(m.cont)
+                            m.min_words = 2 // the marker and the first word stay together
+                        }
+                    }
+                    m.state = .Line
+                    continue
+                }
+                if c == '#' && !m.indented {
+                    let n: u64 = 0
+                    while n < m.buf.len() && m.buf.byte(n) == '#' {
+                        n += 1
+                    }
+                    if n == m.buf.len() {
+                        if !eof {
+                            return b.finish() // could still become a heading
+                        }
+                        m.state = .Line
+                        continue
+                    }
+                    if n > 6 || m.buf.byte(n) != ' ' {
+                        m.state = .Line
+                        continue
+                    }
+                    m.bold = true
+                    b.push_str("\x1b[1m")
+                    m.buf = tail_from(m.buf, n + 1)
+                    m.state = .Heading
+                    continue
+                }
+                if c == '>' {
+                    if m.buf.len() < 2 && !eof {
+                        return b.finish()
+                    }
+                    if m.buf.len() >= 2 && m.buf.byte(1) == ' ' {
+                        b.push_str("\x1b[2m│\x1b[0m")
+                        b.push_str(m.base)
+                        b.push_str(" ")
+                        m.col += 2
+                        let cb = std.text.Builder.new()
+                        cb.push_str(m.line_indent)
+                        cb.push_str("\x1b[2m│\x1b[0m")
+                        cb.push_str(m.base)
+                        cb.push_str(" ")
+                        m.cont = cb.finish()
+                        m.cont_w = text_width(m.line_indent) + 2
+                        m.buf = tail_from(m.buf, 2)
+                    } else if m.buf.len() >= 2 && m.buf.byte(1) == '\n' {
+                        b.push_str("\x1b[2m│\x1b[0m")
+                        b.push_str(m.base)
+                        m.col += 1
+                        m.buf = tail_from(m.buf, 1)
+                    }
+                    m.state = .Line
+                    continue
+                }
+                if c == '-' || c == '*' || c == '_' || c == '+' {
+                    // Check for horizontal rule (---, ***, ___) before bullets/emphasis.
+                    if !m.indented && (c == '-' || c == '*' || c == '_') {
+                        let nl = find_byte_or_len(m.buf, '\n')
+                        if nl == m.buf.len() && !eof && only_rule_chars(m.buf, c) && m.buf.len() < 128 {
+                            return b.finish()
+                        }
+                        let line_end = if nl < m.buf.len() { nl } else { m.buf.len() }
+                        let candidate = slice_owned(m.buf, 0, line_end)
+                        if is_rule_line(candidate, c) {
+                            let rw = m.width
+                            if rw == 0 {
+                                rw = 16
+                            } else if rw > 60 {
+                                rw = 60
+                            }
+                            b.push_str("\x1b[2m")
+                            b.push_str(std.text.repeat("─", rw))
+                            b.push_str("\x1b[0m")
+                            b.push_str(m.base)
+                            if nl < m.buf.len() {
+                                m.buf = tail_from(m.buf, nl + 1)
+                                b.push_str("\n")
+                                m.col = 0
+                                m.line_words = 0
+                                m.line_indent = ""
+                                m.cont = ""
+                                m.cont_w = 0
+                                m.indented = false
+                                m.no_wrap = false
+                                m.prev_word = false
+                                continue
+                            }
+                            m.buf = ""
+                            return b.finish()
+                        }
+                    }
+                    if c == '_' {
+                        m.state = .Line
+                        continue
+                    }
+                    if m.buf.len() < 2 && !eof {
+                        return b.finish()
+                    }
+                    if m.buf.len() >= 2 && m.buf.byte(1) == ' ' {
+                        let rest = tail_from(m.buf, 2)
+                        if rest.len() < 4 && !eof
+                            && ("[ ] ".starts_with(rest) || "[x] ".starts_with(rest) || "[X] ".starts_with(rest))
+                        {
+                            return b.finish()
+                        }
+                        if rest.starts_with("[ ] ") {
+                            b.push_str("☐ ")
+                            m.buf = tail_from(m.buf, 6)
+                        } else if rest.starts_with("[x] ") || rest.starts_with("[X] ") {
+                            b.push_str("☑ ")
+                            m.buf = tail_from(m.buf, 6)
+                        } else {
+                            b.push_str("• ")
+                            m.buf = tail_from(m.buf, 2)
+                        }
+                        m.col += 2
+                        let cb = std.text.Builder.new()
+                        cb.push_str(m.line_indent)
+                        cb.push_str("  ")
+                        m.cont = cb.finish()
+                        m.cont_w = text_width(m.cont)
+                    }
+                    m.state = .Line
+                    continue
+                }
+                if (c == '`' || c == '~') && !m.indented {
+                    let n: u64 = 0
+                    while n < m.buf.len() && m.buf.byte(n) == c {
+                        n += 1
+                    }
+                    if n >= 3 {
+                        m.fence_char = c
+                        m.state = .FenceOpen
+                    } else if n == m.buf.len() && !eof {
+                        return b.finish()
+                    } else {
+                        m.state = .Line
+                    }
+                    continue
+                }
+                m.state = .Line
+                continue
+            }
+            .Line => {
+                if m.buf.is_empty() {
+                    return b.finish()
+                }
+                if m.code {
+                    let ch0 = m.buf.byte(0)
+                    if ch0 == '\n' {
+                        m.line_end(mut b)
+                        m.buf = tail_from(m.buf, 1)
+                        m.state = .Start
+                    } else if ch0 == '`' {
+                        m.buf = tail_from(m.buf, 1)
+                        m.toggle_code(mut b)
+                    } else {
+                        if !m.text_rune(mut b, eof) {
+                            return b.finish()
+                        }
+                    }
+                    continue
+                }
+                let ch = m.buf.byte(0)
+                if ch == '\n' {
+                    m.line_end(mut b)
+                    m.buf = tail_from(m.buf, 1)
+                    m.state = .Start
+                    continue
+                }
+                if ch == '*' {
+                    if m.buf.len() < 3 && !eof && only_chars(m.buf, "*") {
+                        return b.finish()
+                    }
+                    if m.buf.starts_with("***") {
+                        m.buf = tail_from(m.buf, 3)
+                        let was_off = !m.bold && !m.italic
+                        m.bold = !m.bold
+                        m.italic = !m.italic
+                        if was_off {
+                            m.raw(mut b, "\x1b[1m\x1b[3m")
+                        } else {
+                            m.restyle(mut b)
+                        }
+                    } else if m.buf.starts_with("**") {
+                        m.buf = tail_from(m.buf, 2)
+                        m.toggle_bold(mut b)
+                    } else {
+                        if m.italic {
+                            m.buf = tail_from(m.buf, 1)
+                            m.toggle_italic(mut b)
+                        } else if m.buf.len() >= 2 && m.buf.byte(1) != ' '
+                            && m.buf.byte(1) != '\t' && m.buf.byte(1) != '\n'
+                        {
+                            m.buf = tail_from(m.buf, 1)
+                            m.toggle_italic(mut b)
+                        } else {
+                            m.buf = tail_from(m.buf, 1)
+                            m.text(mut b, "*", '*')
+                        }
+                    }
+                    continue
+                }
+                if ch == '_' {
+                    if m.buf.len() < 2 && !eof {
+                        return b.finish()
+                    }
+                    if m.buf.starts_with("__") {
+                        if m.prev_word && !m.bold {
+                            m.buf = tail_from(m.buf, 2)
+                            m.write_plain(mut b, "__")
+                        } else {
+                            m.buf = tail_from(m.buf, 2)
+                            m.toggle_bold(mut b)
+                        }
+                    } else if m.italic {
+                        if m.buf.len() < 2 && !eof {
+                            return b.finish()
+                        }
+                        if m.buf.len() >= 2 && is_word_byte(m.buf.byte(1)) {
+                            m.buf = tail_from(m.buf, 1)
+                            m.text(mut b, "_", '_')
+                        } else {
+                            m.buf = tail_from(m.buf, 1)
+                            m.toggle_italic(mut b)
+                        }
+                    } else if !m.prev_word && m.buf.len() >= 2 && m.buf.byte(1) != ' '
+                        && m.buf.byte(1) != '\t' && m.buf.byte(1) != '\n'
+                        && m.buf.byte(1) != '_'
+                    {
+                        m.buf = tail_from(m.buf, 1)
+                        m.toggle_italic(mut b)
+                    } else {
+                        m.buf = tail_from(m.buf, 1)
+                        m.text(mut b, "_", '_')
+                    }
+                    continue
+                }
+                if ch == '~' {
+                    if m.buf.len() < 2 && !eof {
+                        return b.finish()
+                    }
+                    if m.buf.starts_with("~~") {
+                        m.buf = tail_from(m.buf, 2)
+                        m.toggle_strike(mut b)
+                    } else {
+                        m.buf = tail_from(m.buf, 1)
+                        m.text(mut b, "~", '~')
+                    }
+                    continue
+                }
+                if ch == '`' {
+                    if m.buf.len() < 2 && !eof {
+                        return b.finish()
+                    }
+                    m.buf = tail_from(m.buf, 1)
+                    m.toggle_code(mut b)
+                    continue
+                }
+                if ch == '[' {
+                    let (handled, need_more) = m.try_link(mut b, eof)
+                    if need_more {
+                        return b.finish()
+                    }
+                    if !handled {
+                        m.buf = tail_from(m.buf, 1)
+                        m.text(mut b, "[", '[')
+                    }
+                    continue
+                }
+                if m.width > 0 && !m.no_wrap {
+                    if !m.text_rune(mut b, eof) {
+                        return b.finish()
+                    }
+                } else {
+                    let ch0 = m.buf.byte(0)
+                    m.prev_word = is_word_byte(ch0)
+                    let (r, sz, _full) = decode_utf8(m.buf, 0)
+                    let piece = slice_owned(m.buf, 0, sz)
+                    b.push_str(piece)
+                    m.buf = tail_from(m.buf, sz)
+                }
+                continue
+            }
+            .Heading => {
+                if m.buf.is_empty() {
+                    return b.finish()
+                }
+                let ch = m.buf.byte(0)
+                if ch == '\n' {
+                    m.line_end(mut b)
+                    m.buf = tail_from(m.buf, 1)
+                    m.state = .Start
+                } else if ch == '`' {
+                    if m.buf.len() < 2 && !eof {
+                        return b.finish()
+                    }
+                    m.buf = tail_from(m.buf, 1)
+                    m.toggle_code(mut b)
+                } else {
+                    if m.width > 0 {
+                        if !m.text_rune(mut b, eof) {
+                            return b.finish()
+                        }
+                    } else {
+                        let (_r, sz, _full) = decode_utf8(m.buf, 0)
+                        let piece = slice_owned(m.buf, 0, sz)
+                        b.push_str(piece)
+                        m.buf = tail_from(m.buf, sz)
+                    }
+                }
+                continue
+            }
+            .FenceOpen => {
+                let nl = find_byte_or_len(m.buf, '\n')
+                let has_nl = nl < m.buf.len()
+                if !has_nl && !eof {
+                    return b.finish()
+                }
+                let line: str = if has_nl {
+                    slice_owned(m.buf, 0, nl)
+                } else {
+                    m.buf.clone()
+                }
+                if has_nl {
+                    m.buf = tail_from(m.buf, nl + 1)
+                } else {
+                    m.buf = ""
+                }
+                b.push_str("\x1b[2m")
+                b.push_str(line)
+                b.push_str("\x1b[0m")
+                b.push_str(m.base)
+                if has_nl {
+                    b.push_str("\n")
+                }
+                if m.state == .FenceOpen {
+                    m.state = .FenceStart
+                } else {
+                    m.state = .Start
+                    m.indented = false
+                    m.fence_char = 0
+                }
+                continue
+            }
+            .FenceClose => {
+                let nl = find_byte_or_len(m.buf, '\n')
+                let has_nl = nl < m.buf.len()
+                if !has_nl && !eof {
+                    return b.finish()
+                }
+                let line: str = if has_nl {
+                    slice_owned(m.buf, 0, nl)
+                } else {
+                    m.buf.clone()
+                }
+                if has_nl {
+                    m.buf = tail_from(m.buf, nl + 1)
+                } else {
+                    m.buf = ""
+                }
+                b.push_str("\x1b[2m")
+                b.push_str(line)
+                b.push_str("\x1b[0m")
+                b.push_str(m.base)
+                if has_nl {
+                    b.push_str("\n")
+                }
+                if m.state == .FenceOpen {
+                    m.state = .FenceStart
+                } else {
+                    m.state = .Start
+                    m.indented = false
+                    m.fence_char = 0
+                }
+                continue
+            }
+            .FenceStart => {
+                if m.buf.is_empty() {
+                    return b.finish()
+                }
+                let fc = if m.fence_char == 0 { 96u8 } else { m.fence_char }
+                let fence = std.text.repeat(std.text.from_scalar(fc.to_u32()), 3)
+                if m.buf.len() < 3 && fence.starts_with(m.buf) && !eof {
+                    return b.finish()
+                }
+                if m.buf.starts_with(fence) {
+                    m.state = .FenceClose
+                } else {
+                    m.state = .FenceBody
+                }
+                continue
+            }
+            .FenceBody => {
+                if !m.fence_cyan {
+                    b.push_str("\x1b[36m")
+                    m.fence_cyan = true
+                }
+                let nl = find_byte_or_len(m.buf, '\n')
+                if nl == m.buf.len() {
+                    b.push_str(m.buf)
+                    m.buf = ""
+                    return b.finish()
+                }
+                let piece = slice_owned(m.buf, 0, nl)
+                b.push_str(piece)
+                b.push_str("\x1b[0m")
+                b.push_str(m.base)
+                b.push_str("\n")
+                m.fence_cyan = false
+                m.buf = tail_from(m.buf, nl + 1)
+                m.state = .FenceStart
+                continue
+            }
+            .Table => {
+                if m.buf.is_empty() {
+                    if eof {
+                        m.flush_table(mut b)
+                    }
+                    return b.finish()
+                }
+                let nl = find_byte_or_len(m.buf, '\n')
+                if nl == m.buf.len() && !eof {
+                    return b.finish()
+                }
+                let has_nl = nl < m.buf.len()
+                let line = if has_nl {
+                    slice_owned(m.buf, 0, nl)
+                } else {
+                    m.buf.clone()
+                }
+                if m.table_lines.len() == 0 {
+                    m.table_lines.push(line)
+                    m.table_nl = has_nl
+                    if has_nl {
+                        m.buf = tail_from(m.buf, nl + 1)
+                    } else {
+                        m.buf = ""
+                    }
+                } else if m.table_lines.len() == 1 {
+                    if is_table_sep_line(line) {
+                        m.table_lines.push(line)
+                        m.table_nl = has_nl
+                        if has_nl {
+                            m.buf = tail_from(m.buf, nl + 1)
+                        } else {
+                            m.buf = ""
+                        }
+                    } else {
+                        m.flush_table(mut b)
+                    }
+                } else {
+                    let trimmed = line.trim()
+                    if trimmed.starts_with("|") {
+                        m.table_lines.push(line)
+                        m.table_nl = has_nl
+                        if has_nl {
+                            m.buf = tail_from(m.buf, nl + 1)
+                        } else {
+                            m.buf = ""
+                        }
+                    } else {
+                        m.flush_table(mut b)
+                    }
+                }
+                continue
+            }
+        }
+    }
+}

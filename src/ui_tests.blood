@@ -1,0 +1,543 @@
+namespace mini
+
+// ============================================================================
+// ANSI and formatting helpers
+// ============================================================================
+
+test "ansi helpers use exact codes" {
+    assert ansi_dim("x") == "\x1b[2mx\x1b[0m"
+    assert ansi_red("x") == "\x1b[31mx\x1b[0m"
+    assert ansi_green("x") == "\x1b[32mx\x1b[0m"
+    assert ansi_bold("x") == "\x1b[1mx\x1b[0m"
+    assert ansi_cyan("x") == "\x1b[36mx\x1b[0m"
+    assert ansi_yellow("x") == "\x1b[33mx\x1b[0m"
+}
+
+test "check fmt_count" {
+    let cases: Vec<(i64, str)> = [
+        (0, "0"),
+        (999, "999"),
+        (1000, "1.0k"),
+        (12345, "12.3k"),
+        (999999, "1000.0k"),
+        (1000000, "1.0M"),
+        (1234567, "1.2M"),
+    ]
+    for c in cases {
+        let got = fmt_count(c.0)
+        assert got == c.1
+    }
+}
+
+test "check cut_width" {
+    let cases: Vec<(str, u64, str)> = [
+        ("abc", 5, "abc"),
+        ("abcdef", 4, "abc…"),
+        ("abcdef", 1, "…"),
+        ("abcdef", 0, ""),
+        ("日本語テスト", 3, "日本…"),
+    ]
+    for c in cases {
+        assert cut_width(c.0, c.1) == c.2
+    }
+}
+
+test "split lines" {
+    let cases: Vec<(str, Vec<str>)> = [
+        ("", []),
+        ("a", ["a"]),
+        ("a\n", ["a"]),
+        ("a\nb", ["a", "b"]),
+        ("a\n\nb\n", ["a", "", "b"]),
+    ]
+    for c in cases {
+        let got = text_lines(c.0)
+        assert std.text.join(got, "|") == std.text.join(c.1, "|")
+    }
+    assert text_lines("\n").len() == 1 && text_lines("\n")[0] == ""
+}
+
+test "check one_line" {
+    assert one_line("a\nb\n\nc\n") == "a b  c"
+}
+
+test "cut_cols display width" {
+    assert cut_cols("abc", 0) == ""
+    assert cut_cols("abc", 5) == "abc"
+    assert cut_cols("日本語", 5) == "日本…"
+    assert cut_cols("abcdef", 4) == "abc…"
+    assert ed_width('A') == 1
+    assert ed_width(0x0301u32) == 0
+    assert ed_width(0x65E5u32) == 2
+    assert ed_width(0x1F600u32) == 2
+}
+
+// ============================================================================
+// Paths and tool headers
+// ============================================================================
+
+test "check short_path" {
+    let base = "/tmp/mini-ui-test"
+    let cwd = std.path.join(base, "work/mini")
+    let home = std.path.join(base, "home")
+    let outside = std.path.join(base, "etc/hosts")
+    let cases: Vec<(str, str)> = [
+        (std.path.join(cwd, "lib/tags.py"), std.path.join("lib", "tags.py")),
+        (cwd.clone(), "."),
+        ("${cwd}/", "."),
+        (std.path.join(home.clone(), "notes.txt"), std.path.join("~", "notes.txt")),
+        (home.clone(), "~"),
+        (std.path.join(home.clone(), "other/a.go"), std.path.join("~", "other/a.go")),
+        (outside.clone(), outside.clone()),
+        (std.path.join("lib", "tags.py"), std.path.join("lib", "tags.py")),
+        ("", ""),
+    ]
+    for c in cases {
+        let got = short_path(c.0, cwd, home)
+        assert got == c.1
+    }
+    // A shared prefix string does not make a path inside the directory.
+    let shared = std.path.join(base, "a/bc/file")
+    let parent = std.path.join(base, "a/b")
+    assert short_path(shared, parent, home) == shared
+    // A working directory under home is still shown relative to itself.
+    let wd = std.path.join(home, "work/mini")
+    assert short_path(std.path.join(wd, "a.go"), wd, home) == "a.go"
+}
+
+test "check strip_cd" {
+    let cases: Vec<(str, str, str)> = [
+        ("cd /work && ls", "/work", "ls"),
+        ("cd /work && echo hi\nls", "/work", "echo hi\nls"),
+        ("cd /work; ls", "/work", "cd /work; ls"),
+        ("cd /other && ls", "/work", "cd /other && ls"),
+        ("ls", "/work", "ls"),
+        ("cd /work && ls", "", "cd /work && ls"),
+    ]
+    for c in cases {
+        assert strip_cd(c.0, c.1) == c.2
+    }
+}
+
+test "check call_header" {
+    let cases: Vec<(str, str, str)> = [
+        ("bash", r#"{"command":"echo hi"}"#, "\x1b[36m● bash\x1b[0m echo hi"),
+        ("bash", r#"{"command":"echo hi\nls\ndate"}"#, "\x1b[36m● bash\x1b[0m echo hi\x1b[2m (+2 lines)\x1b[0m"),
+        ("bash", r#"{"cmd":"echo hi"}"#, "\x1b[36m● bash\x1b[0m echo hi"),
+        ("code", r#"{"script":"ls\ncat go.mod"}"#, "\x1b[36m● code\x1b[0m ls\x1b[2m (+1 lines)\x1b[0m"),
+        ("read", r#"{"path":"a.go"}"#, "\x1b[36m● read\x1b[0m a.go"),
+        ("read", r#"{"path":"a.go","offset":2}"#, "\x1b[36m● read\x1b[0m a.go:2"),
+        ("write", r#"{"path":"x","content":"a\nb\n"}"#, "\x1b[36m● write\x1b[0m x\x1b[2m (2 lines)\x1b[0m"),
+        ("write", r#"{"path":"x","content":"a\n"}"#, "\x1b[36m● write\x1b[0m x\x1b[2m (1 line)\x1b[0m"),
+        ("edit", r#"{"path":"x","old":"a","new":"b"}"#, "\x1b[36m● edit\x1b[0m x"),
+        ("search", r#"{"query":"go fmt"}"#, "\x1b[36m● search\x1b[0m go fmt"),
+        ("fetch", r#"{"url":"https://example.com"}"#, "\x1b[36m● fetch\x1b[0m https://example.com"),
+        ("weird", r#"{"a":1}"#, "\x1b[36m● weird\x1b[0m {\"a\":1}"),
+        ("bash", "not json\nmore", "\x1b[36m● bash\x1b[0m not json more"),
+    ]
+    for c in cases {
+        let got = call_header(Call { name: c.0.clone(), args: c.1.clone() }, "", "", 100)
+        assert got == c.2
+    }
+    let narrow = call_header(Call { name: "bash", args: r#"{"command":"abcdefghij"}"# }, "", "", 14)
+    assert narrow == "\x1b[36m● bash\x1b[0m abcdef…"
+    // Extra agent, grep, glob, and display-path cases.
+    let agent = call_header(Call { name: "agent", args: r#"{"prompt":"hi\nthere","read_only":true}"# }, "", "", 100)
+    assert agent == "\x1b[36m● agent\x1b[0m hi there\x1b[2m (read-only)\x1b[0m"
+    let grep = call_header(Call { name: "grep", args: r#"{"pattern":"x","path":"/work/a"}"# }, "/work", "", 100)
+    assert grep == "\x1b[36m● grep\x1b[0m x\x1b[2m (a)\x1b[0m"
+    let glob = call_header(Call { name: "glob", args: r#"{"pattern":"*.go","path":"/work/sub"}"# }, "/work", "", 100)
+    assert glob == "\x1b[36m● glob\x1b[0m *.go\x1b[2m (sub)\x1b[0m"
+}
+
+test "call_header shows display path" {
+    provide { std.sys.Host } {
+        let cwd = current_dir()
+        let home = home_dir()
+        let p = std.path.join(cwd, "lib/x.go")
+        let args = j_encode(j_obj([("path", j_str(p))]))
+        let got = call_header(Call { name: "read", args: args }, cwd, home, 100)
+        let head = ansi_cyan("● read")
+        let want = "${head} ${std.path.join("lib", "x.go")}"
+        assert got == want
+        let args2 = j_encode(j_obj([("command", j_str("cd ${cwd} && ls"))]))
+        let got2 = call_header(Call { name: "bash", args: args2 }, cwd, home, 100)
+        let head2 = ansi_cyan("● bash")
+        assert got2 == "${head2} ls"
+    }
+}
+
+test "arg_map and number_text" {
+    assert arg_map(Call { name: "read", args: r#"{"offset":2}"# }).is_some()
+    assert arg_map(Call { name: "bash", args: "not json" }).is_none()
+    assert arg_map(Call { name: "x", args: "[1,2]" }).is_none()
+    assert arg_map(Call { name: "x", args: r#""str""# }).is_none()
+    assert arg_map(Call { name: "x", args: "null" }).is_some()
+    assert arg_map(Call { name: "x", args: "" }).is_none()
+    assert number_text(j_int(2)) == "2"
+    assert number_text(j_int(-7)) == "-7"
+    assert number_text(j_f64(2.7)) == "2"
+    assert number_text(j_str("x")) == "x"
+    assert number_text(j_bool(true)) == "true"
+}
+
+// ============================================================================
+// Result previews and diffs
+// ============================================================================
+
+test "check result_preview" {
+    let cases: Vec<(str, str, str, str)> = [
+        (
+            "bash", "", "error: boom\nsecond\nthird\nfourth",
+            "\x1b[31merror: boom\x1b[0m\n\x1b[31msecond\x1b[0m\n\x1b[31mthird\x1b[0m",
+        ),
+        (
+            "edit", r#"{"path":"f","old":"one\ntwo\nthree","new":"one\n2\nthree"}"#,
+            "edited f: line 2",
+            "\x1b[2m  one\x1b[0m\n\x1b[31m- two\x1b[0m\n\x1b[32m+ 2\x1b[0m\n\x1b[2m  three\x1b[0m",
+        ),
+        (
+            "edit", r#"{"path":"f","old":"a\nb","new":"a\nb\nc"}"#,
+            "edited f: lines 3-3",
+            "\x1b[2m  b\x1b[0m\n\x1b[32m+ c\x1b[0m",
+        ),
+        (
+            "write", "", "wrote 5 bytes to x",
+            "\x1b[2mwrote 5 bytes to x\x1b[0m",
+        ),
+        (
+            "read", "", "     1\ta\n     2\tb\n",
+            "\x1b[2m2 lines\x1b[0m",
+        ),
+    ]
+    // Check the first five cases in the table above.
+    for i in 0..cases.len() {
+        let c = cases[i]
+        let got = result_preview(Call { name: c.0.clone(), args: c.1.clone() }, c.2, 100)
+        assert got == c.3
+    }
+    let bash = result_preview(Call { name: "bash", args: "" }, "l1\nl2\nl3\nl4\nl5\nl6\nl7\n", 100)
+    assert bash == "\x1b[2m… 2 lines above\x1b[0m\n\x1b[2ml3\x1b[0m\n\x1b[2ml4\x1b[0m\n\x1b[2ml5\x1b[0m\n\x1b[2ml6\x1b[0m\n\x1b[2ml7\x1b[0m"
+    assert result_preview(Call { name: "bash", args: "" }, "hi\n", 100) == "\x1b[2mhi\x1b[0m"
+    assert result_preview(Call { name: "bash", args: "" }, "", 100) == ""
+    let search = result_preview(
+        Call { name: "search", args: "" },
+        "1. First\n   https://a\n   snippet\n2. Second\n   https://b\n   snippet\n3. Third\n4. Fourth",
+        100,
+    )
+    assert search == "\x1b[2m1. First\x1b[0m\n\x1b[2m2. Second\x1b[0m\n\x1b[2m3. Third\x1b[0m"
+    let fetch = result_preview(Call { name: "fetch", args: "" }, "\nexample text\nmore", 100)
+    assert fetch == "\x1b[2mexample text (18 chars)\x1b[0m"
+}
+
+fn test_line_symbols(old: str, new: str) -> Vec<str> {
+    let got: Vec<str> = []
+    for l in line_diff(old, new) {
+        got.push("${l.kind.symbol()}${l.text}")
+    }
+    got
+}
+
+test "check line_diff" {
+    assert std.text.join(test_line_symbols("a\nb\nc\nd\ne", "a\nb\nX\nd\ne"), "\n") ==
+        std.text.join([" b", "-c", "+X", " d"], "\n")
+    assert std.text.join(test_line_symbols("a\nb\nc\nd", "a\nX\nc\nd"), "\n") ==
+        std.text.join([" a", "-b", "+X", " c"], "\n")
+    assert std.text.join(
+        test_line_symbols("l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10", "l1\nx2\nl3\nl4\nl5\nl6\nl7\nl8\nx9\nl10"),
+        "\n",
+    ) == std.text.join([" l1", "-l2", "+x2", " l3", "…", " l8", "-l9", "+x9", " l10"], "\n")
+    assert std.text.join(test_line_symbols("a\nb", "a\nx\nb"), "\n") ==
+        std.text.join([" a", "+x", " b"], "\n")
+    assert std.text.join(test_line_symbols("a\nx\nb", "a\nb"), "\n") ==
+        std.text.join([" a", "-x", " b"], "\n")
+    assert line_diff("same\ntext", "same\ntext").is_empty()
+}
+
+test "line_diff fallback" {
+    let old = ""
+    let new = ""
+    for i in 1..=(DIFF_MAX_LINES + 1) {
+        old.push("line ${i}\n")
+        if i == 200 {
+            new.push("changed\n")
+        } else {
+            new.push("line ${i}\n")
+        }
+    }
+    let got = line_diff(old, new)
+    assert got.len() == 2
+    assert got[0].kind == .Removed && got[0].text == "line 200"
+    assert got[1].kind == .Added && got[1].text == "changed"
+}
+
+test "diff engine helpers" {
+    let dp = lcs_table(["a", "b", "c"], ["a", "x", "c"])
+    assert dp.len() == 4 && dp[0].len() == 4
+    assert dp[3][3] == 2
+    let simple = simple_diff(["a", "b", "c"], ["a", "x", "c"])
+    assert simple.len() == 2
+    assert simple[0].kind == .Removed && simple[0].text == "b"
+    assert simple[1].kind == .Added && simple[1].text == "x"
+    let ops: Vec<DiffLine> = [
+        DiffLine { kind: .Same, text: "a" },
+        DiffLine { kind: .Same, text: "b" },
+        DiffLine { kind: .Same, text: "c" },
+        DiffLine { kind: .Removed, text: "old" },
+        DiffLine { kind: .Added, text: "new" },
+        DiffLine { kind: .Same, text: "x" },
+        DiffLine { kind: .Same, text: "y" },
+        DiffLine { kind: .Same, text: "z" },
+    ]
+    let ctx = context_diff(ops)
+    // Three leading context lines collapse to ellipsis + last line; trailing too.
+    assert ctx.len() == 6
+    assert ctx[0].kind == .Ellipsis
+    assert ctx[1].kind == .Same && ctx[1].text == "c"
+    assert ctx[2].kind == .Removed && ctx[3].kind == .Added
+    assert ctx[4].kind == .Same && ctx[4].text == "x"
+    assert ctx[5].kind == .Ellipsis
+    let trimmed = trim_context(ctx)
+    assert trimmed.len() == 4
+    assert trimmed[0].kind == .Same && trimmed[0].text == "c"
+    assert trimmed[3].kind == .Same && trimmed[3].text == "x"
+    let only_same: Vec<DiffLine> = [
+        DiffLine { kind: .Same, text: "a" },
+        DiffLine { kind: .Same, text: "b" },
+    ]
+    assert context_diff(only_same).is_empty()
+    let same_short: Vec<DiffLine> = [
+        DiffLine { kind: .Same, text: "a" },
+        DiffLine { kind: .Removed, text: "b" },
+        DiffLine { kind: .Same, text: "c" },
+    ]
+    let kept = context_diff(same_short)
+    assert kept.len() == 3 && kept[0].kind == .Same && kept[0].text == "a"
+}
+
+test "diff_preview limit" {
+    let old = std.text.repeat("a\n", 20)
+    let new = std.text.repeat("b\n", 20)
+    let out = diff_preview(old, new, 100)
+    assert out.len() == 17
+    assert out[16] == "\x1b[2m… 24 more lines\x1b[0m"
+}
+
+// ============================================================================
+// Footer
+// ============================================================================
+
+test "check footer_line" {
+    let full = footer_line(
+        Usage { input: 12345, output: 450, cached: 9100 },
+        3,
+        8200,
+        200000,
+        100,
+    )
+    assert full == "\x1b[2m[3 steps · 12.3k in (9.1k cached) · 450 out · 8.2s]\x1b[0m"
+    let one = footer_line(Usage { input: 999, output: 5 }, 1, 1000, 200000, 100)
+    assert one == "\x1b[2m[1 step · 999 in · 5 out · 1.0s]\x1b[0m"
+    let big = footer_line(
+        Usage { input: 1234567, output: 1000, cached: 1000000 },
+        12,
+        61000,
+        200000,
+        100,
+    )
+    assert big == "\x1b[2m[12 steps · 1.2M in (1.0M cached) · 1.0k out · 61.0s]\x1b[0m"
+    let narrow = footer_line(Usage { input: 12345, output: 450 }, 3, 1000, 200000, 20)
+    assert narrow == "\x1b[2m[3 steps · 12.3k in…\x1b[0m"
+}
+
+test "footer_line context meter" {
+    let normal = footer_line(
+        Usage { input: 50000, output: 1000, last_input: 50000 },
+        1,
+        2000,
+        100000,
+        120,
+    )
+    assert normal.contains("ctx 50%") && !normal.contains("near compact")
+    let high = footer_line(
+        Usage { input: 85000, output: 1000, last_input: 85000 },
+        1,
+        2000,
+        100000,
+        120,
+    )
+    assert high.contains("ctx 85% (near compact)")
+    let zero = footer_line(
+        Usage { input: 85000, output: 1000, last_input: 85000 },
+        1,
+        2000,
+        0,
+        120,
+    )
+    assert !zero.contains("ctx")
+}
+
+test "tail_preview count" {
+    let lines: Vec<str> = ["", "a", "", "b", "", "c", "", "d"]
+    let got = tail_preview(lines, 2, 100)
+    let want: Vec<str> = ["\x1b[2m… 2 lines above\x1b[0m", "\x1b[2mc\x1b[0m", "\x1b[2md\x1b[0m"]
+    assert std.text.join(got, "\n") == std.text.join(want, "\n")
+    let lines2: Vec<str> = ["a", "b"]
+    let got2 = tail_preview(lines2, 1, 100)
+    let want2: Vec<str> = ["\x1b[2m… 1 line above\x1b[0m", "\x1b[2mb\x1b[0m"]
+    assert std.text.join(got2, "\n") == std.text.join(want2, "\n")
+    let empty: Vec<str> = []
+    assert tail_preview(empty, 5, 100).is_empty()
+}
+
+// ============================================================================
+// Status line and spinner
+// ============================================================================
+
+test "spinner frames" {
+    assert SPINNER_FRAMES.len() == 10
+    assert SPINNER_FRAMES[0] == "⠋"
+    assert SPINNER_FRAMES[1] == "⠙"
+    assert SPINNER_FRAMES[2] == "⠹"
+    assert SPINNER_FRAMES[3] == "⠸"
+    assert SPINNER_FRAMES[4] == "⠼"
+    assert SPINNER_FRAMES[5] == "⠴"
+    assert SPINNER_FRAMES[6] == "⠦"
+    assert SPINNER_FRAMES[7] == "⠧"
+    assert SPINNER_FRAMES[8] == "⠇"
+    assert SPINNER_FRAMES[9] == "⠏"
+}
+
+test "check status_line_text" {
+    let cases: Vec<(str, str, u64, str, u64, str)> = [
+        ("⠋", "thinking", 3200, "", 100, "⠋ thinking 3.2s"),
+        ("⠋", "thinking", 3200, "fix the tests", 100, "⠋ thinking 3.2s · next: fix the tests"),
+        ("⠙", "bash", 1200, "one\ntwo", 100, "⠙ bash 1.2s · next: one⏎two"),
+        ("⠋", "thinking", 3200, "fix the tests", 30, "⠋ thinking 3.2s · next: fix t…"),
+        ("⠋", "thinking", 3200, "日本語テスト", 30, "⠋ thinking 3.2s · next: 日本…"),
+    ]
+    for c in cases {
+        let got = status_line_text(c.0, c.1, c.2, c.3, c.4)
+        assert got == c.5
+        let cols: u64 = 0
+        for r in got.chars() {
+            cols += ed_width(r)
+        }
+        assert cols <= c.4
+    }
+}
+
+test "status line lifecycle" {
+    let st = UiStatus {}
+    ui_wait(mut st, "one", 0, 100, true)
+    assert st.active && st.label == "one"
+    ui_wait(mut st, "two", 0, 100, true)
+    assert st.active && st.label == "two"
+    ui_wait(mut st, "", 0, 100, true)
+    assert !st.active && st.label == ""
+    // A non-tty never starts the status line.
+    let st2 = UiStatus {}
+    ui_wait(mut st2, "x", 0, 100, false)
+    assert !st2.active
+}
+
+test "status draw advances spinner and includes note" {
+    let st = UiStatus {}
+    ui_wait(mut st, "thinking", 1000, 100, true)
+    ui_note(mut st, "fix")
+    let first = status_draw(mut st, 4200) ?? ""
+    assert first == "⠋ thinking 3.2s · next: fix"
+    assert st.frame == 1 && st.drawn
+    let second = status_draw(mut st, 4200) ?? ""
+    assert second == "⠙ thinking 3.2s · next: fix"
+    assert st.frame == 2
+    let stopped = UiStatus {}
+    assert (status_draw(mut stopped, 0) ?? "x") == "x"
+}
+
+test "check ui_note" {
+    let st = UiStatus {}
+    ui_note(mut st, "fix the tests")
+    assert st.note == "fix the tests"
+    ui_note(mut st, "")
+    assert st.note == ""
+}
+
+// ============================================================================
+// Output writers and state
+// ============================================================================
+
+test "raw text and reasoning writers" {
+    provide { std.sys.Stdio.Capture } {
+        let ui = UiState { width_override: 100 }
+        ui_out(mut ui, "hello")
+        assert ui.ended_nl
+        assert std.sys.Stdio.Capture.stdout_text()? == "hello\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        ui_text_raw(mut ui, "chunk")
+        assert ui.answer_seen && !ui.answer_nl && !ui.ended_nl
+        assert std.sys.Stdio.Capture.stdout_text()? == "chunk"
+        ui_step_end(mut ui, true)
+        assert !ui.answer_seen && ui.answer_nl && ui.ended_nl
+        assert std.sys.Stdio.Capture.stdout_text()? == "chunk\n"
+    }
+    provide { std.sys.Stdio.Capture } {
+        let ui = UiState { width_override: 100, show_reasoning: true }
+        ui_reason_raw(mut ui, "think")
+        assert ui.reasoning
+        assert std.sys.Stdio.Capture.stderr_text()? == "\x1b[2mthink"
+        ui_text_raw(mut ui, "answer")
+        assert !ui.reasoning && ui.answer_seen && !ui.ended_nl
+        assert std.sys.Stdio.Capture.stderr_text()? == "\x1b[2mthink\x1b[0m\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == "answer"
+        ui_step_end(mut ui, true)
+        assert std.sys.Stdio.Capture.stdout_text()? == "answer\n"
+    }
+    provide { std.sys.Stdio.Capture } {
+        let ui = UiState { width_override: 100 }
+        ui_reason_raw(mut ui, "hidden")
+        assert !ui.reasoning
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "result and usage writers write to stderr" {
+    provide { std.sys.Stdio.Capture } {
+        let ui = UiState { width_override: 100 }
+        ui_result(mut ui, Call { name: "read", args: "" }, "     1\ta\n")
+        assert ui.ended_nl
+        assert std.sys.Stdio.Capture.stderr_text()? == "\x1b[2m1 lines\x1b[0m\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        ui_usage(mut ui, Usage { input: 999, output: 5 }, 1, 1000, 200000)
+        assert std.sys.Stdio.Capture.stderr_text()? == "\x1b[2m[1 step · 999 in · 5 out · 1.0s]\x1b[0m\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        // Empty result preview prints nothing.
+        ui_result(mut ui, Call { name: "bash", args: "" }, "")
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "width and tty helpers honor overrides" {
+    provide { std.sys.Stdio.Capture } {
+        let normal = UiState { width_override: 77, is_tty_override: .Some(false) }
+        assert ui_width(normal) == 77
+        assert !is_stdout_tty(normal)
+        assert !is_stderr_tty(normal)
+        let tty = UiState { is_tty_override: .Some(true) }
+        assert ui_width(tty) == 80
+        assert is_stdout_tty(tty)
+        let narrow = UiState { width_override: 0, is_tty_override: .Some(false) }
+        assert ui_width(narrow) == 100
+    }
+}
+
+test "call writer emits a header line" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let ui = UiState { width_override: 100, is_tty_override: .Some(false) }
+        ui_call(mut ui, Call { name: "read", args: r#"{"path":"a.go"}"# })
+        assert ui.ended_nl
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("● read")
+        assert err.ends_with("\n")
+    }
+}

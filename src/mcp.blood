@@ -1,0 +1,832 @@
+namespace mini
+
+// ============================================================================
+// MCP (Model Context Protocol) stdio client
+// ============================================================================
+
+/// One stdio MCP server entry from `mcp.json`.
+pub struct McpServerConfig {
+    pub command: str = ""
+    pub args: Vec<str> = []
+    pub env: Map<str, str> = Map.new()
+}
+
+/// One live stdio MCP server connection.
+pub linear struct McpClient {
+    pub name: str = ""
+    pub next_id: i64 = 0
+    pub closed: bool = false
+    priv child: std.sys.IoChild
+    priv rx: Vec<u8> = []
+}
+
+/// All active MCP servers and the tools discovered from them.
+pub linear struct McpManager {
+    pub clients: Vec<McpClient> = Vec.new_linear<McpClient>()
+    pub tools: Vec<McpToolMeta> = []
+}
+
+// ============================================================================
+// Small helpers
+// ============================================================================
+
+/// Replaces characters not allowed in function tool names with '_'.
+pub fn mcp_sanitize(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for c in s.chars() {
+        let allowed = (c >= 97u32 && c <= 122u32)
+            || (c >= 65u32 && c <= 90u32)
+            || (c >= 48u32 && c <= 57u32)
+            || c == 95u32
+            || c == 45u32
+        if allowed {
+            out.push_byte(c.to_u8())
+        } else {
+            out.push_byte(95u8)
+        }
+    }
+    if out.is_empty() {
+        return "x"
+    }
+    out.to_str() ?? "x"
+}
+
+priv fn mcp_is_file(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() {
+        return false
+    }
+    let resolved = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => return false }
+    try {
+        std.sys.Fs.stat(resolved)?.kind == std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn mcp_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// Returns the closest directory at or above `dir` that has a `.git` entry, or "".
+priv fn mcp_git_root(dir: str) -> str needs { std.sys.Fs } {
+    if dir.is_empty() {
+        return ""
+    }
+    loop (cur: str = std.path.normalize(dir)) {
+        if mcp_path_exists(std.path.join(cur, ".git")) {
+            break cur
+        }
+        let parent = std.path.parent(cur) ?? ""
+        if parent.is_empty() || parent == cur {
+            break ""
+        }
+        continue(parent)
+    }
+}
+
+/// Canonicalizes an existing directory path: absolute, symlinks resolved, normalized.
+priv fn mcp_canonical_dir(dir: str) -> str needs { std.sys.Fs } {
+    if dir.is_empty() {
+        return ""
+    }
+    try { std.sys.Fs.resolve(dir)? } catch { std.sys.IoError { .. } => std.path.normalize(dir) }
+}
+
+/// Returns the `mcp.json` paths to read: global, then project (if trusted).
+pub fn mcp_config_paths(cwd: str, trusted: bool) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let paths: Vec<str> = []
+    let h = home_dir()
+    if !h.is_empty() {
+        let p = path_join(path_join(path_join(h, ".config"), "mini"), "mcp.json")
+        if mcp_is_file(p) {
+            paths.push(p)
+        }
+    }
+    if !trusted || cwd.is_empty() {
+        return paths
+    }
+    let seen: Map<str, bool> = Map.new()
+    let dirs: Vec<str> = []
+    let root = mcp_git_root(cwd)
+    if !root.is_empty() {
+        dirs.push(root)
+    }
+    dirs.push(cwd.clone())
+    for d in dirs {
+        let c = mcp_canonical_dir(d)
+        if c.is_empty() {
+            continue
+        }
+        if seen.contains(c) {
+            continue
+        }
+        seen.insert(c.clone(), true)
+        let p = path_join(path_join(c, ".mini"), "mcp.json")
+        if mcp_is_file(p) {
+            paths.push(p)
+        }
+    }
+    paths
+}
+
+// ============================================================================
+// Config loading
+// ============================================================================
+
+priv fn mcp_parse_args(v: view std.json.Value) -> Option<Vec<str>> {
+    if v.is_null() {
+        return .Some([])
+    }
+    match v {
+        .List { items } => {
+            let args: Vec<str> = []
+            for i in 0..items.len() {
+                if items[i].as_str() is .Some(a) {
+                    args.push(a)
+                } else {
+                    return .None
+                }
+            }
+            .Some(args)
+        }
+        _ => .None
+    }
+}
+
+priv fn mcp_parse_env(v: view std.json.Value) -> Option<Map<str, str>> {
+    let env: Map<str, str> = Map.new()
+    if v.is_null() {
+        return .Some(env)
+    }
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if values[i].as_str() is .Some(val) {
+                    env.insert(keys[i].clone(), val)
+                } else {
+                    return .None
+                }
+            }
+            .Some(env)
+        }
+        _ => .None
+    }
+}
+
+priv fn mcp_parse_server(v: view std.json.Value) -> Option<McpServerConfig> {
+    if !v.is_object() {
+        return .None
+    }
+    let command = ""
+    let args: Vec<str> = []
+    let env: Map<str, str> = Map.new()
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let key = keys[i]
+                if key == "command" {
+                    if values[i].is_null() {
+                        command = ""
+                    } else if values[i].as_str() is .Some(c) {
+                        command = c
+                    } else {
+                        return .None
+                    }
+                } else if key == "args" {
+                    if mcp_parse_args(values[i]) is .Some(parsed) {
+                        args = parsed
+                    } else {
+                        return .None
+                    }
+                } else if key == "env" {
+                    if mcp_parse_env(values[i]) is .Some(parsed) {
+                        env = parsed
+                    } else {
+                        return .None
+                    }
+                }
+            }
+        }
+        _ => return .None
+    }
+    .Some(McpServerConfig { command, args, env })
+}
+
+/// Parses one mcp.json document into its non-empty server entries.
+priv fn mcp_parse_config_file(root: view std.json.Value) -> Option<Vec<(str, McpServerConfig)>> {
+    if !root.is_object() {
+        return .None
+    }
+    let entries: Vec<(str, McpServerConfig)> = []
+    match root {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == "mcpServers" {
+                    if values[i].is_null() {
+                        continue
+                    }
+                    match values[i] {
+                        .Object { keys: sv_names, values: sv_cfgs } => {
+                            for j in 0..sv_names.len() {
+                                if mcp_parse_server(sv_cfgs[j]) is .Some(sc) {
+                                    if !sc.command.trim().is_empty() {
+                                        entries.push((sv_names[j].clone(), sc))
+                                    }
+                                } else {
+                                    return .None
+                                }
+                            }
+                        }
+                        _ => return .None,
+                    }
+                }
+            }
+        }
+        _ => return .None
+    }
+    .Some(entries)
+}
+
+/// Reads and merges mcp.json files; project entries override global ones.
+pub fn mcp_load_configs(cwd: str, trusted: bool) -> Map<str, McpServerConfig> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let merged: Map<str, McpServerConfig> = Map.new()
+    for p in mcp_config_paths(cwd, trusted) {
+        let text_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(p)?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => .None
+        }
+        let text = match move text_opt {
+            .Some(t) => t,
+            .None => continue,
+        }
+        let parsed_opt: Option<std.json.Value> = try {
+            .Some(std.json.Value.parse(text)?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        let parsed = match move parsed_opt {
+            .Some(v) => v,
+            .None => {
+                std.sys.Stdio.eprintln("warning: invalid mcp config $p")
+                continue
+            }
+        }
+        let entries_opt = mcp_parse_config_file(parsed)
+        let entries = match move entries_opt {
+            .Some(v) => v,
+            .None => {
+                std.sys.Stdio.eprintln("warning: invalid mcp config $p")
+                continue
+            }
+        }
+        for entry in move entries {
+            let (name, sc) = move entry
+            merged.insert(name, sc)
+        }
+    }
+    merged
+}
+
+// ============================================================================
+// JSON-RPC framing and protocol helpers
+// ============================================================================
+
+priv fn mcp_find_newline(bytes: [u8]) -> Option<u64> {
+    for i in 0..bytes.len() {
+        if bytes[i] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Extracts a matching response from one parsed JSON value.
+/// `None` means the message is a notification, a mismatched id, or not an object.
+priv fn mcp_extract_response(resp: view std.json.Value, want_id: i64) -> Option<std.Result<std.json.Value, MiniError>> {
+    if !resp.is_object() {
+        return .None
+    }
+    let id_view = match resp.get_view("id") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if id_view.is_null() {
+        return .None
+    }
+    let got_id = match id_view.as_i64() {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    if got_id != want_id {
+        return .None
+    }
+    if resp.get_view("error") is .Some(err_view) {
+        if !err_view.is_null() {
+            let code = j_get_i64(err_view, "code")
+            let message = j_get_str(err_view, "message")
+            return .Some(.Err(err_msg("mcp error $code: $message")))
+        }
+    }
+    if resp.get_view("result") is .Some(result_view) {
+        let owned: std.json.Value = result_view.to_owned()
+        return .Some(.Ok(owned))
+    }
+    .Some(.Ok(j_null()))
+}
+
+/// Converts a JSON-RPC error object or a `tools/call` result into text.
+priv fn mcp_format_call_result(result: std.json.Value) -> std.Result<str, MiniError> {
+    if !result.is_object() {
+        return .Ok(j_encode(result))
+    }
+    let is_error: bool = if result.get_view("isError") is .Some(ev) {
+        if ev.is_null() {
+            false
+        } else if ev.as_bool() is .Some(b) {
+            b
+        } else {
+            return .Ok(j_encode(result))
+        }
+    } else {
+        false
+    }
+    let parts: Vec<str> = []
+    if result.get_view("content") is .Some(cv) {
+        if cv.is_null() {
+            // null content behaves like an empty list
+        } else {
+            match cv {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        let item = items[i]
+                        if !item.is_object() {
+                            return .Ok(j_encode(result))
+                        }
+                        if item.get_view("type") is .Some(tv) {
+                            if !tv.is_null() && tv.as_str() is .None {
+                                return .Ok(j_encode(result))
+                            }
+                        }
+                        if item.get_view("text") is .Some(tv) {
+                            if tv.is_null() {
+                                // null text decodes as empty
+                            } else if tv.as_str() is .Some(text) {
+                                if !text.is_empty() {
+                                    parts.push(text)
+                                }
+                            } else {
+                                return .Ok(j_encode(result))
+                            }
+                        }
+                    }
+                }
+                _ => return .Ok(j_encode(result)),
+            }
+        }
+    }
+    let out = std.text.join(parts, "\n")
+    if is_error {
+        let msg = if out.is_empty() { "mcp tool error" } else { out }
+        return .Err(err_msg(msg))
+    }
+    .Ok(out)
+}
+
+// ============================================================================
+// Live client: process I/O and JSON-RPC
+// ============================================================================
+
+priv fn mcp_write_json(mut c: McpClient, value: std.json.Value) fails { MiniError } {
+    let text = j_encode(value)
+    let bytes = std.bytes.Bytes.with_capacity(text.len() + 1)
+    bytes.push_str(text)
+    bytes.push_byte(10u8)
+    try {
+        c.child.write_all(bytes.view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail err_msg("mcp write failed")
+    }
+}
+
+priv fn mcp_client_notify(mut c: McpClient, method: str, move params: std.json.Value) fails { MiniError } {
+    if c.closed {
+        fail err_msg("mcp server closed")
+    }
+    if params.is_null() {
+        let msg = j_obj([("jsonrpc", j_str("2.0")), ("method", j_str(method))])
+        mcp_write_json(mut c, msg)?
+    } else {
+        let msg = j_obj([
+            ("jsonrpc", j_str("2.0")),
+            ("method", j_str(method)),
+            ("params", move params),
+        ])
+        mcp_write_json(mut c, msg)?
+    }
+}
+
+priv fn mcp_read_line(mut c: McpClient, deadline_ns: u64) -> Option<str> needs { std.sys.Clock } fails { MiniError } {
+    let chunk = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        if mcp_find_newline(c.rx.view_of()) is .Some(idx) {
+            let raw = c.rx.view_of()
+            let line_opt: Option<str> = try {
+                .Some(std.text.from_utf8_slice(raw[0..idx])?)
+            } catch {
+                std.Malformed { .. } => .None
+            }
+            c.rx.drop_front(idx + 1)
+            let line = match line_opt {
+                .Some(s) => s,
+                .None => fail err_msg("mcp stdout is not utf8"),
+            }
+            return .Some(line)
+        }
+        let now = now_mono_ns()
+        if now >= deadline_ns {
+            fail err_msg("mcp timeout")
+        }
+        chunk.clear()
+        let read: std.Result<u64, std.sys.IoError> = try {
+            .Ok(c.child.read_stdout_within(mut chunk, deadline_ns - now)?)
+        } catch {
+            e => .Err(e)
+        }
+        match move read {
+            .Ok(n) => {
+                if n == 0u64 {
+                    if c.rx.is_empty() {
+                        return .None
+                    }
+                    let raw = c.rx.view_of()
+                    let line_opt: Option<str> = try {
+                        .Some(std.text.from_utf8_slice(raw[0..raw.len()])?)
+                    } catch {
+                        std.Malformed { .. } => .None
+                    }
+                    c.rx.clear()
+                    let line = match line_opt {
+                        .Some(s) => s,
+                        .None => fail err_msg("mcp stdout is not utf8"),
+                    }
+                    return .Some(line)
+                }
+                c.rx.push_bytes(chunk.view_of())
+            }
+            .Err(e) => {
+                match e.kind {
+                    .TimedOut => fail err_msg("mcp timeout"),
+                    _ => fail err_msg("mcp read failed: ${e.kind.message()}"),
+                }
+            }
+        }
+    }
+}
+
+priv fn mcp_client_rpc(mut c: McpClient, method: str, move params: std.json.Value, timeout_ns: u64) -> std.json.Value needs { std.sys.Clock } fails { MiniError } {
+    if c.closed {
+        fail err_msg("mcp server closed")
+    }
+    c.next_id += 1
+    let id = c.next_id
+    let req = j_obj([
+        ("jsonrpc", j_str("2.0")),
+        ("id", j_int(id)),
+        ("method", j_str(method)),
+        ("params", move params),
+    ])
+    mcp_write_json(mut c, req)?
+    let deadline = now_mono_ns() + timeout_ns
+    loop (rounds: u64 = 0) {
+        let line_opt = mcp_read_line(mut c, deadline)?
+        let line = match line_opt {
+            .Some(s) => s,
+            .None => fail err_msg("mcp server closed"),
+        }
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue(rounds + 1)
+        }
+        let parsed_opt: Option<std.json.Value> = try {
+            .Some(std.json.Value.parse(trimmed)?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        let parsed = match move parsed_opt {
+            .Some(v) => v,
+            .None => continue(rounds + 1),
+        }
+        let extracted = mcp_extract_response(parsed, id)
+        match move extracted {
+            .None => continue(rounds + 1),
+            .Some(.Ok(result)) => return result,
+            .Some(.Err(e)) => fail e,
+        }
+    }
+}
+
+priv fn mcp_parse_tool(server: str, item: view std.json.Value) -> std.Result<std.Option<McpToolMeta>, MiniError> {
+    if !item.is_object() {
+        return .Err(err_msg("invalid tools/list result"))
+    }
+    let name = ""
+    if item.get_view("name") is .Some(nv) {
+        if nv.is_null() {
+            name = ""
+        } else if nv.as_str() is .Some(s) {
+            name = s
+        } else {
+            return .Err(err_msg("invalid tools/list result"))
+        }
+    }
+    if name.is_empty() {
+        return .Ok(.None)
+    }
+    let desc = ""
+    if item.get_view("description") is .Some(dv) {
+        if dv.is_null() {
+            desc = ""
+        } else if dv.as_str() is .Some(s) {
+            desc = s
+        } else {
+            return .Err(err_msg("invalid tools/list result"))
+        }
+    }
+    let schema: std.json.Value = if item.get_view("inputSchema") is .Some(sv) {
+        if sv.is_null() {
+            j_obj([("type", j_str("object")), ("properties", j_empty_obj())])
+        } else if sv.is_object() {
+            let owned: std.json.Value = sv.to_owned()
+            if j_has(owned, "type") {
+                owned
+            } else {
+                j_set(move owned, "type", j_str("object"))
+            }
+        } else {
+            return .Err(err_msg("invalid tools/list result"))
+        }
+    } else {
+        j_obj([("type", j_str("object")), ("properties", j_empty_obj())])
+    }
+    let full_name = "mcp_${mcp_sanitize(server)}_${mcp_sanitize(name)}"
+    let final_desc = if desc.is_empty() {
+        "MCP tool ${name} from $server"
+    } else {
+        desc
+    }
+    .Ok(.Some(McpToolMeta {
+        server: server.clone(),
+        orig_name: name,
+        full_name,
+        desc: final_desc,
+        input_schema: schema,
+    }))
+}
+
+priv fn mcp_client_list_tools(mut c: McpClient) -> Vec<McpToolMeta> needs { std.sys.Clock } fails { MiniError } {
+    let raw = mcp_client_rpc(mut c, "tools/list", j_empty_obj(), 10_000_000_000u64)?
+    if !raw.is_object() {
+        fail err_msg("invalid tools/list result")
+    }
+    let tools_view = match raw.get_view("tools") {
+        .Some(v) => v,
+        .None => return [],
+    }
+    if tools_view.is_null() {
+        return []
+    }
+    let entries: Vec<McpToolMeta> = []
+    match tools_view {
+        .List { items } => {
+            for i in 0..items.len() {
+                match mcp_parse_tool(c.name, items[i]) {
+                    .Ok(.Some(meta)) => entries.push(meta),
+                    .Ok(.None) => (),
+                    .Err(e) => fail e,
+                }
+            }
+        }
+        _ => fail err_msg("invalid tools/list result"),
+    }
+    entries
+}
+
+priv fn mcp_client_call_tool(mut c: McpClient, remote_name: str, args: std.json.Value) -> str needs { std.sys.Clock } fails { MiniError } {
+    let actual_args: std.json.Value = if args.is_null() {
+        j_empty_obj()
+    } else {
+        args.clone()
+    }
+    let params = j_obj([
+        ("name", j_str(remote_name)),
+        ("arguments", move actual_args),
+    ])
+    let raw = mcp_client_rpc(mut c, "tools/call", move params, 60_000_000_000u64)?
+    match mcp_format_call_result(raw) {
+        .Ok(s) => s,
+        .Err(e) => fail e,
+    }
+}
+
+// ============================================================================
+// Process lifecycle
+// ============================================================================
+
+priv fn mcp_close_child(move child: std.sys.IoChild) needs { std.sys.Process } {
+    child.close_stdin()
+    let waited: std.Result<std.Option<std.sys.Exit>, std.sys.IoError> = try {
+        .Ok(child.wait_within(500_000_000u64)?)
+    } catch {
+        e => .Err(e)
+    }
+    match move waited {
+        .Err(_) => child.abort(),
+        .Ok(exited) => match exited {
+            .None => child.abort(),
+            .Some(_) => {
+                let closed: std.Result<std.sys.Output, std.sys.IoError> = try {
+                    .Ok(child.close()?)
+                } catch {
+                    e => .Err(e)
+                }
+                let _ = closed
+            }
+        },
+    }
+}
+
+priv fn mcp_client_close(move c: McpClient) needs { std.sys.Process } {
+    let McpClient { name: _, next_id: _, closed: _, child, rx: _ } = move c
+    mcp_close_child(move child)
+}
+
+priv fn mcp_start_client(name: str, sc: McpServerConfig) -> McpClient needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { MiniError } {
+    let cmd = std.sys.command(sc.command)
+    for a in sc.args {
+        std.sys.arg(mut cmd, a)
+    }
+    if !sc.env.is_empty() {
+        let entries: Vec<str> = []
+        let host_env = std.sys.Env.vars()
+        for pair in host_env {
+            entries.push("${pair.0}=${pair.1}")
+        }
+        for k in sc.env.keys_view() {
+            if sc.env.get_view(k) is .Some(v) {
+                entries.push("${k}=${v}")
+            }
+        }
+        cmd.env = .Some(entries)
+    }
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stderr = std.sys.Stream.Null
+    let child = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail err_msg("spawn ${sc.command}: ${kind.message()}")
+    }
+    let client = McpClient {
+        name: name.clone(),
+        next_id: 0,
+        closed: false,
+        child,
+        rx: [],
+    }
+    let init_params = j_obj([
+        ("protocolVersion", j_str("2024-11-05")),
+        ("capabilities", j_empty_obj()),
+        ("clientInfo", j_obj([
+            ("name", j_str("mini")),
+            ("version", j_str(VERSION)),
+        ])),
+    ])
+    let init_res: std.Result<std.json.Value, MiniError> = try {
+        .Ok(mcp_client_rpc(mut client, "initialize", init_params, 10_000_000_000u64)?)
+    } catch {
+        e => .Err(e)
+    }
+    match move init_res {
+        .Ok(_) => (),
+        .Err(e) => {
+            mcp_client_close(move client)
+            fail err_msg("initialize: ${e.text()}")
+        }
+    }
+    let notify_res: std.Result<(), MiniError> = try {
+        .Ok(mcp_client_notify(mut client, "notifications/initialized", j_empty_obj())?)
+    } catch {
+        e => .Err(e)
+    }
+    let _ = notify_res
+    client
+}
+
+/// Closes any active MCP servers and starts those configured for `cwd`.
+pub fn mcp_init(cwd: str, trusted: bool) -> McpManager needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let manager = McpManager {}
+    let cfgs = mcp_load_configs(cwd, trusted)
+    if cfgs.is_empty() {
+        return manager
+    }
+    let names = cfgs.keys()
+    names.sort()
+    for name in names {
+        let sc = cfgs.get(name) ?? McpServerConfig {}
+        let start_res: std.Result<McpClient, MiniError> = try {
+            .Ok(mcp_start_client(name, sc)?)
+        } catch {
+            e => .Err(e)
+        }
+        match move start_res {
+            .Err(e) => {
+                std.sys.Stdio.eprintln("warning: mcp server ${name} failed to start: ${e.text()}")
+            }
+            .Ok(client) => {
+                let tools_res: std.Result<Vec<McpToolMeta>, MiniError> = try {
+                    .Ok(mcp_client_list_tools(mut client)?)
+                } catch {
+                    e => .Err(e)
+                }
+                match move tools_res {
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("warning: mcp server ${name} tools/list failed: ${e.text()}")
+                        mcp_client_close(move client)
+                    }
+                    .Ok(tools) => {
+                        for t in move tools {
+                            manager.tools.push(t)
+                        }
+                        manager.clients.push_linear(move client)
+                    }
+                }
+            }
+        }
+    }
+    manager
+}
+
+/// Closes all active MCP servers and clears discovered tools.
+pub fn mcp_close_all(move mgr: McpManager) needs { std.sys.Process } {
+    let McpManager { clients, tools: _ } = move mgr
+    clients.drain_with { move client =>
+        mcp_client_close(move client)
+    }
+}
+
+/// Returns all discovered MCP tools.
+pub fn mcp_list_tools(mgr: McpManager) -> Vec<McpToolMeta> {
+    mgr.tools.clone()
+}
+
+/// Looks up an MCP tool by its full namespaced name.
+pub fn mcp_find_tool(mgr: McpManager, full_name: str) -> Option<McpToolMeta> {
+    for i in 0..mgr.tools.len() {
+        if mgr.tools[i].full_name == full_name {
+            return mgr.tools.get_cloned(i)
+        }
+    }
+    .None
+}
+
+/// Returns the raw JSON input schema for an MCP tool.
+pub fn mcp_tool_schema(mgr: McpManager, full_name: str) -> Option<std.json.Value> {
+    if mcp_find_tool(mgr, full_name) is .Some(t) {
+        .Some(t.input_schema)
+    } else {
+        .None
+    }
+}
+
+/// Calls a discovered MCP tool by its full namespaced name.
+pub fn mcp_call_tool(mut mgr: McpManager, full_name: str, args: std.json.Value) -> str needs { std.sys.Clock } fails { MiniError } {
+    let tool = match mcp_find_tool(mgr, full_name) {
+        .Some(t) => t,
+        .None => fail err_msg("unknown mcp tool: $full_name"),
+    }
+    let server = tool.server
+    let remote = tool.orig_name
+    let count = mgr.clients.len()
+    loop (k: u64 = 0) {
+        if k >= count {
+            fail err_msg("mcp server not found: $server")
+        }
+        let client = try { mgr.clients.pop_linear()? } catch { NotFound { .. } => fail err_msg("mcp server not found: $server") }
+        if client.name != server {
+            mgr.clients.push_linear(move client)
+            continue(k + 1)
+        }
+        let call_res: std.Result<str, MiniError> = try {
+            .Ok(mcp_client_call_tool(mut client, remote, args)?)
+        } catch {
+            e => .Err(e)
+        }
+        mgr.clients.push_linear(move client)
+        match move call_res {
+            .Ok(s) => return s,
+            .Err(e) => fail e,
+        }
+        continue(k + 1)
+    }
+    ""
+}

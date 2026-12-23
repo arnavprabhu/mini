@@ -1,0 +1,574 @@
+namespace mini
+
+// ============================================================================
+// Web fetch/search helpers (port of the web portions of tools.go/search.go)
+// ============================================================================
+
+priv const HTML_DROP_PATTERN: str = r#"(?is)<script.*?</script>|<style.*?</style>|<head.*?</head>|<noscript.*?</noscript>|<svg.*?</svg>|<!--.*?-->"#
+priv const HTML_BLOCK_PATTERN: str = r"(?i)</?(?:p|div|br|li|tr|h[1-6]|pre|table|ul|ol|section|article)(?:\s[^>]*)?/?>"
+priv const HTML_TAG_PATTERN: str = r"(?s)<[^>]+>"
+priv const HTML_SPACE_PATTERN: str = r"[ \t]+"
+priv const HTML_NL_OVER_PATTERN: str = r"\n{3,}"
+priv const SEARCH_PATTERN: str = r#"(?s)class="result__a"[^>]*href="([^"]*)"[^>]*>(.*?)</a>.*?class="result__snippet"[^>]*>(.*?)</a>"#
+priv const HTML_TITLE_PATTERN: str = r#"(?is)<title[^>]*>(.*?)</title>"#
+
+priv fn search_owned_slice(s: str, a: u64, b: u64) -> str {
+    let v: view str = s[a..b]
+    v.to_owned()
+}
+
+priv fn compile_regex(pattern: str) -> Option<regex.Matcher> {
+    try { .Some(regex.Matcher.compile(pattern, regex.CompileOptions {})?) } catch {
+        regex.Refused { .. } => .None,
+    }
+}
+
+priv fn regex_replace_all(pattern: str, s: str, rep: str) -> str {
+    let m = compile_regex(pattern)
+    let .Some(matcher) = m else { return s.clone() }
+    let spans = regex.find_all(matcher, s)
+    if spans.len() == 0u64 { return s.clone() }
+    let out = std.text.with_capacity(s.len)
+    let at: u64 = 0u64
+    let n = s.len()
+    let arr: [regex.Span] = std.buf.view_of(spans)
+    for sp in arr {
+        let lo = sp.lo
+        let hi = sp.hi
+        if lo < at { continue }
+        if lo > at { out.push(s[at..lo]) }
+        out.push(rep)
+        at = hi
+    }
+    if at < n { out.push(s[at..n]) }
+    out
+}
+
+priv fn regex_first_capture(pattern: str, hay: str, idx: u64) -> Option<str> {
+    let m = compile_regex(pattern)
+    let .Some(matcher) = m else { return .None }
+    if matcher.captures(hay) is .Some(caps) {
+        caps.text(hay, idx)
+    } else {
+        .None
+    }
+}
+
+priv fn regex_captures_all(pattern: str, hay: str) -> Vec<regex.Captures> {
+    let m = compile_regex(pattern)
+    let .Some(matcher) = m else { return Vec.new() }
+    matcher.captures_all(hay)
+}
+
+// ============================================================================
+// HTML entity decoding
+// ============================================================================
+
+priv fn named_entity(name: str) -> Option<str> {
+    if name == "amp" { return .Some("&") }
+    if name == "lt" { return .Some("<") }
+    if name == "gt" { return .Some(">") }
+    if name == "quot" { return .Some("\"") }
+    if name == "apos" { return .Some("'") }
+    if name == "nbsp" { return .Some("\u{00A0}") }
+    if name == "copy" { return .Some("©") }
+    if name == "reg" { return .Some("®") }
+    if name == "trade" { return .Some("™") }
+    if name == "hellip" { return .Some("…") }
+    if name == "mdash" { return .Some("—") }
+    if name == "ndash" { return .Some("–") }
+    if name == "lsquo" { return .Some("‘") }
+    if name == "rsquo" { return .Some("’") }
+    if name == "ldquo" { return .Some("“") }
+    if name == "rdquo" { return .Some("”") }
+    if name == "sbquo" { return .Some("‚") }
+    if name == "bdquo" { return .Some("„") }
+    if name == "dagger" { return .Some("†") }
+    if name == "Dagger" { return .Some("‡") }
+    if name == "bull" { return .Some("•") }
+    if name == "middot" { return .Some("·") }
+    if name == "laquo" { return .Some("«") }
+    if name == "raquo" { return .Some("»") }
+    if name == "times" { return .Some("×") }
+    if name == "divide" { return .Some("÷") }
+    if name == "plusmn" { return .Some("±") }
+    if name == "minus" { return .Some("−") }
+    if name == "deg" { return .Some("°") }
+    if name == "euro" { return .Some("€") }
+    if name == "pound" { return .Some("£") }
+    if name == "yen" { return .Some("¥") }
+    if name == "cent" { return .Some("¢") }
+    if name == "curren" { return .Some("¤") }
+    if name == "sect" { return .Some("§") }
+    if name == "para" { return .Some("¶") }
+    if name == "micro" { return .Some("µ") }
+    if name == "brvbar" { return .Some("¦") }
+    if name == "uml" { return .Some("¨") }
+    if name == "macr" { return .Some("¯") }
+    if name == "acute" { return .Some("´") }
+    if name == "cedil" { return .Some("¸") }
+    if name == "ordf" { return .Some("ª") }
+    if name == "ordm" { return .Some("º") }
+    if name == "not" { return .Some("¬") }
+    if name == "shy" { return .Some("\u{00AD}") }
+    if name == "sup1" { return .Some("¹") }
+    if name == "sup2" { return .Some("²") }
+    if name == "sup3" { return .Some("³") }
+    if name == "frac14" { return .Some("¼") }
+    if name == "frac12" { return .Some("½") }
+    if name == "frac34" { return .Some("¾") }
+    if name == "iquest" { return .Some("¿") }
+    if name == "iexcl" { return .Some("¡") }
+    if name == "ensp" { return .Some("\u{2002}") }
+    if name == "emsp" { return .Some("\u{2003}") }
+    if name == "thinsp" { return .Some("\u{2009}") }
+    if name == "zwnj" { return .Some("\u{200C}") }
+    if name == "zwj" { return .Some("\u{200D}") }
+    if name == "lrm" { return .Some("\u{200E}") }
+    if name == "rlm" { return .Some("\u{200F}") }
+    if name == "larr" { return .Some("←") }
+    if name == "uarr" { return .Some("↑") }
+    if name == "rarr" { return .Some("→") }
+    if name == "darr" { return .Some("↓") }
+    if name == "harr" { return .Some("↔") }
+    if name == "crarr" { return .Some("↵") }
+    if name == "lArr" { return .Some("⇐") }
+    if name == "uArr" { return .Some("⇑") }
+    if name == "rArr" { return .Some("⇒") }
+    if name == "dArr" { return .Some("⇓") }
+    if name == "hArr" { return .Some("⇔") }
+    if name == "forall" { return .Some("∀") }
+    if name == "part" { return .Some("∂") }
+    if name == "exist" { return .Some("∃") }
+    if name == "empty" { return .Some("∅") }
+    if name == "nabla" { return .Some("∇") }
+    if name == "isin" { return .Some("∈") }
+    if name == "notin" { return .Some("∉") }
+    if name == "ni" { return .Some("∋") }
+    if name == "prod" { return .Some("∏") }
+    if name == "sum" { return .Some("∑") }
+    if name == "lowast" { return .Some("∗") }
+    if name == "radic" { return .Some("√") }
+    if name == "prop" { return .Some("∝") }
+    if name == "infin" { return .Some("∞") }
+    if name == "ang" { return .Some("∠") }
+    if name == "and" { return .Some("∧") }
+    if name == "or" { return .Some("∨") }
+    if name == "cap" { return .Some("∩") }
+    if name == "cup" { return .Some("∪") }
+    if name == "int" { return .Some("∫") }
+    if name == "there4" { return .Some("∴") }
+    if name == "sim" { return .Some("∼") }
+    if name == "cong" { return .Some("≅") }
+    if name == "asymp" { return .Some("≈") }
+    if name == "ne" { return .Some("≠") }
+    if name == "equiv" { return .Some("≡") }
+    if name == "le" { return .Some("≤") }
+    if name == "ge" { return .Some("≥") }
+    if name == "sub" { return .Some("⊂") }
+    if name == "sup" { return .Some("⊃") }
+    if name == "nsub" { return .Some("⊄") }
+    if name == "sube" { return .Some("⊆") }
+    if name == "supe" { return .Some("⊇") }
+    if name == "oplus" { return .Some("⊕") }
+    if name == "otimes" { return .Some("⊗") }
+    if name == "perp" { return .Some("⊥") }
+    if name == "sdot" { return .Some("⋅") }
+    if name == "alpha" { return .Some("α") }
+    if name == "beta" { return .Some("β") }
+    if name == "gamma" { return .Some("γ") }
+    if name == "delta" { return .Some("δ") }
+    if name == "epsilon" { return .Some("ε") }
+    if name == "zeta" { return .Some("ζ") }
+    if name == "eta" { return .Some("η") }
+    if name == "theta" { return .Some("θ") }
+    if name == "iota" { return .Some("ι") }
+    if name == "kappa" { return .Some("κ") }
+    if name == "lambda" { return .Some("λ") }
+    if name == "mu" { return .Some("μ") }
+    if name == "nu" { return .Some("ν") }
+    if name == "xi" { return .Some("ξ") }
+    if name == "omicron" { return .Some("ο") }
+    if name == "pi" { return .Some("π") }
+    if name == "rho" { return .Some("ρ") }
+    if name == "sigma" { return .Some("σ") }
+    if name == "sigmaf" { return .Some("ς") }
+    if name == "tau" { return .Some("τ") }
+    if name == "upsilon" { return .Some("υ") }
+    if name == "phi" { return .Some("φ") }
+    if name == "chi" { return .Some("χ") }
+    if name == "psi" { return .Some("ψ") }
+    if name == "omega" { return .Some("ω") }
+    if name == "Alpha" { return .Some("Α") }
+    if name == "Beta" { return .Some("Β") }
+    if name == "Gamma" { return .Some("Γ") }
+    if name == "Delta" { return .Some("Δ") }
+    if name == "Epsilon" { return .Some("Ε") }
+    if name == "Zeta" { return .Some("Ζ") }
+    if name == "Eta" { return .Some("Η") }
+    if name == "Theta" { return .Some("Θ") }
+    if name == "Iota" { return .Some("Ι") }
+    if name == "Kappa" { return .Some("Κ") }
+    if name == "Lambda" { return .Some("Λ") }
+    if name == "Mu" { return .Some("Μ") }
+    if name == "Nu" { return .Some("Ν") }
+    if name == "Xi" { return .Some("Ξ") }
+    if name == "Omicron" { return .Some("Ο") }
+    if name == "Pi" { return .Some("Π") }
+    if name == "Rho" { return .Some("Ρ") }
+    if name == "Sigma" { return .Some("Σ") }
+    if name == "Tau" { return .Some("Τ") }
+    if name == "Upsilon" { return .Some("Υ") }
+    if name == "Phi" { return .Some("Φ") }
+    if name == "Chi" { return .Some("Χ") }
+    if name == "Psi" { return .Some("Ψ") }
+    if name == "Omega" { return .Some("Ω") }
+    if name == "euro" { return .Some("€") }
+    if name == "permil" { return .Some("‰") }
+    if name == "prime" { return .Some("′") }
+    if name == "Prime" { return .Some("″") }
+    if name == "oline" { return .Some("‾") }
+    if name == "frasl" { return .Some("⁄") }
+    if name == "weierp" { return .Some("℘") }
+    if name == "image" { return .Some("ℑ") }
+    if name == "real" { return .Some("ℜ") }
+    if name == "alefsym" { return .Some("ℵ") }
+    if name == "lceil" { return .Some("⌈") }
+    if name == "rceil" { return .Some("⌉") }
+    if name == "lfloor" { return .Some("⌊") }
+    if name == "rfloor" { return .Some("⌋") }
+    if name == "lang" { return .Some("⟨") }
+    if name == "rang" { return .Some("⟩") }
+    if name == "loz" { return .Some("◊") }
+    if name == "spades" { return .Some("♠") }
+    if name == "clubs" { return .Some("♣") }
+    if name == "hearts" { return .Some("♥") }
+    if name == "diams" { return .Some("♦") }
+    if name == "OElig" { return .Some("Œ") }
+    if name == "oelig" { return .Some("œ") }
+    if name == "Scaron" { return .Some("Š") }
+    if name == "scaron" { return .Some("š") }
+    if name == "Yuml" { return .Some("Ÿ") }
+    if name == "fnof" { return .Some("ƒ") }
+    if name == "circ" { return .Some("ˆ") }
+    if name == "tilde" { return .Some("˜") }
+    .None
+}
+
+priv fn decode_numeric_entity(code: u64) -> str {
+    if code == 0u64 || code > 0x10FFFFu64 || (code >= 0xD800u64 && code <= 0xDFFFu64) {
+        return "\u{FFFD}"
+    }
+    if code >= 0x80u64 && code <= 0x9Fu64 {
+        let w = std.text.windows_1252_char(code.to_u8())
+        return std.text.from_scalar(w)
+    }
+    std.text.from_scalar(code.to_u32())
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn hex_value(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' { return .Some((b - 48u8).to_u64()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 97u8).to_u64() + 10u64) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 65u8).to_u64() + 10u64) }
+    .None
+}
+
+// Decodes one HTML entity beginning at `amp` (the '&'). Returns the decoded text and
+// the byte index just past the entity, or .None when the text is not an entity.
+priv fn html_entity_at(s: str, amp: u64) -> Option<(str, u64)> {
+    let n = s.len()
+    if amp + 1u64 >= n { return .None }
+    let b1 = s.byte(amp + 1u64)
+    if b1 == '#' {
+        if amp + 2u64 >= n { return .None }
+        let b2 = s.byte(amp + 2u64)
+        let hex = b2 == 'x' || b2 == 'X'
+        let start = if hex { amp + 3u64 } else { amp + 2u64 }
+        let i = start
+        let code: u64 = 0u64
+        let digits: u64 = 0u64
+        while i < n {
+            let c = s.byte(i)
+            let val: Option<u64> = if hex { hex_value(c) } else if c >= '0' && c <= '9' { .Some((c - 48u8).to_u64()) } else { .None }
+            if val is .None { break }
+            let v = val ?? 0u64
+            if code <= 0x10FFFFu64 {
+                code = code * (if hex { 16u64 } else { 10u64 }) + v
+            }
+            digits += 1u64
+            i += 1u64
+        }
+        if digits == 0u64 { return .None }
+        if i < n && s.byte(i) == ';' { i += 1u64 }
+        return .Some((decode_numeric_entity(code), i))
+    }
+    if !is_ascii_alnum(b1) { return .None }
+    let i = amp + 1u64
+    while i < n {
+        let c = s.byte(i)
+        if c == ';' {
+            let name = search_owned_slice(s, amp + 1u64, i)
+            if named_entity(name) is .Some(v) {
+                return .Some((v, i + 1u64))
+            }
+            return .None
+        }
+        if !is_ascii_alnum(c) { return .None }
+        if i - amp > 32u64 { return .None }
+        i += 1u64
+    }
+    .None
+}
+
+/// Decodes HTML character references (named and numeric) like Go's html.UnescapeString.
+pub fn html_unescape(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    let out = std.text.with_capacity(s.len)
+    let last: u64 = 0u64
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        if s.byte(i) == '&' {
+            let dec = html_entity_at(s, i)
+            if dec is .Some(pair) {
+                let (val, end) = pair
+                if i > last { out.push(s[last..i]) }
+                out.push(val)
+                i = end
+                last = end
+                continue
+            }
+        }
+        i += 1u64
+    }
+    if last < n { out.push(s[last..n]) }
+    out
+}
+
+// ============================================================================
+// HTML to text and DuckDuckGo result parsing
+// ============================================================================
+
+pub fn plain_text(s: str) -> str {
+    let stripped = regex_replace_all(HTML_TAG_PATTERN, s, "")
+    html_unescape(stripped).trim()
+}
+
+/// Converts an HTML page to readable plain text, keeping the page title first.
+pub fn html2text(s: str) -> str {
+    let title = ""
+    if regex_first_capture(HTML_TITLE_PATTERN, s, 1u64) is .Some(t) {
+        title = plain_text(t)
+    }
+    let a = regex_replace_all(HTML_DROP_PATTERN, s, "")
+    let b = regex_replace_all(HTML_BLOCK_PATTERN, a, "\n")
+    let c = regex_replace_all(HTML_TAG_PATTERN, b, "")
+    let d = html_unescape(c)
+    let e = regex_replace_all(HTML_SPACE_PATTERN, d, " ")
+    let lines = e.split("\n")
+    let trimmed: Vec<str> = []
+    for line in lines {
+        trimmed.push(line.trim())
+    }
+    let joined = std.text.join(trimmed, "\n")
+    let f = regex_replace_all(HTML_NL_OVER_PATTERN, joined, "\n\n")
+    let cleanup = f.trim()
+    if title != "" {
+        "$title\n\n$cleanup"
+    } else {
+        cleanup
+    }
+}
+
+priv fn find_or(s: str, needle: str, def: u64) -> u64 {
+    try { s.find(needle)? } catch { std.NotFound { .. } => def }
+}
+
+/// Turns a DuckDuckGo redirect href into the real destination URL.
+pub fn search_url(href: str) -> str {
+    let u = html_unescape(href)
+    if !u.contains("uddg=") { return u }
+    let qstart = find_or(u, "?", u.len())
+    if qstart >= u.len() { return u }
+    let qs = qstart + 1u64
+    let qe = find_or(u, "#", u.len())
+    let query: str = if qe > qs { search_owned_slice(u, qs, qe) } else { "" }
+    try {
+        std.url.query_param(query, "uddg")?
+    } catch {
+        std.NotFound { .. } => "",
+        std.Malformed { .. } => u.clone(),
+    }
+}
+
+/// Parses a DuckDuckGo HTML result page into the numbered text format used by tool_search.
+pub fn parse_search(html_text: str) -> str {
+    let caps = regex_captures_all(SEARCH_PATTERN, html_text)
+    let n = if caps.len() > 8u64 { 8u64 } else { caps.len() }
+    let out = ""
+    for i in 0..n {
+        let raw_href = caps[i].text(html_text, 1) ?? ""
+        let raw_title = caps[i].text(html_text, 2) ?? ""
+        let raw_snippet = caps[i].text(html_text, 3) ?? ""
+        let title = plain_text(raw_title)
+        let href = search_url(raw_href)
+        let snippet = plain_text(raw_snippet)
+        let num = i + 1u64
+        out.push("$num. $title\n   $href\n   $snippet\n")
+    }
+    out
+}
+
+// ============================================================================
+// HTTP text/bytes fetching via http.Client
+// ============================================================================
+
+pub struct HttpBytes {
+    pub status: u16,
+    pub content_type: str,
+    pub location: str,
+    pub body: Vec<u8>,
+}
+
+pub struct HttpText {
+    pub status: u16,
+    pub content_type: str,
+    pub body: str,
+}
+
+priv fn client_error_text(e: http.ClientError) -> str {
+    match e {
+        http.ClientError.Request { url, kind, .. } => "request to $url failed: ${std.text.show(kind)}",
+        http.ClientError.Response { status, .. } => "HTTP $status",
+    }
+}
+
+priv fn is_redirect_status(status: u16) -> bool {
+    status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16
+}
+
+priv fn normalize_url(u: str) -> str {
+    if u.contains("://") { u.clone() } else { "https://$u" }
+}
+
+priv fn resolve_redirect(base: str, location: str) -> str {
+    try {
+        std.url.resolve(base, location)?.href()
+    } catch {
+        std.Malformed { .. } => location.clone(),
+    }
+}
+
+priv fn http_open_once(url: str, timeout_ms: u64, limit: u64) -> HttpBytes needs { http.Client } fails { MiniError } {
+    let t = if timeout_ms == 0u64 { 30_000u64 } else { timeout_ms }
+    let timeout = http.ClientTimeout { connect_ms: t, headers_ms: t, total_ms: t, idle_ms: t }
+    let req0 = http.ClientRequest.get(url).with_timeout(timeout)
+    let req0 = try {
+        req0.with_header("User-Agent", "mini/$VERSION")?
+    } catch {
+        _ => fail err_msg("invalid request header")
+    }
+    let req = req0.with_max_response_bytes(limit)
+    let opened = try {
+        http.Client.open(req)?
+    } catch {
+        err => fail err_msg(client_error_text(err))
+    }
+    let (status, headers, handle) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move handle)
+    let content_type = headers.get("Content-Type") ?? ""
+    let location = headers.get("Location") ?? ""
+    let out: Vec<u8> = Vec.with_capacity(if limit < 16_384u64 { limit } else { 16_384u64 })
+    let done = false
+    while out.len() < limit && !done {
+        let remaining = limit - out.len()
+        let ask = if remaining > 16_384u64 { 16_384u64 } else { remaining }
+        let chunk = try {
+            http.Client.read_body(mut handle, ask)?
+        } catch {
+            err => fail err_msg(client_error_text(err))
+        }
+        let chunk_done = chunk.done
+        let data = chunk.data
+        if data.len() == 0u64 {
+            done = true
+        } else {
+            out.push_bytes(data.view_of())
+            if chunk_done { done = true }
+        }
+    }
+    HttpBytes { status, content_type, location, body: out }
+}
+
+/// Fetches a URL (following redirects) into memory, truncating the body at `limit` bytes.
+pub fn http_get_bytes(url: str, timeout_ms: u64, limit: u64) -> HttpBytes needs { http.Client } fails { MiniError } {
+    let start = normalize_url(url)
+    loop (cur: str = start, hops: u32 = 0u32) {
+        let resp = http_open_once(cur, timeout_ms, limit)?
+        if is_redirect_status(resp.status) && !resp.location.is_empty() && hops < 10u32 {
+            let next = resolve_redirect(cur, resp.location)
+            continue(next, hops + 1u32)
+        }
+        break resp
+    }
+}
+
+/// Fetches a URL once without following redirects.
+pub fn http_get_nofollow(url: str, timeout_ms: u64, limit: u64) -> HttpBytes needs { http.Client } fails { MiniError } {
+    http_open_once(normalize_url(url), timeout_ms, limit)?
+}
+
+/// Fetches a URL with a timeout and byte cap, returning status, content type and decoded text.
+pub fn http_get_text(url: str, timeout_ms: u64, limit: u64) -> HttpText needs { http.Client } fails { MiniError } {
+    let resp = http_get_bytes(url, timeout_ms, limit)?
+    HttpText {
+        status: resp.status,
+        content_type: resp.content_type,
+        body: std.text.from_utf8_lossy(resp.body.view_of()),
+    }
+}
+
+/// Searches the web with DuckDuckGo HTML search and returns formatted results.
+pub fn tool_search(args: std.json.Value) -> str needs { http.Client } {
+    let query = j_get_str(args, "query")
+    let encoded = ""
+    std.url.encode_form(mut encoded, query)
+    let u = "https://html.duckduckgo.com/html/?q=$encoded"
+    let fetched = try {
+        http_get_text(u, 20_000u64, 1_048_576u64)?
+    } catch {
+        err => return "error: ${err.text()}"
+    }
+    let status = fetched.status
+    let body = fetched.body
+    let res = if status >= 200u16 && status < 400u16 { parse_search(body) } else { "" }
+    if res.is_empty() {
+        return "no results (HTTP $status)"
+    }
+    res
+}
+
+/// Fetches a URL and returns readable plain text (HTML is converted to text).
+pub fn tool_fetch(args: std.json.Value) -> str needs { http.Client } {
+    let url = j_get_str(args, "url")
+    let fetched = try {
+        http_get_text(url, 30_000u64, 2_097_152u64)?
+    } catch {
+        err => return "error: ${err.text()}"
+    }
+    let status = fetched.status
+    if status >= 400u16 {
+        return "error: HTTP $status"
+    }
+    let ctype = fetched.content_type
+    let body = fetched.body
+    if ctype.contains("html") {
+        html2text(body)
+    } else {
+        body
+    }
+}
