@@ -1,9 +1,10 @@
 <img src="assets/header.svg" alt="mini" width="100%">
 
 A small terminal coding agent written in [Blood](https://github.com/anomalyco/blood):
-zero garbage collector, one native binary. It runs shell commands and edits files
-in your working directory **without asking for confirmation**; run it in a
-directory you trust.
+zero garbage collector, compile-time ownership and algebraic effects, one native
+binary ([mini.arnavprabhu.com](https://mini.arnavprabhu.com)). It runs shell
+commands and edits files in your working directory **without asking for
+confirmation**; run it in a directory you trust.
 
 ## Install
 
@@ -36,7 +37,7 @@ available; set `MINI_NO_UPDATE_CHECK=1` to turn that check off. To uninstall,
 delete the `mini` binary (and `mini.exe` on Windows) and the line that ends with
 `# mini` from your shell's start-up file.
 
-Build and install from source with [Blood](https://github.com/anomalyco/blood) (`v0.0.19+`, Clang 16+):
+Build and install from source with [Blood](https://github.com/anomalyco/blood) (`v0.0.19+`, Clang 16+, LLD on Linux):
 
     curl -fsSL https://github.com/arnavprabhu/mini/releases/latest/download/install.sh | MINI_FROM_SOURCE=1 sh
 
@@ -54,20 +55,21 @@ for `opencode`. Commands run through Git Bash when it is installed; otherwise
 `mini` uses PowerShell, and the model is told to write PowerShell in the `bash`
 tool. Use a terminal with ANSI support: Windows Terminal, or any console on
 Windows 10 version 1511 or later. Note that Blood's Windows compiler target is
-experimental in `0.x`; you can also build locally with `$env:MINI_FROM_SOURCE = '1'`.
+experimental in `0.x` and prebuilt releases currently target Linux and macOS; on
+Windows, build locally with `$env:MINI_FROM_SOURCE = '1'`.
 
 ## Build & Test
 
-Requires [Blood](https://github.com/anomalyco/blood) (`v0.0.19+`) and Clang 16+.
-Sources live in `src/` (22 source modules and 18 test suites) declared by
-`package.blood` with first-party Blood `http` and `regex` dependencies pinned in
-`package.lock`.
+Requires [Blood](https://github.com/anomalyco/blood) (`v0.0.19+`), Clang 16+,
+and LLD (on Linux). Sources live in `src/` (22 source modules and 18 test
+suites) declared by `package.blood` with first-party Blood `http` and `regex`
+dependencies pinned in `package.lock`.
 
-    blood pkg fetch
-    blood check
-    blood lint
-    blood test
-    blood build -o mini
+    blood pkg fetch          # fetch locked http and regex dependencies
+    blood check              # type, ownership, and effect check
+    blood lint               # static lints
+    blood test               # run all 344 unit and integration tests
+    blood build -o mini      # build native binary
     strip mini               # optional (Blood strips release binaries by default)
 
 ## Usage
@@ -85,7 +87,7 @@ Flags: `-m <ref>` or `-model <ref>` model, `provider/model` or
 thinking level · `-list-models [filter]` list the provider's models and exit ·
 `-code` codemode on · `-c` continue the last session of this directory · `-r`
 start with the session picker · `-v` show the model's reasoning · `-version`
-print the version and exit. If stdin is not a terminal and `-p` is empty, stdin
+print the version and exit · `-h` or `-help` print usage and exit. If stdin is not a terminal and `-p` is empty, stdin
 is the prompt; `-r` with `-p` or piped input is an error (exit status 2).
 
 ## Configuration
@@ -199,10 +201,10 @@ aligned box-drawn tables—and written unchanged when piped; long lines are wrap
 boundaries, and the continuation lines of a bullet, numbered item or blockquote
 line up under its text. Thinking is hidden unless you turn it on (`-v`,
 `MINI_THINK=1`, `/reasoning on`, `/show-thinking on`, or `/settings`). While the
-model works, a
-spinner status line shows what it is doing; text typed during a run is shown at
-its end and becomes the start of the next prompt, and Backspace corrects it. Tool calls get a header with their
-arguments and a short preview of the result. In the header, a path inside the
+model works, a spinner status line shows what it is doing; text typed during a
+run is shown at its end and becomes the start of the next prompt, and Backspace
+corrects it. Tool calls get a header with their arguments and a short preview of
+the result. In the header, a path inside the
 working directory is shown relative to it (`lib/tags.py`), a path elsewhere
 under your home starts with `~/`, and a leading `cd <working directory> && ` of
 a `bash` or `code` script is left out. The preview of an `edit` is a line diff:
@@ -283,11 +285,11 @@ runs automatically.
 
 ## Releases
 
-Pushing a tag that starts with `v` (for example `v0.7.0`) runs the release
-workflow: it builds and tests with Blood on Linux (x86-64, arm64) and macOS
-(Apple Silicon), then publishes a GitHub release with `mini-darwin-arm64`,
-`mini-linux-arm64`, `mini-linux-amd64`, `checksums.txt`, `install.sh` and
-`install.ps1`.
+Pushing a tag that starts with `v` (for example `v0.7.0`) triggers
+`.github/workflows/release.yml`: it runs `blood check`, `blood test`, and
+`blood build` on Linux (x86-64, arm64) and macOS (Apple Silicon), then publishes
+a GitHub release with `mini-darwin-arm64`, `mini-linux-arm64`,
+`mini-linux-amd64`, `checksums.txt`, `install.sh`, and `install.ps1`.
 
 ## License
 

@@ -121,9 +121,6 @@ Then re-run with MINI_FROM_SOURCE=1."
 		"$blood_bin" pkg fetch
 		"$blood_bin" build -o "$tmp/$asset"
 	)
-	if command -v strip >/dev/null 2>&1; then
-		strip "$tmp/$asset" 2>/dev/null || true
-	fi
 }
 
 # fetch downloads one release file into $tmp, from the release URL or, when

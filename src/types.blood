@@ -1,7 +1,7 @@
 namespace mini
 
 // Version constant for mini (overridable for release builds).
-pub const VERSION: str = "0.7.0-blood"
+pub const VERSION: str = "v0.7.0"
 
 // Common domain error type used across mini modules.
 @derive(Eq, Show)

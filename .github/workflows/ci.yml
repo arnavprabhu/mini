@@ -30,8 +30,7 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq clang lld
       - name: Install Blood
         run: |
-          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-          sh install.sh
+          (cd "$RUNNER_TEMP" && curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh)
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - run: blood --version
       - run: blood pkg fetch
@@ -58,8 +57,7 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq clang lld
       - name: Install Blood
         run: |
-          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-          sh install.sh
+          (cd "$RUNNER_TEMP" && curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh)
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Test install.sh (prebuilt & from-source)
         shell: bash

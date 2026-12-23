@@ -4,9 +4,18 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (defaults to ref name, e.g. v0.7.0)'
+        required: false
+        type: string
 
 permissions:
   contents: write
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   build:
@@ -28,18 +37,44 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq clang lld
       - name: Install Blood
         run: |
-          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-          sh install.sh
+          (cd "$RUNNER_TEMP" && curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh)
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Set release version
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -c '
+          import json, os, pathlib, re
+          tag = os.environ["RELEASE_TAG"]
+          p = pathlib.Path("src/types.blood")
+          src = p.read_text(encoding="utf-8")
+          new, n = re.subn(
+              r"^pub const VERSION: str = \"[^\"]*\"$",
+              f"pub const VERSION: str = {json.dumps(tag)}",
+              src,
+              count=1,
+              flags=re.MULTILINE,
+          )
+          assert n == 1, "failed to update VERSION in src/types.blood"
+          p.write_text(new, encoding="utf-8")
+          '
+          grep -n '^pub const VERSION:' src/types.blood
+      - run: blood --version
       - run: blood pkg fetch
       - run: blood check
       - run: blood test
       - name: Build release binary
+        shell: bash
         run: |
+          set -euo pipefail
           mkdir -p dist
           blood build -o "dist/${{ matrix.asset }}"
-          strip "dist/${{ matrix.asset }}" || true
-          "./dist/${{ matrix.asset }}" -version
+          version_out=$("./dist/${{ matrix.asset }}" -version)
+          echo "$version_out"
+          case "$version_out" in
+            "mini ${RELEASE_TAG} "*) ;;
+            *) echo "unexpected version output: $version_out" >&2; exit 1 ;;
+          esac
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
@@ -55,10 +90,19 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Publish the release
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag="$GITHUB_REF_NAME"
+          set -euo pipefail
+          tag="$RELEASE_TAG"
+          chmod +x dist/mini-*
           (cd dist && sha256sum mini-* >checksums.txt)
-          gh release create "$tag" --title "$tag" --generate-notes \
-            dist/mini-* dist/checksums.txt install.sh install.ps1
+          cat dist/checksums.txt
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" --clobber \
+              dist/mini-* dist/checksums.txt install.sh install.ps1
+          else
+            gh release create "$tag" --title "$tag" --generate-notes \
+              dist/mini-* dist/checksums.txt install.sh install.ps1
+          fi
