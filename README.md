@@ -22,20 +22,28 @@ a new terminal afterwards.
 
 | variable | default | meaning |
 |---|---|---|
-| `MINI_VERSION` | latest release | a tag to install, such as `v0.3.0` |
+| `MINI_VERSION` | latest release | a tag to install, such as `v0.7.0` |
 | `MINI_INSTALL_DIR` | `~/.local/bin` (macOS, Linux), `%LOCALAPPDATA%\Programs\mini` (Windows) | where `mini` goes |
 | `MINI_DOWNLOAD_URL` | `https://github.com/arnavprabhu/mini/releases` | where the release files come from |
 | `MINI_NO_MODIFY_PATH` | off | `1` never edits your shell start-up files |
+| `MINI_FROM_SOURCE` | off | `1` clones the repo and builds locally with the Blood compiler |
+| `MINI_REPO_URL` | `https://github.com/arnavprabhu/mini.git` | repository URL (or local path) used when `MINI_FROM_SOURCE=1` |
 
-To update, run `mini update` (or `mini update v0.5.0` for a specific release), or
+To update, run `mini update` (or `mini update v0.7.0` for a specific release), or
 run the install command again. When opened interactively, `mini` checks for a
 newer release (cached for 6 hours) and prints a one-line notice when one is
 available; set `MINI_NO_UPDATE_CHECK=1` to turn that check off. To uninstall,
 delete the `mini` binary (and `mini.exe` on Windows) and the line that ends with
 `# mini` from your shell's start-up file.
 
-With [Blood](https://github.com/anomalyco/blood) installed:
+Build and install from source with [Blood](https://github.com/anomalyco/blood) (`v0.0.19+`, Clang 16+):
 
+    curl -fsSL https://github.com/arnavprabhu/mini/releases/latest/download/install.sh | MINI_FROM_SOURCE=1 sh
+
+Or manually from a local checkout:
+
+    git clone https://github.com/arnavprabhu/mini && cd mini
+    blood pkg fetch
     blood build -o ~/.local/bin/mini
 
 ## Windows
@@ -270,11 +278,11 @@ runs automatically.
 
 ## Releases
 
-Pushing a tag that starts with `v` (for example `v0.3.0`) runs the release
-workflow: it tests on Linux, macOS and Windows, arm64 and x86-64, then publishes
-a GitHub release with the nine files `mini-darwin-arm64`, `mini-darwin-amd64`,
-`mini-linux-arm64`, `mini-linux-amd64`, `mini-windows-arm64.exe`,
-`mini-windows-amd64.exe`, `checksums.txt`, `install.sh` and `install.ps1`.
+Pushing a tag that starts with `v` (for example `v0.7.0`) runs the release
+workflow: it builds and tests with Blood on Linux (x86-64, arm64) and macOS
+(Apple Silicon), then publishes a GitHub release with `mini-darwin-arm64`,
+`mini-linux-arm64`, `mini-linux-amd64`, `checksums.txt`, `install.sh` and
+`install.ps1`.
 
 ## License
 

@@ -1,13 +1,22 @@
 #!/bin/sh
 # Install mini on macOS and Linux.
-# Environment: MINI_VERSION, MINI_INSTALL_DIR, MINI_DOWNLOAD_URL, MINI_NO_MODIFY_PATH.
+# Environment: MINI_VERSION, MINI_INSTALL_DIR, MINI_DOWNLOAD_URL, MINI_NO_MODIFY_PATH,
+#              MINI_FROM_SOURCE, MINI_REPO_URL.
 set -eu
 
 repo=arnavprabhu/mini
+repo_url=${MINI_REPO_URL:-https://github.com/arnavprabhu/mini.git}
 download_url=${MINI_DOWNLOAD_URL:-https://github.com/arnavprabhu/mini/releases}
 version=${MINI_VERSION:-}
 no_modify_path=${MINI_NO_MODIFY_PATH:-}
+from_source=${MINI_FROM_SOURCE:-}
 home=${HOME:-}
+
+for arg in "$@"; do
+	case $arg in
+	--from-source) from_source=1 ;;
+	esac
+done
 
 err() {
 	printf 'error: %s\n' "$*" >&2
@@ -77,6 +86,46 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
 
+# find_blood locates the blood compiler (in PATH or ~/.blood/bin).
+find_blood() {
+	if command -v blood >/dev/null 2>&1; then
+		command -v blood
+		return 0
+	fi
+	if [ -x "$home/.blood/bin/blood" ]; then
+		printf '%s\n' "$home/.blood/bin/blood"
+		return 0
+	fi
+	return 1
+}
+
+# build_from_source clones the repo (or uses a local path in MINI_REPO_URL) and
+# compiles mini with the Blood toolchain.
+build_from_source() {
+	blood_bin=$(find_blood) || err "Blood compiler not found.
+Install Blood first:
+  curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh
+Then re-run with MINI_FROM_SOURCE=1."
+
+	command -v git >/dev/null 2>&1 || err "git is required when building from source (MINI_FROM_SOURCE=1)"
+
+	src_dir=$tmp/src
+	note "building mini from source with $($blood_bin --version)..."
+	if [ -n "$version" ]; then
+		git clone --depth 1 --branch "$version" "$repo_url" "$src_dir"
+	else
+		git clone --depth 1 "$repo_url" "$src_dir"
+	fi
+	(
+		cd "$src_dir"
+		"$blood_bin" pkg fetch
+		"$blood_bin" build -o "$tmp/$asset"
+	)
+	if command -v strip >/dev/null 2>&1; then
+		strip "$tmp/$asset" 2>/dev/null || true
+	fi
+}
+
 # fetch downloads one release file into $tmp, from the release URL or, when
 # that fails, through the GitHub CLI.
 fetch() {
@@ -104,24 +153,28 @@ fetch() {
 		fi
 	fi
 	err "download failed: $url
-Check your network connection and the URL, then try again."
+Check your network connection and the URL, or build from source with Blood (MINI_FROM_SOURCE=1)."
 }
 
-fetch "$asset"
-fetch checksums.txt
-
-# Verify the SHA-256 against checksums.txt before anything is installed.
-sum=$(tr -d '\r' <"$tmp/checksums.txt" | awk -v f="$asset" '$2 == f { print $1; exit }')
-[ -n "$sum" ] || err "checksums.txt has no line for $asset"
-if command -v sha256sum >/dev/null 2>&1; then
-	actual=$(sha256sum "$tmp/$asset" | awk '{ print $1 }')
-elif command -v shasum >/dev/null 2>&1; then
-	actual=$(shasum -a 256 "$tmp/$asset" | awk '{ print $1 }')
+if [ "$from_source" = 1 ]; then
+	build_from_source
 else
-	err "need sha256sum or shasum to verify the download"
-fi
-if [ "$(printf %s "$sum" | tr 'A-F' 'a-f')" != "$(printf %s "$actual" | tr 'A-F' 'a-f')" ]; then
-	err "checksum mismatch for $asset: expected $sum, got $actual"
+	fetch "$asset"
+	fetch checksums.txt
+
+	# Verify the SHA-256 against checksums.txt before anything is installed.
+	sum=$(tr -d '\r' <"$tmp/checksums.txt" | awk -v f="$asset" '$2 == f { print $1; exit }')
+	[ -n "$sum" ] || err "checksums.txt has no line for $asset"
+	if command -v sha256sum >/dev/null 2>&1; then
+		actual=$(sha256sum "$tmp/$asset" | awk '{ print $1 }')
+	elif command -v shasum >/dev/null 2>&1; then
+		actual=$(shasum -a 256 "$tmp/$asset" | awk '{ print $1 }')
+	else
+		err "need sha256sum or shasum to verify the download"
+	fi
+	if [ "$(printf %s "$sum" | tr 'A-F' 'a-f')" != "$(printf %s "$actual" | tr 'A-F' 'a-f')" ]; then
+		err "checksum mismatch for $asset: expected $sum, got $actual"
+	fi
 fi
 
 # Write next to the old binary and rename over it, so replacing a running

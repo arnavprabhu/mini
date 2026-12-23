@@ -1,5 +1,6 @@
 # Install mini on Windows. Runs in Windows PowerShell 5.1 and in PowerShell 7.
-# Environment: MINI_VERSION, MINI_INSTALL_DIR, MINI_DOWNLOAD_URL, MINI_NO_MODIFY_PATH.
+# Environment: MINI_VERSION, MINI_INSTALL_DIR, MINI_DOWNLOAD_URL, MINI_NO_MODIFY_PATH,
+#              MINI_FROM_SOURCE, MINI_REPO_URL.
 #
 # The whole body runs in one script block: when this file is piped to
 # Invoke-Expression (irm ... | iex) nothing leaks into the caller's session and
@@ -12,11 +13,14 @@
     }
 
     $repo = 'arnavprabhu/mini'
+    $repoUrl = 'https://github.com/arnavprabhu/mini.git'
+    if ($env:MINI_REPO_URL) { $repoUrl = $env:MINI_REPO_URL }
     $downloadUrl = 'https://github.com/arnavprabhu/mini/releases'
     if ($env:MINI_DOWNLOAD_URL) { $downloadUrl = $env:MINI_DOWNLOAD_URL.TrimEnd('/') }
     $version = ''
     if ($env:MINI_VERSION) { $version = $env:MINI_VERSION }
     $noModifyPath = $env:MINI_NO_MODIFY_PATH -eq '1'
+    $fromSource = $env:MINI_FROM_SOURCE -eq '1'
 
     $installDir = $env:MINI_INSTALL_DIR
     if (-not $installDir) { $installDir = Join-Path $env:LOCALAPPDATA 'Programs\mini' }
@@ -43,6 +47,14 @@
     New-Item -ItemType Directory -Path $tmp | Out-Null
     $staged = $null
     try {
+        function FindBlood() {
+            $cmd = Get-Command blood -ErrorAction SilentlyContinue
+            if ($cmd) { return $cmd.Source }
+            $defaultBin = Join-Path $env:LOCALAPPDATA 'Programs\Blood\bin\blood.exe'
+            if (Test-Path $defaultBin) { return $defaultBin }
+            return $null
+        }
+
         function Fetch([string]$File) {
             $dest = Join-Path $tmp $File
             $url = "$base/$File"
@@ -66,24 +78,52 @@
                 }
             }
             if (-not $ok) {
-                Fail "download failed: $url`nCheck your network connection and the URL, then try again."
+                Fail "download failed: $url`nCheck your network connection and the URL, or build from source with Blood (`$env:MINI_FROM_SOURCE = '1')."
             }
         }
 
-        Fetch $asset
-        Fetch 'checksums.txt'
-
-        $expected = $null
-        foreach ($line in Get-Content -Path (Join-Path $tmp 'checksums.txt')) {
-            $parts = $line.Trim() -split '\s+', 2
-            if ($parts.Count -eq 2 -and $parts[1] -eq $asset) {
-                $expected = $parts[0].ToLowerInvariant()
-                break
+        if ($fromSource) {
+            $bloodBin = FindBlood
+            if (-not $bloodBin) {
+                Fail "Blood compiler not found. Install Blood from https://github.com/anomalyco/blood and re-run with `$env:MINI_FROM_SOURCE = '1'."
             }
+            if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+                Fail "git is required when building from source (`$env:MINI_FROM_SOURCE = '1')."
+            }
+            $srcDir = Join-Path $tmp 'src'
+            $bloodVer = & $bloodBin --version
+            Write-Host "building mini from source with $bloodVer..."
+            if ($version) {
+                & git clone --depth 1 --branch $version $repoUrl $srcDir
+            } else {
+                & git clone --depth 1 $repoUrl $srcDir
+            }
+            if ($LASTEXITCODE -ne 0) { Fail 'git clone failed' }
+            Push-Location $srcDir
+            try {
+                & $bloodBin pkg fetch
+                if ($LASTEXITCODE -ne 0) { Fail 'blood pkg fetch failed' }
+                & $bloodBin build -o (Join-Path $tmp $asset)
+                if ($LASTEXITCODE -ne 0) { Fail 'blood build failed' }
+            } finally {
+                Pop-Location
+            }
+        } else {
+            Fetch $asset
+            Fetch 'checksums.txt'
+
+            $expected = $null
+            foreach ($line in Get-Content -Path (Join-Path $tmp 'checksums.txt')) {
+                $parts = $line.Trim() -split '\s+', 2
+                if ($parts.Count -eq 2 -and $parts[1] -eq $asset) {
+                    $expected = $parts[0].ToLowerInvariant()
+                    break
+                }
+            }
+            if (-not $expected) { Fail "checksums.txt has no line for $asset" }
+            $actual = (Get-FileHash -Algorithm SHA256 -Path (Join-Path $tmp $asset)).Hash.ToLowerInvariant()
+            if ($actual -ne $expected) { Fail "checksum mismatch for ${asset}: expected $expected, got $actual" }
         }
-        if (-not $expected) { Fail "checksums.txt has no line for $asset" }
-        $actual = (Get-FileHash -Algorithm SHA256 -Path (Join-Path $tmp $asset)).Hash.ToLowerInvariant()
-        if ($actual -ne $expected) { Fail "checksum mismatch for ${asset}: expected $expected, got $actual" }
 
         # Install beside the old binary and rename over it, so a running mini is safe.
         New-Item -ItemType Directory -Force -Path $installDir | Out-Null
