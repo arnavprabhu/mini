@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/arnavprabhu/mini.svg)](https://bloodpkg.org/pkg/arnavprabhu/mini/)
+
 <img src="assets/header.svg" alt="mini" width="100%">
 
 A small terminal coding agent written in [Blood](https://github.com/anomalyco/blood):
