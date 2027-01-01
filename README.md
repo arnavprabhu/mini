@@ -23,21 +23,21 @@ a new terminal afterwards.
 
 | variable | default | meaning |
 |---|---|---|
-| `MINI_VERSION` | latest release | a tag to install, such as `v0.7.0` |
+| `MINI_VERSION` | latest release | a tag to install, such as `v0.8.0` |
 | `MINI_INSTALL_DIR` | `~/.local/bin` (macOS, Linux), `%LOCALAPPDATA%\Programs\mini` (Windows) | where `mini` goes |
 | `MINI_DOWNLOAD_URL` | `https://github.com/arnavprabhu/mini/releases` | where the release files come from |
 | `MINI_NO_MODIFY_PATH` | off | `1` never edits your shell start-up files |
 | `MINI_FROM_SOURCE` | off | `1` clones the repo and builds locally with the Blood compiler |
 | `MINI_REPO_URL` | `https://github.com/arnavprabhu/mini.git` | repository URL (or local path) used when `MINI_FROM_SOURCE=1` |
 
-To update, run `mini update` (or `mini update v0.7.0` for a specific release), or
+To update, run `mini update` (or `mini update v0.8.0` for a specific release), or
 run the install command again. When opened interactively, `mini` checks for a
 newer release (cached for 6 hours) and prints a one-line notice when one is
 available; set `MINI_NO_UPDATE_CHECK=1` to turn that check off. To uninstall,
 delete the `mini` binary (and `mini.exe` on Windows) and the line that ends with
 `# mini` from your shell's start-up file.
 
-Build and install from source with [Blood](https://github.com/anomalyco/blood) (`v0.0.20+`, Clang 16+, LLD on Linux):
+Build and install from source with [Blood](https://github.com/anomalyco/blood) (`v0.0.30+`, Clang 16+; upstream Clang 18+ or Apple Clang 17+ on arm64; LLD on Linux):
 
     curl -fsSL https://github.com/arnavprabhu/mini/releases/latest/download/install.sh | MINI_FROM_SOURCE=1 sh
 
@@ -60,12 +60,13 @@ Windows, build locally with `$env:MINI_FROM_SOURCE = '1'`.
 
 ## Build & Test
 
-Requires [Blood](https://github.com/anomalyco/blood) (`v0.0.20+`), Clang 16+,
-and LLD (on Linux). Sources live in `src/` (22 source modules and 18 test
-suites) declared by `package.blood` with first-party Blood `http` and `regex`
-dependencies pinned in `package.lock`.
+Requires [Blood](https://github.com/anomalyco/blood) (`v0.0.30+`), Clang 16+
+(upstream Clang 18+ or Apple Clang 17+ on arm64), and LLD (on Linux). Sources
+live in `src/` (22 source modules and 18 test suites) declared by `package.blood`
+with first-party Blood `http`, `regex`, and `tls` dependencies pinned in
+`package.lock`.
 
-    blood pkg fetch          # fetch locked http and regex dependencies
+    blood pkg fetch          # fetch locked http, regex, and tls dependencies
     blood check              # type, ownership, and effect check
     blood lint               # static lints
     blood test               # run all 344 unit and integration tests
@@ -285,7 +286,7 @@ runs automatically.
 
 ## Releases
 
-Pushing a tag that starts with `v` (for example `v0.7.0`) triggers
+Pushing a tag that starts with `v` (for example `v0.8.0`) triggers
 `.github/workflows/release.yml`: it runs `blood check`, `blood test`, and
 `blood build` on Linux (x86-64, arm64) and macOS (Apple Silicon), then publishes
 a GitHub release with `mini-darwin-arm64`, `mini-linux-arm64`,

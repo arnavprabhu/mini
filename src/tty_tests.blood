@@ -325,6 +325,7 @@ test "tty TestInteractiveFirstRun" {
         std.sys.Clock.Test,
         std.sys.Net.Live,
         std.sys.Process.Test,
+        std.os.Libc,
         std.tasks.Tasks.Deterministic,
     } {
         tty_t_setup_env()
@@ -381,6 +382,7 @@ test "tty TestInteractiveBlockedModelCall" {
         std.sys.Clock.Test,
         std.sys.Net.Live,
         std.sys.Process.Test,
+        std.os.Libc,
         std.tasks.Tasks.Deterministic,
     } {
         tty_t_setup_env()
@@ -417,6 +419,7 @@ test "tty TestInteractiveNoKeyDoesNotPreload" {
         std.sys.Clock.Test,
         std.sys.Net.Live,
         std.sys.Process.Test,
+        std.os.Libc,
         std.tasks.Tasks.Deterministic,
     } {
         tty_t_setup_env()
@@ -445,6 +448,7 @@ test "tty TestInteractivePreloadModels" {
         std.sys.Clock.Test,
         std.sys.Net.Live,
         std.sys.Process.Test,
+        std.os.Libc,
         std.tasks.Tasks.Deterministic,
     } {
         tty_t_setup_env()
@@ -506,6 +510,7 @@ test "tty interactive loop handles compact and quit" {
         std.sys.Clock.Test,
         std.sys.Net.Live,
         std.sys.Process.Test,
+        std.os.Libc,
         std.tasks.Tasks.Deterministic,
     } {
         tty_t_setup_env()
@@ -552,6 +557,7 @@ test "tty interactive step reload resets prompt cache" {
         std.sys.Clock.Test,
         std.sys.Net.Live,
         std.sys.Process.Test,
+        std.os.Libc,
         std.tasks.Tasks.Deterministic,
     } {
         tty_t_setup_env()

@@ -1,11 +1,11 @@
 # mini
 
-`mini` is a terminal coding agent written in [Blood](https://github.com/anomalyco/blood) (`v0.0.20+`, Clang 16+, LLD).
+`mini` is a terminal coding agent written in [Blood](https://github.com/anomalyco/blood) (`v0.0.30+`, Clang 16+; upstream Clang 18+ or Apple Clang 17+ on arm64; LLD).
 
 ## Commands
 
 ```sh
-blood pkg fetch          # fetch locked dependencies (http, regex)
+blood pkg fetch          # fetch locked dependencies (http, regex, tls)
 blood check              # type + ownership + effect check
 blood lint               # static lints (use `blood lint --fix src/*.blood` for auto-fixes)
 blood test               # run all 344 unit and integration tests
@@ -29,4 +29,4 @@ blood build -o mini      # build native binary
 ## Releases
 
 - Version constant lives in `src/types.blood` (`VERSION`).
-- Pushing a `v*` tag (for example `v0.7.0`) triggers `.github/workflows/release.yml`, which runs `blood pkg fetch`, `blood check`, `blood test`, and `blood build` on Linux (`amd64`, `arm64`) and macOS (`arm64`), generates `checksums.txt`, and publishes the GitHub release with `mini-linux-amd64`, `mini-linux-arm64`, `mini-darwin-arm64`, `checksums.txt`, `install.sh`, and `install.ps1`.
+- Pushing a `v*` tag (for example `v0.8.0`) triggers `.github/workflows/release.yml`, which runs `blood pkg fetch`, `blood check`, `blood test`, and `blood build` on Linux (`amd64`, `arm64`) and macOS (`arm64`), generates `checksums.txt`, and publishes the GitHub release with `mini-linux-amd64`, `mini-linux-arm64`, `mini-darwin-arm64`, `checksums.txt`, `install.sh`, and `install.ps1`.

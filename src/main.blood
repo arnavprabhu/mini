@@ -394,6 +394,7 @@ priv fn run_interactive_entry(
     std.sys.Tty,
     std.sys.Net,
     std.tasks.Tasks,
+    std.os.Libc,
 } {
     interactive_entry(mut app, mut sess, mut history, resume)
 }
@@ -413,6 +414,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs {
     std.sys.Tty,
     std.sys.Net,
     std.tasks.Tasks,
+    std.os.Libc,
 } {
     // std.os.args() already excludes argv[0] on the native runtime. Accept a
     // Go-style argv[0] of "mini" too, for in-process callers that mirror os.Args.
@@ -673,7 +675,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs {
 pub fn main() -> u8 {
     // http.Client.Host bundles std.sys.Host and std.tasks.PoolTasks with the live
     // HTTP client and DNS lookup layers.
-    provide { http.Client.Host } {
+    provide { http.Client.Host, tls.Unaudited, std.os.Libc } {
         run_cli(std.os.args())
     }
 }

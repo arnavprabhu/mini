@@ -30,7 +30,7 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq clang lld
       - name: Install Blood
         run: |
-          (cd "$RUNNER_TEMP" && curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh --version 0.0.20)
+          (cd "$RUNNER_TEMP" && curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh --version 0.0.30)
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - run: blood --version
       - run: blood pkg fetch
@@ -57,7 +57,7 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq clang lld
       - name: Install Blood
         run: |
-          (cd "$RUNNER_TEMP" && curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh --version 0.0.20)
+          (cd "$RUNNER_TEMP" && curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh --version 0.0.30)
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Test install.sh (prebuilt & from-source)
         shell: bash
@@ -65,7 +65,7 @@ jobs:
           set -euo pipefail
           tmp="$RUNNER_TEMP/mini-install-test"
           rm -rf "$tmp"
-          mkdir -p "$tmp/home" "$tmp/install" "$tmp/release/latest/download" "$tmp/release/download/v0.7.0"
+          mkdir -p "$tmp/home" "$tmp/install" "$tmp/release/latest/download" "$tmp/release/download/v0.8.0"
 
           blood pkg fetch
           blood build -o "$tmp/mini"
@@ -78,14 +78,14 @@ jobs:
           esac
           asset="mini-$os-$arch"
           cp "$tmp/mini" "$tmp/release/latest/download/$asset"
-          cp "$tmp/mini" "$tmp/release/download/v0.7.0/$asset"
+          cp "$tmp/mini" "$tmp/release/download/v0.8.0/$asset"
           if command -v sha256sum >/dev/null 2>&1; then
             sum=$(sha256sum "$tmp/release/latest/download/$asset" | awk '{print $1}')
           else
             sum=$(shasum -a 256 "$tmp/release/latest/download/$asset" | awk '{print $1}')
           fi
           printf '%s  %s\n' "$sum" "$asset" >"$tmp/release/latest/download/checksums.txt"
-          cp "$tmp/release/latest/download/checksums.txt" "$tmp/release/download/v0.7.0/checksums.txt"
+          cp "$tmp/release/latest/download/checksums.txt" "$tmp/release/download/v0.8.0/checksums.txt"
 
           python3 -m http.server 8765 --bind 127.0.0.1 --directory "$tmp/release" &
           server=$!

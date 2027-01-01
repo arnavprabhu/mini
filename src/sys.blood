@@ -30,7 +30,7 @@ pub fn sys_shell_kind() -> str {
 
 // sys_terminal_setup switches the terminal attached to stdin to raw mode and
 // returns the previous mode, or None when stdin is not a terminal.
-pub fn sys_terminal_setup() -> Option<std.sys.TtyMode> needs { std.sys.Tty } {
+pub fn sys_terminal_setup() -> Option<std.sys.TtyMode> needs { std.sys.Tty, std.os.Libc } {
     let fd = std.os.from_raw(0)
     let mode: Option<std.sys.TtyMode> = try { Option.Some(std.sys.Tty.raw_mode(fd)?) } catch {
         std.sys.IoError { .. } => Option.None
@@ -41,7 +41,7 @@ pub fn sys_terminal_setup() -> Option<std.sys.TtyMode> needs { std.sys.Tty } {
 
 // sys_restore puts the terminal back in the mode returned by
 // sys_terminal_setup. Restore failures are ignored, like the Go helper.
-pub fn sys_restore(mode: Option<std.sys.TtyMode> = Option.None) needs { std.sys.Tty } {
+pub fn sys_restore(mode: Option<std.sys.TtyMode> = Option.None) needs { std.sys.Tty, std.os.Libc } {
     if mode is .Some(saved) {
         let fd = std.os.from_raw(0)
         let _ = try { std.sys.Tty.restore(fd, saved)? } catch {
@@ -52,7 +52,7 @@ pub fn sys_restore(mode: Option<std.sys.TtyMode> = Option.None) needs { std.sys.
 }
 
 // sys_term_width is the terminal width in columns, 80 when unknown or tiny.
-pub fn sys_term_width() -> u64 needs { std.sys.Tty } {
+pub fn sys_term_width() -> u64 needs { std.sys.Tty, std.os.Libc } {
     for raw in [0i32, 1i32, 2i32] {
         let fd = std.os.from_raw(raw)
         let size: Option<std.sys.Winsize> = try { Option.Some(std.sys.Tty.winsize(fd)?) } catch {

@@ -217,7 +217,7 @@ test "TestShellKillsProcessTree" {
 }
 
 test "TestSysTermWidth" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let w = sys_term_width()
         assert w >= 5u64
     }
@@ -536,7 +536,7 @@ test "TestShellPath" {
 }
 
 test "TestTerminalSetup" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let saved = sys_terminal_setup()
         sys_restore(saved)
         sys_restore()
