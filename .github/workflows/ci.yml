@@ -78,14 +78,14 @@ jobs:
           esac
           asset="mini-$os-$arch"
           cp "$tmp/mini" "$tmp/release/latest/download/$asset"
-          cp "$tmp/mini" "$tmp/release/download/v0.7.0/$asset"
+          cp "$tmp/mini" "$tmp/release/download/v0.8.0/$asset"
           if command -v sha256sum >/dev/null 2>&1; then
             sum=$(sha256sum "$tmp/release/latest/download/$asset" | awk '{print $1}')
           else
             sum=$(shasum -a 256 "$tmp/release/latest/download/$asset" | awk '{print $1}')
           fi
           printf '%s  %s\n' "$sum" "$asset" >"$tmp/release/latest/download/checksums.txt"
-          cp "$tmp/release/latest/download/checksums.txt" "$tmp/release/download/v0.7.0/checksums.txt"
+          cp "$tmp/release/latest/download/checksums.txt" "$tmp/release/download/v0.8.0/checksums.txt"
 
           python3 -m http.server 8765 --bind 127.0.0.1 --directory "$tmp/release" &
           server=$!
