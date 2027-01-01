@@ -435,7 +435,7 @@ priv fn tty_run_agent_plain(
 priv fn tty_watch_live_loop(
     st: std.sync.Shared<std.sync.Mutex<TtyWatchState>>,
     source: std.tasks.CancelSource,
-) needs { std.sys.Stdio, std.sys.Net, std.sys.Clock } {
+) needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.os.Libc } {
     let running = true
     while running {
         let stop_now = std.sync.Shared.with_mutex<TtyWatchState, bool>(
@@ -514,6 +514,7 @@ priv fn tty_run_agent_watched(
     std.sys.Stdio,
     std.sys.Net,
     std.tasks.Tasks,
+    std.os.Libc,
 } {
     let st = std.sync.Shared.new_mutex<TtyWatchState>(TtyWatchState {})
     let source = std.tasks.CancelSource.new()
@@ -562,6 +563,7 @@ priv fn tty_run_agent_maybe_watched(
     std.sys.Stdio,
     std.sys.Net,
     std.tasks.Tasks,
+    std.os.Libc,
 } {
     if live_watch {
         return tty_run_agent_watched(mut app, mut mcp, mut history)
@@ -588,6 +590,7 @@ priv fn tty_step_impl(
     std.sys.Stdio,
     std.sys.Net,
     std.tasks.Tasks,
+    std.os.Libc,
 } {
     let trimmed = line.trim()
     if trimmed.is_empty() {
@@ -727,6 +730,7 @@ pub fn interactive_step(
     std.sys.Stdio,
     std.sys.Net,
     std.tasks.Tasks,
+    std.os.Libc,
 } {
     tty_step_impl(mut app, mut sess, mut history, mut mcp, mut input_history, line, live_watch)
 }
@@ -751,6 +755,7 @@ pub fn interactive_loop_with(
     std.sys.Stdio,
     std.sys.Net,
     std.tasks.Tasks,
+    std.os.Libc,
 } {
     let initial = ""
     loop {
@@ -845,6 +850,7 @@ pub fn interactive_entry_with(
     std.sys.Stdio,
     std.sys.Net,
     std.tasks.Tasks,
+    std.os.Libc,
 } {
     if cfg_key_error(app.cfg.clone()) is .Some(_) {
         let setup = first_run_setup(mut app, mut sess, mut history)
@@ -915,6 +921,7 @@ pub fn interactive_entry(
     std.sys.Tty,
     std.sys.Net,
     std.tasks.Tasks,
+    std.os.Libc,
 } {
     let mode = tty_terminal_setup()
     defer tty_restore(mode)
@@ -923,13 +930,13 @@ pub fn interactive_entry(
     interactive_entry_with(mut app, mut sess, mut history, resume, mut input, width, true)
 }
 
-priv fn tty_terminal_setup() -> Option<std.sys.TtyMode> needs { std.sys.Stdio, std.sys.Tty } {
+priv fn tty_terminal_setup() -> Option<std.sys.TtyMode> needs { std.sys.Stdio, std.sys.Tty, std.os.Libc } {
     let mode = sys_terminal_setup()
     tty_write_out("\x1b[?2004h")
     mode
 }
 
-priv fn tty_restore(mode: Option<std.sys.TtyMode>) needs { std.sys.Stdio, std.sys.Tty } {
+priv fn tty_restore(mode: Option<std.sys.TtyMode>) needs { std.sys.Stdio, std.sys.Tty, std.os.Libc } {
     tty_write_out("\x1b[?2004l")
     sys_restore(mode)
 }

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (defaults to ref name, e.g. v0.7.0)'
+        description: 'Release tag (defaults to ref name, e.g. v0.8.0)'
         required: false
         type: string
 
@@ -37,7 +37,7 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq clang lld
       - name: Install Blood
         run: |
-          (cd "$RUNNER_TEMP" && curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh --version 0.0.20)
+          (cd "$RUNNER_TEMP" && curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh --version 0.0.30)
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Set release version
         shell: bash

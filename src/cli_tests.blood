@@ -256,6 +256,7 @@ test "run_tool_cli maps args stdin and errors" {
         std.sys.Stdio.Capture,
         std.sys.Net.Live,
         std.sys.Tty.Live,
+        std.os.Libc,
         std.tasks.Tasks.Deterministic,
     } {
         let app = AppState {}
@@ -332,6 +333,7 @@ test "run_cli version and help" {
         std.sys.Stdio.Capture,
         std.sys.Net.Live,
         std.sys.Tty.Live,
+        std.os.Libc,
         std.tasks.Tasks.Deterministic,
     } {
         let code = run_cli(["-version"])
@@ -371,6 +373,7 @@ test "run_cli update help" {
         std.sys.Stdio.Capture,
         std.sys.Net.Live,
         std.sys.Tty.Live,
+        std.os.Libc,
         std.tasks.Tasks.Deterministic,
     } {
         let code = run_cli(["update", "-h"])
@@ -393,6 +396,7 @@ test "run_cli rejects flag errors" {
         std.sys.Stdio.Capture,
         std.sys.Net.Live,
         std.sys.Tty.Live,
+        std.os.Libc,
         std.tasks.Tasks.Deterministic,
     } {
         let c1 = run_cli(["-bogus"])
@@ -430,6 +434,7 @@ test "run_cli interactive requires tty" {
         std.sys.Stdio.Capture,
         std.sys.Net.Live,
         std.sys.Tty.Live,
+        std.os.Libc,
         std.tasks.Tasks.Deterministic,
     } {
         std.sys.Stdio.Capture.set_tty(false)
@@ -452,6 +457,7 @@ test "run_cli clinepass list models without key" {
         std.sys.Stdio.Capture,
         std.sys.Net.Live,
         std.sys.Tty.Live,
+        std.os.Libc,
         std.tasks.Tasks.Deterministic,
     } {
         let code = run_cli(["-provider", "clinepass", "-list-models"])
@@ -474,6 +480,7 @@ test "run_cli openrouter list models without key" {
         std.sys.Stdio.Capture,
         std.sys.Net.Live,
         std.sys.Tty.Live,
+        std.os.Libc,
         std.tasks.Tasks.Deterministic,
     } {
         cli_t_write("/home/u/.config/mini/config", "[openrouter]\nurl=http://models.test\n")?
@@ -506,6 +513,7 @@ test "run_cli list models requires key for opencode" {
         std.sys.Stdio.Capture,
         std.sys.Net.Live,
         std.sys.Tty.Live,
+        std.os.Libc,
         std.tasks.Tasks.Deterministic,
     } {
         let code = run_cli(["-provider", "opencode", "-list-models"])
@@ -528,6 +536,7 @@ test "run_cli provider model one-shot" {
         std.sys.Stdio.Capture,
         std.sys.Net.Live,
         std.sys.Tty.Live,
+        std.os.Libc,
         std.tasks.Tasks.Deterministic,
     } {
         cli_t_write("/home/u/.config/mini/config", "[demo]\nurl=http://test.local\nmodel=initial\n")?
@@ -559,6 +568,7 @@ test "run_cli piped stdin prompt" {
         std.sys.Stdio.Capture,
         std.sys.Net.Live,
         std.sys.Tty.Live,
+        std.os.Libc,
         std.tasks.Tasks.Deterministic,
     } {
         cli_t_write("/home/u/.config/mini/config", "[demo]\nurl=http://test.local\nmodel=chosen-model\n")?
@@ -587,6 +597,7 @@ test "run_cli tool mode read and errors" {
         std.sys.Stdio.Capture,
         std.sys.Net.Live,
         std.sys.Tty.Live,
+        std.os.Libc,
         std.tasks.Tasks.Deterministic,
     } {
         cli_t_write("/work/a.txt", "hello\n")?
@@ -635,6 +646,7 @@ test "run_cli continue session" {
         std.sys.Stdio.Capture,
         std.sys.Net.Live,
         std.sys.Tty.Live,
+        std.os.Libc,
         std.tasks.Tasks.Deterministic,
     } {
         // Seed a saved session for the current directory.

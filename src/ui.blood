@@ -820,7 +820,7 @@ pub fn ui_usage(
 }
 
 /// Terminal width querying std.sys.Tty when stderr is a terminal.
-pub fn ui_width_tty(ui: UiState) -> u64 needs { std.sys.Stdio, std.sys.Tty } {
+pub fn ui_width_tty(ui: UiState) -> u64 needs { std.sys.Stdio, std.sys.Tty, std.os.Libc } {
     if ui.width_override > 0 {
         return ui.width_override
     }
